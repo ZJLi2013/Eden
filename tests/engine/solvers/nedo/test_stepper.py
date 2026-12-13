@@ -263,7 +263,7 @@ def test_a_checkpoint_path_that_holds_no_file_raises_at_build(tmp_path):
 @pytest.mark.parametrize(
     ("options", "match"),
     [
-        ({"network_backend": "triton"}, r"network_backend='triton'\) runs on CUDA only"),
+        ({"network_backend": "triton"}, r"network_backend='triton'\) runs on CUDA and AMD GPUs only"),
         ({"network_backend": "quadrants", "precision": "tf32"}, r"precision='tf32'\) is a precision of the Triton"),
     ],
 )

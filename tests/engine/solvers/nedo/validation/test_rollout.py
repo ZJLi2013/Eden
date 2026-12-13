@@ -33,7 +33,7 @@ def genesis_on_cuda():
         pytest.skip("the Triton network runs on CUDA, and torch sees no CUDA device")
     pytest.importorskip("eden.engine.solvers.nedo.network_triton", reason="needs the triton package")
     gs.destroy()
-    gs.init(backend=gs.cuda, precision="32", seed=0, logging_level="warning", theme="raw")
+    gs.init(backend=gs.gpu, precision="32", seed=0, logging_level="warning", theme="raw")
     yield
     gs.destroy()
     en.init(debug=True)

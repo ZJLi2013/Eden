@@ -30,7 +30,7 @@ def genesis_on_cuda():
     test live on the GPU, then leave it as the suite's session fixture (``tests/conftest.py``) left it.
     """
     gs.destroy()
-    gs.init(backend=gs.cuda, precision="32", seed=0, logging_level="warning", theme="raw")
+    gs.init(backend=gs.gpu, precision="32", seed=0, logging_level="warning", theme="raw")
     yield
     gs.destroy()
     en.init(debug=True)

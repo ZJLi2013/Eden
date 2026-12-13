@@ -103,7 +103,7 @@ import torch
 try:
     import triton
     import triton.language as tl
-    from triton.language.extra.cuda import libdevice
+    from triton.language.extra import libdevice
 except ImportError as error:  # pragma: no cover - depends on the environment
     raise ImportError(
         f"The Triton NeDO network needs the triton package, which is not importable here ({error}).\n"
@@ -161,14 +161,22 @@ def _gelu(x):
     return 0.5 * x * (1.0 + tl.math.erf(x * 0.7071067811865476))
 
 
+#: Whether the kernels compile for an AMD GPU (ROCm torch), where the pinned PTX instructions below do not exist: there
+#: the same roundings come from ``tl.fma`` and integer rounding, which the compiler does not contract either.
+ON_HIP = tl.constexpr(torch.version.hip is not None)
+
+
 @triton.jit
 def _round_tf32(x):
     """``x`` rounded to the nearest TF32 value, ties away from zero; ``tl.dot`` in TF32 would drop the low 13 mantissa
     bits instead.
     """
-    bits = tl.inline_asm_elementwise(
-        "cvt.rna.tf32.f32 $0, $1;", "=r,r", [x.to(tl.uint32, bitcast=True)], dtype=tl.uint32, is_pure=True, pack=1
-    )
+    if ON_HIP:
+        bits = (x.to(tl.uint32, bitcast=True) + 0x1000) & 0xFFFFE000
+    else:
+        bits = tl.inline_asm_elementwise(
+            "cvt.rna.tf32.f32 $0, $1;", "=r,r", [x.to(tl.uint32, bitcast=True)], dtype=tl.uint32, is_pure=True, pack=1
+        )
     return bits.to(tl.float32, bitcast=True)
 
 
@@ -206,12 +214,16 @@ def _row_sums(a, b, WA: tl.constexpr, WB: tl.constexpr):
 @triton.jit
 def _square(x):
     """``x * x`` rounded on its own (``mul.rn``): the compiler may not contract it into the sum that reads it."""
+    if ON_HIP:
+        return tl.fma(x, x, 0.0)
     return tl.inline_asm_elementwise("mul.rn.f32 $0, $1, $1;", "=f,f", [x], dtype=tl.float32, is_pure=True, pack=1)
 
 
 @triton.jit
 def _fma(x, y, z):
     """``x * y + z`` with one rounding (``fma.rn``), whatever the compiler would contract."""
+    if ON_HIP:
+        return tl.fma(x, y, z)
     return tl.inline_asm_elementwise(
         "fma.rn.f32 $0, $1, $2, $3;", "=f,f,f,f", [x, y, z], dtype=tl.float32, is_pure=True, pack=1
     )

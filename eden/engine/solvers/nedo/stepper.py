@@ -898,13 +898,13 @@ class NedoLearnedStepper(NedoStepper):
     @staticmethod
     def _resolve_network(options) -> tuple[str, str]:
         """The network backend and precision the options ask for on this Genesis backend."""
-        on_cuda = gs.backend == gs.cuda
         backend = options.network_backend
         if backend == "auto":
-            backend = "triton" if on_cuda else "quadrants"
-        if backend == "triton" and not on_cuda:
+            backend = "triton" if gs.backend == gs.cuda else "quadrants"
+        if backend == "triton" and gs.backend not in (gs.cuda, gs.amdgpu):
             gs.raise_exception(
-                f"NedoOptions(network_backend='triton') runs on CUDA only, and Genesis runs on {gs.backend}.\n"
+                f"NedoOptions(network_backend='triton') runs on CUDA and AMD GPUs only, and Genesis runs on "
+                f"{gs.backend}.\n"
                 "Fix: network_backend='auto' or 'quadrants' (the float32 quadrants network, any backend)."
             )
         precision = options.precision
@@ -915,7 +915,7 @@ class NedoLearnedStepper(NedoStepper):
                 "NedoOptions(precision='tf32') is a precision of the Triton network, and the network runs in "
                 f"quadrants here (network_backend={options.network_backend!r} on {gs.backend}).\n"
                 "Fix: precision='fp32' or 'auto' with the quadrants network; TF32 needs network_backend='triton' on "
-                "CUDA."
+                "a CUDA or AMD GPU."
             )
         return backend, precision
 
