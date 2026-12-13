@@ -1,4 +1,4 @@
-"""The NeDO network in Triton on CUDA: the fast path of the computation that :mod:`eden.engine.solvers.nedo.network`
+"""The NeDO network in Triton on CUDA and AMD GPUs: the fast path of the computation that :mod:`eden.engine.solvers.nedo.network`
 defines in float32 quadrants.
 
 Two precisions, both float32 tensors throughout:
@@ -582,29 +582,34 @@ def _power_of_two(n: int, least: int = 16) -> int:
 
 
 @functools.cache
-def _shared_memory_per_block() -> int:
-    """The shared memory a block of the current GPU may use [bytes]: :data:`MEASURED_SHARED_MEMORY` when torch sees
-    no GPU, as at test collection on a machine without one.
+def _shared_memory_of(index: int) -> int:
+    return triton.runtime.driver.active.utils.get_device_properties(index)["max_shared_mem"]
+
+
+def _shared_memory_per_block(device: torch.device | None = None) -> int:
+    """The shared memory a block of ``device`` (the current GPU by default) may use [bytes]:
+    :data:`MEASURED_SHARED_MEMORY` when torch sees no GPU, as at test collection on a machine without one.
     """
     if not torch.cuda.is_available():
         return MEASURED_SHARED_MEMORY
-    return triton.runtime.driver.active.utils.get_device_properties(torch.cuda.current_device())["max_shared_mem"]
+    index = device.index if device is not None and device.index is not None else torch.cuda.current_device()
+    return _shared_memory_of(index)
 
 
-def max_program_rows(width: int) -> int:
+def max_program_rows(width: int, device: torch.device | None = None) -> int:
     """The most rows a block-kernel program of a ``width``-channel network may hold: :data:`MAX_PROGRAM_ROWS` at width
     96, and a quarter per doubling of the width, whose weight blocks and rows both grow. Measured: at width 192 a
     program of 64 rows asks for 112 KiB of shared memory (TF32) and one of 128 rows for 160 KiB, over the 99 KiB an L40S
     or an RTX 3080 gives a block; 32 rows fit. A GPU with less shared memory per block than that holds half the rows of
     a wider network: on an MI325X (64 KiB) a 32-row program at width 192 asks for 80 KiB in TF32, while 128 rows at
-    width 96 fit.
+    width 96 fit. ``device`` is the network's GPU, the current one by default.
     """
     rows = MAX_PROGRAM_ROWS
     wide = width > CHOSEN_PROGRAM_WIDTH
     while width > CHOSEN_PROGRAM_WIDTH and rows > min(TILE_ROWS):
         rows //= 4
         width //= 2
-    if wide and _shared_memory_per_block() < MEASURED_SHARED_MEMORY:
+    if wide and _shared_memory_per_block(device) < MEASURED_SHARED_MEMORY:
         rows //= 2
     return rows
 
@@ -621,7 +626,7 @@ def tile_rows_for(
     if largest <= SMALL_GROUP:
         return _power_of_two(largest, 4), 4
     sms = torch.cuda.get_device_properties(device).multi_processor_count
-    choices = tuple(choice for choice in TILE_CHOICES[precision] if choice[0] <= max_program_rows(width))
+    choices = tuple(choice for choice in TILE_CHOICES[precision] if choice[0] <= max_program_rows(width, device))
     for rows, warps in choices:
         tiles = int(np.sum((topology.group_size + rows - 1) // rows))
         if tiles >= TILES_PER_SM * sms:
@@ -645,7 +650,7 @@ def envs_per_program_for(
     that many, so that its program's layout stays the tile's alone.
     """
     sms = torch.cuda.get_device_properties(device).multi_processor_count
-    rows = min(CHOSEN_PROGRAM_ROWS * CHOSEN_PROGRAM_WIDTH // width, max_program_rows(width))
+    rows = min(CHOSEN_PROGRAM_ROWS * CHOSEN_PROGRAM_WIDTH // width, max_program_rows(width, device))
     least = min_envs_per_program(tile_rows)
     if least > 1:
         # tiles under 16 rows: the fewest environments that fill a product, or for TF32 the most that fit and keep
@@ -704,7 +709,7 @@ class NedoTritonNetwork:
         device = torch.device(device)
         if device.type != "cuda" or not torch.cuda.is_available():
             raise ValueError(
-                f"NedoTritonNetwork: device={str(device)!r}; the Triton network runs on CUDA only "
+                f"NedoTritonNetwork: device={str(device)!r}; the Triton network runs on CUDA and AMD GPUs only "
                 f"(torch.cuda.is_available() = {torch.cuda.is_available()}).\n"
                 "Fix: use the quadrants network, eden.engine.solvers.nedo.network.NedoNetwork, on other devices."
             )
@@ -750,12 +755,12 @@ class NedoTritonNetwork:
             self.tile_rows, warps = tile_rows, NUM_WARPS[precision][tile_rows]
         self.num_warps = warps if num_warps is None else num_warps
         self.num_stages = num_stages
-        if self.tile_rows > max_program_rows(width):
+        most = max_program_rows(width, device)
+        if self.tile_rows > most:
             raise ValueError(
                 f"NedoTritonNetwork: tile_rows={self.tile_rows!r} at width {width}; a block program of this width holds "
-                f"at most {max_program_rows(width)} rows, and a larger one exceeds the GPU's shared memory.\n"
-                f"Fix: tile_rows=None (the network's choice) or one of "
-                f"{[rows for rows in TILE_ROWS if rows <= max_program_rows(width)]}."
+                f"at most {most} rows, and a larger one exceeds the GPU's shared memory.\n"
+                f"Fix: tile_rows=None (the network's choice) or one of {[rows for rows in TILE_ROWS if rows <= most]}."
             )
 
         host = transposed_weights(checkpoint)
@@ -791,7 +796,6 @@ class NedoTritonNetwork:
                 "program's layout, so another count would change a row's bits with the batch.\nFix: leave envs_per_program=None, or use precision='tf32'. "
                 "Enabling it means giving fp32 the pinned LayerNorm of tf32 first."
             )
-        most = max_program_rows(width)
         if envs_per_program not in (1, 2, 4, 8) or envs_per_program < least or envs_per_program * self.tile_rows > most:
             raise ValueError(
                 f"NedoTritonNetwork: envs_per_program={envs_per_program!r} with tiles of {self.tile_rows} rows; it "

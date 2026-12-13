@@ -27,6 +27,8 @@ pytest.importorskip("eden.engine.solvers.nedo.network_triton", reason="needs the
 
 #: The port's network precision and the config of the PR's babel runs it is held to.
 CONFIGS = {"fp32": "cuda-fp32", "tf32": "cuda-tf32-compiled"}
+#: The network this module tests; ``"auto"`` would pick quadrants on an AMD GPU.
+TRITON = {"network_backend": "triton"}
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -60,7 +62,7 @@ def test_the_example_ends_among_the_pr_cuda_runs(name, precision, tmp_path):
     """
     finals = _cuda_finals()
     config = CONFIGS[precision]
-    scene, entities, _ = build_rigid_example(name, tmp_path, options={"precision": precision})
+    scene, entities, _ = build_rigid_example(name, tmp_path, options={**TRITON, "precision": precision})
     run_example(scene, entities, name, EXAMPLE_STEPS[name])
     result = example_criterion(scene.nedo_solver, name)
     assert result["pass"], f"{name} ({precision}) fails {result['failed']} after {EXAMPLE_STEPS[name]} steps: {result}"
@@ -89,7 +91,8 @@ def _state(solver) -> list[np.ndarray]:
 @pytest.mark.parametrize("name", ["box_stack", "grasp"])
 def test_reruns_give_the_same_bits(name, tmp_path):
     """Two runs of 40 steps from a reset end with the same bits."""
-    scene, entities, _ = build_rigid_example(name, tmp_path)
+    scene, entities, _ = build_rigid_example(name, tmp_path, options=TRITON)
+    assert scene.nedo_solver.stepper.network_backend == "triton"
     run_example(scene, entities, name, 40)
     first = _state(scene.nedo_solver)
     scene.reset()
@@ -103,7 +106,7 @@ def test_an_environment_alone_gives_its_bits_in_a_batch(tmp_path):
     has the bits of the same scene of one environment started where environment 2 is.
     """
     n_envs, b = 4, 2
-    batch, batch_entities, _ = build_rigid_example("grasp", tmp_path, n_envs=n_envs)
+    batch, batch_entities, _ = build_rigid_example("grasp", tmp_path, n_envs=n_envs, options=TRITON)
     gripper = batch_entities[-1]
     start = gripper.get_links_pos()
     offsets = torch.tensor(
@@ -111,7 +114,7 @@ def test_an_environment_alone_gives_its_bits_in_a_batch(tmp_path):
     )[:, None, :]
     gripper.set_links_pose(pos=start + offsets)
     run_example(batch, batch_entities, "grasp", 40)
-    alone, alone_entities, _ = build_rigid_example("grasp", tmp_path)
+    alone, alone_entities, _ = build_rigid_example("grasp", tmp_path, options=TRITON)
     gripper = alone_entities[-1]
     gripper.set_links_pose(pos=gripper.get_links_pos() + offsets[b])
     run_example(alone, alone_entities, "grasp", 40)
