@@ -1,0 +1,301 @@
+"""Reading NeDO network checkpoints in the newton-neural format, with the closed settings check of the optimizer.
+
+A newton-neural checkpoint (``newton_neural/_src/core/checkpoint.py`` of PR 8) is one ``torch.save`` of
+``{"manifest": dict, "state": state_dict}``. The manifest holds ``format`` (1), ``library`` and ``newton`` (the versions
+that wrote it), ``model`` (the optimizer class the weights belong to), ``settings`` (the ten constructor arguments of
+``NeDONetwork``) and ``metadata`` (the training's provenance). Every file is read with ``torch.load(weights_only=True)``,
+so a checkpoint can hold tensors and plain data only.
+
+The settings check is closed, as ``NeDODeformable._check_settings`` is in the PR (``_src/nedo/deformable.py:31-41`` and
+``_check_closed_settings`` in ``_src/nedo/rigid.py:230-253``): the keys must be exactly the ten arguments, every setting
+must equal a supported value in type and value, and ``initial_scale`` must be a positive float. A checkpoint outside the
+list is refused; nothing falls back to a default. The first line of each message is the PR's, so the PR's checkpoint
+tests (``tests/test_nedo.py:287-320``) match the same patterns here.
+
+Only ``NeDODeformable`` is supported. ``NeDORigid`` (input 42, width 192, vector 6, scale 2, history window 3,
+``"log_reciprocal"``) is stage 3; its settings table goes into :data:`SUPPORTED_SETTINGS` next to the deformable one.
+
+PR 8's two weight files are mirrored, byte for byte, on the Hub dataset ``Kashu7100/eden_policies`` under ``nedo/``
+(:data:`DEFORMABLE_WEIGHTS`, :data:`RIGID_WEIGHTS`). :func:`fetch_nedo_weights` turns that repo path into a local file,
+downloading it into the policies cache on first use.
+
+Use::
+
+    checkpoint = load_nedo_checkpoint(fetch_nedo_weights())   # NedoCheckpoint: settings, metadata, CPU state dict
+"""
+
+import dataclasses
+import math
+import os
+from pathlib import Path
+from typing import Any
+
+import torch
+
+from eden.utils.assets import get_asset_path
+from eden.utils.misc import resolve_local_dir
+
+#: Checkpoint schema version this module reads; newton-neural refuses any other one as well.
+FORMAT = 1
+
+#: The Hub dataset holding the NeDO weights, and the cache folder they download into (the policies' one).
+WEIGHTS_REGISTRY, WEIGHTS_DATASET, WEIGHTS_CACHE_SUBDIR = "Kashu7100", "eden_policies", "policies"
+#: Repo paths of PR 8's ``newton_neural/_src/nedo/weights/`` files, unchanged (sha256 ``11fa281b...``, ``1fd90fe1...``).
+DEFORMABLE_WEIGHTS = "nedo/nedo_deformable.pt"
+RIGID_WEIGHTS = "nedo/nedo_rigid.pt"
+
+
+def fetch_nedo_weights(file: str = DEFORMABLE_WEIGHTS) -> str:
+    """The local path of a NeDO checkpoint: ``file`` itself if it exists on disk, else its repo path in
+    ``Kashu7100/eden_policies``, downloaded on first use under ``EDEN_ASSETS_DIR``'s ``policies/`` folder.
+
+    Raises
+    ------
+        FileNotFoundError: for an absolute path that does not exist (never fetched) or a repo path the dataset lacks.
+    """
+    return get_asset_path(
+        file,
+        registry=WEIGHTS_REGISTRY,
+        dataset=WEIGHTS_DATASET,
+        local_dir=resolve_local_dir(None, WEIGHTS_CACHE_SUBDIR),
+    )
+
+
+#: The constructor arguments of ``NeDONetwork`` (``_src/nedo/network.py:110-122``): the keys of ``settings``.
+NETWORK_SETTINGS = (
+    "input_size",
+    "width",
+    "vector_size",
+    "scale_size",
+    "depth",
+    "initial_scale",
+    "history_window",
+    "initial_rotational_scale",
+    "scale_carry_ratio",
+    "scale_response",
+)
+
+#: The optimizers of newton-neural that own a network checkpoint (the PR's ``NeuralDynamicsOptimizer`` registry).
+KNOWN_MODELS = ("NeDODeformable", "NeDORigid")
+
+#: Per optimizer, the settings the port implements and their supported values (compared by type and value).
+#: ``initial_scale`` is checked apart: any positive float.
+SUPPORTED_SETTINGS: dict[str, dict[str, tuple]] = {
+    "NeDODeformable": {
+        "input_size": (9,),
+        "width": (96,),
+        "vector_size": (3,),
+        "scale_size": (1,),
+        "depth": (1,),
+        "history_window": (1,),
+        "initial_rotational_scale": (None,),
+        "scale_carry_ratio": (None,),
+        "scale_response": ("original",),
+    },
+}
+
+
+@dataclasses.dataclass(frozen=True)
+class NedoCheckpoint:
+    """A checked NeDO network checkpoint.
+
+    ``state`` holds the parameters under the PR's names (``input_encoder.0.weight``, ``blocks.0.norm1.weight``, ...),
+    float32 tensors on the CPU; :func:`expected_state_shapes` lists them.
+    """
+
+    path: Path
+    model: str
+    settings: dict[str, Any]
+    metadata: dict[str, Any]
+    library: str | None
+    newton: str | None
+    state: dict[str, torch.Tensor]
+
+    @property
+    def initial_log_scale(self) -> list[float]:
+        """Logarithm of each start step scale, ``scale_size`` values (``NeDONetwork.initial_log_scale``)."""
+        rotational = self.settings["initial_rotational_scale"]
+        if rotational is None:
+            return [math.log(self.settings["initial_scale"])]
+        return [math.log(self.settings["initial_scale"]), math.log(rotational)]
+
+
+def read_checkpoint(path: str | os.PathLike[str]) -> tuple[dict[str, Any], dict[str, torch.Tensor]]:
+    """Read the manifest and the state of a newton-neural checkpoint, with the format check of its ``read``.
+
+    Raises
+    ------
+        FileNotFoundError: if ``path`` is not a file.
+        ValueError: if the file is not a newton-neural checkpoint or has another format than :data:`FORMAT`.
+    """
+    path = Path(path)
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"No NeDO checkpoint at '{path}'.\n"
+            "Fix: pass the path of a newton-neural checkpoint, such as fetch_nedo_weights() "
+            f"(the Hub file {WEIGHTS_REGISTRY}/{WEIGHTS_DATASET}:{DEFORMABLE_WEIGHTS})."
+        )
+    payload = torch.load(path, map_location="cpu", weights_only=True)
+    keys = sorted(map(str, payload)) if isinstance(payload, dict) else type(payload).__name__
+    if not isinstance(payload, dict) or payload.keys() != {"manifest", "state"}:
+        raise ValueError(
+            f"{path} is not a newton_neural checkpoint: it holds {keys}, and a checkpoint holds the keys "
+            "['manifest', 'state'].\n"
+            "Fix: write it with newton_neural's checkpoint.write, or convert a NeDO training file with "
+            "newton_neural's convert_training_checkpoint."
+        )
+    manifest = payload["manifest"]
+    written = manifest.get("format") if isinstance(manifest, dict) else None
+    if not isinstance(written, int):
+        raise ValueError(  # noqa: TRY004 -- a file that is no checkpoint, ValueError as in the PR
+            f"{path} is not a newton_neural checkpoint: its manifest has no integer 'format' (found {written!r}).\n"
+            "Fix: write it with newton_neural's checkpoint.write."
+        )
+    if written != FORMAT:
+        raise ValueError(
+            f"{path} has checkpoint format {written}, written by newton_neural {manifest.get('library')}. "
+            f"This version reads format {FORMAT}.\n"
+            f"Fix: rewrite the file in format {FORMAT} with the newton_neural version that reads both."
+        )
+    state = payload["state"]
+    if not isinstance(state, dict) or not all(isinstance(value, torch.Tensor) for value in state.values()):
+        raise ValueError(
+            f"{path} is not a newton_neural checkpoint: its 'state' is not a dict of tensors.\n"
+            "Fix: write it with newton_neural's checkpoint.write from the network's state_dict()."
+        )
+    return manifest, state
+
+
+def check_settings(path: str | os.PathLike[str], settings: dict[str, Any], model: str = "NeDODeformable") -> None:
+    """Raise ``ValueError`` when the network ``settings`` of a checkpoint lack an argument of ``NeDONetwork``, hold
+    another key, or hold a value outside :data:`SUPPORTED_SETTINGS` of ``model``.
+    """
+    if set(settings) != set(NETWORK_SETTINGS):
+        different = sorted(set(settings) ^ set(NETWORK_SETTINGS))
+        raise ValueError(
+            f"{path}: the network settings differ from the arguments of NeDONetwork in {different}.\n"
+            f"The settings hold {sorted(settings)}; NeDONetwork takes {sorted(NETWORK_SETTINGS)}.\n"
+            "Fix: write the checkpoint from NeDONetwork.settings() of the trained network."
+        )
+    supported = SUPPORTED_SETTINGS[model]
+    for key, values in supported.items():
+        value = settings[key]
+        if not any(type(value) is type(option) and value == option for option in values):
+            raise ValueError(
+                f"{path}: network setting {key} = {value!r}; this optimizer supports {values} (compared by type and value).\n"
+                "Fix: load a checkpoint trained with a supported value. Do not edit the setting in the file: the "
+                "weights were trained for it, and the network would run with weights of another shape or meaning."
+            )
+    initial_scale = settings["initial_scale"]
+    if not (isinstance(initial_scale, float) and initial_scale > 0.0):
+        raise ValueError(
+            f"{path}: initial_scale = {initial_scale!r}; it must be a positive number (a float, in meters).\n"
+            "Fix: write the start step scale the network trained with, such as 1e-4."
+        )
+
+
+def expected_state_shapes(settings: dict[str, Any]) -> dict[str, tuple[int, ...]]:
+    """Parameter names and shapes of ``NeDONetwork(**settings)``'s state dict (``_src/nedo/network.py:146-151``)."""
+    width, inputs = settings["width"], settings["input_size"]
+    shapes: dict[str, tuple[int, ...]] = {
+        "input_encoder.0.weight": (width, inputs),
+        "input_encoder.0.bias": (width,),
+        "input_encoder.2.weight": (width, width),
+        "input_encoder.2.bias": (width,),
+    }
+    for block in range(settings["depth"]):
+        prefix = f"blocks.{block}."
+        shapes |= {
+            prefix + "norm1.weight": (width,),
+            prefix + "norm1.bias": (width,),
+            prefix + "projection.weight": (width, width),
+            prefix + "projection.bias": (width,),
+            prefix + "norm2.weight": (width,),
+            prefix + "norm2.bias": (width,),
+            prefix + "mlp.0.weight": (4 * width, width),
+            prefix + "mlp.0.bias": (4 * width,),
+            prefix + "mlp.2.weight": (width, 4 * width),
+            prefix + "mlp.2.bias": (width,),
+        }
+    for head, outputs in (("direction_head", settings["vector_size"]), ("scale_head", settings["scale_size"])):
+        shapes |= {
+            f"{head}.0.weight": (width, width),
+            f"{head}.0.bias": (width,),
+            f"{head}.2.weight": (outputs, width),
+            f"{head}.2.bias": (outputs,),
+        }
+    shapes |= {"output_norm.weight": (width,), "output_norm.bias": (width,)}
+    return shapes
+
+
+def check_state(path: str | os.PathLike[str], state: dict[str, torch.Tensor], settings: dict[str, Any]) -> None:
+    """Raise ``ValueError`` unless ``state`` holds exactly the float32 parameters of ``NeDONetwork(**settings)`` in
+    their shapes; the PR loads the state with ``load_state_dict(strict=True)``.
+    """
+    expected = expected_state_shapes(settings)
+    missing, unexpected = sorted(expected.keys() - state.keys()), sorted(state.keys() - expected.keys())
+    if missing or unexpected:
+        raise ValueError(
+            f"{path}: the state dict does not match NeDONetwork with these settings.\n"
+            f"Missing parameters: {missing}; unexpected parameters: {unexpected}.\n"
+            "Fix: write the checkpoint from the state_dict() of the network whose settings() the manifest holds."
+        )
+    for name, shape in expected.items():
+        value = state[name]
+        if tuple(value.shape) != shape or value.dtype != torch.float32:
+            raise ValueError(
+                f"{path}: parameter '{name}' is {value.dtype} of shape {tuple(value.shape)}; NeDONetwork with these "
+                f"settings has float32 of shape {shape}.\n"
+                "Fix: write the checkpoint from the float32 state_dict() of the trained network."
+            )
+
+
+def load_nedo_checkpoint(path: str | os.PathLike[str], model: str = "NeDODeformable") -> NedoCheckpoint:
+    """Read a newton-neural checkpoint and check that it holds a ``model`` network the port implements.
+
+    Args:
+        path: The checkpoint file on disk, for example ``fetch_nedo_weights()``.
+        model: The optimizer that loads the weights. Only ``"NeDODeformable"`` is supported.
+
+    Raises
+    ------
+        ValueError: for a file that is not a newton-neural checkpoint of format 1, holds the weights of another
+            optimizer, or has a setting or a parameter outside the closed list.
+    """
+    if model not in SUPPORTED_SETTINGS:
+        raise ValueError(
+            f"model={model!r}: the NeDO port loads the networks of {sorted(SUPPORTED_SETTINGS)}.\n"
+            "NeDORigid is stage 3 of the port and is not implemented yet.\n"
+            "Fix: load_nedo_checkpoint(path, model='NeDODeformable')."
+        )
+    path = Path(path)
+    manifest, state = read_checkpoint(path)
+    holder = manifest.get("model")
+    if holder not in KNOWN_MODELS:
+        raise ValueError(
+            f"{path}: unknown NeuralDynamicsOptimizer {holder!r}. The registered ones are {', '.join(KNOWN_MODELS)}.\n"
+            "Fix: load a checkpoint whose manifest 'model' names the optimizer that trained it."
+        )
+    if holder != model:
+        raise ValueError(
+            f"{path} holds the weights of {holder}, and {model} was asked to load it.\n"
+            f"Fix: pass the {model} checkpoint (nedo_deformable.pt for NeDODeformable, nedo_rigid.pt for NeDORigid)."
+        )
+    settings = manifest.get("settings", {})
+    if not isinstance(settings, dict):
+        raise ValueError(  # noqa: TRY004 -- a file that is no checkpoint, ValueError as in the PR
+            f"{path}: the manifest's 'settings' is {type(settings).__name__}, not a dict of NeDONetwork arguments.\n"
+            "Fix: write the checkpoint with settings=NeDONetwork.settings()."
+        )
+    check_settings(path, settings, model)
+    check_state(path, state, settings)
+    metadata = manifest.get("metadata", {})
+    return NedoCheckpoint(
+        path=path,
+        model=holder,
+        settings=dict(settings),
+        metadata=dict(metadata) if isinstance(metadata, dict) else {},
+        library=manifest.get("library"),
+        newton=manifest.get("newton"),
+        state={name: value.contiguous() for name, value in state.items()},
+    )

@@ -1,0 +1,219 @@
+"""Entity specs of the bodies the NeDO solver simulates, the NeDO counterparts of ``gs.entities.FEM``, and the grid
+morphs that reproduce Newton's builder.
+
+Genesis creates every entity from a spec, whose class decides the solver that simulates it (``Simulator.add_entity``
+looks the class up along its MRO). :func:`~eden.engine.solvers.nedo.hosting.install_nedo_solver` maps both classes below
+to the NeDO solver of the scene; elsewhere no solver takes them.
+"""
+
+from collections.abc import Iterable
+from typing import Annotated, Any, ClassVar
+
+import genesis as gs
+from genesis.options.morphs import Morph
+from genesis.options.surfaces import Surface
+from genesis.typing import PositiveFloat
+from pydantic import Field, StrictBool, model_validator
+
+from eden.engine.solvers.nedo import materials as nedo_materials
+
+
+class NedoClothGrid(Morph):
+    """
+    A planar cloth of ``dim_x`` by ``dim_y`` cells in its local XY plane: Newton's ``ModelBuilder.add_cloth_grid``.
+
+    Vertex ``(x, y)`` has index ``y * (dim_x + 1) + x`` and local position ``(x cell_x, y cell_y, 0)``, rotated by
+    ``quat`` and moved by ``pos``, so ``pos`` is the corner of vertex 0. Each particle weighs the material's area
+    density times one cell's area, as the pull request's examples pass ``mass``; a fixed side weighs nothing and is
+    pinned (its ``ACTIVE`` flag clear). See :func:`eden.engine.solvers.nedo.morphs.cloth_grid`.
+
+    Parameters
+    ----------
+    dim_x, dim_y : int
+        Cells along local x and y, each at least 1.
+    cell_x, cell_y : float
+        Cell size in m along local x and y.
+    vel : tuple, shape (3,), optional
+        Initial velocity of every particle in m/s. Defaults to zero.
+    reverse_winding : bool, optional
+        Split each cell along the other diagonal. Defaults to False.
+    fix_left, fix_right, fix_top, fix_bottom : bool, optional
+        Pin the side ``x = 0``, ``x = dim_x``, ``y = dim_y`` or ``y = 0``. Defaults to False.
+    pos, euler, quat : optional
+        Placement, as for every morph.
+    """
+
+    dim_x: Annotated[int, Field(ge=1)]
+    dim_y: Annotated[int, Field(ge=1)]
+    cell_x: PositiveFloat
+    cell_y: PositiveFloat
+    vel: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    reverse_winding: StrictBool = False
+    fix_left: StrictBool = False
+    fix_right: StrictBool = False
+    fix_top: StrictBool = False
+    fix_bottom: StrictBool = False
+
+
+class NedoSoftGrid(Morph):
+    """
+    A box of ``dim_x`` by ``dim_y`` by ``dim_z`` cells, 5 tetrahedra per cell: Newton's ``ModelBuilder.add_soft_grid``.
+
+    Placed as :class:`NedoClothGrid`: ``pos`` is the corner of vertex 0. Each particle weighs the material's density
+    times one cell's volume; a fixed side weighs nothing but stays active, as in Newton. See
+    :func:`eden.engine.solvers.nedo.morphs.soft_grid`.
+
+    Parameters
+    ----------
+    dim_x, dim_y, dim_z : int
+        Cells along local x, y and z, each at least 1.
+    cell_x, cell_y, cell_z : float
+        Cell size in m along local x, y and z.
+    vel : tuple, shape (3,), optional
+        Initial velocity of every particle in m/s. Defaults to zero.
+    fix_left, fix_right, fix_top, fix_bottom : bool, optional
+        Fix the side ``x = 0``, ``x = dim_x``, ``y = dim_y`` or ``y = 0``. Defaults to False.
+    pos, euler, quat : optional
+        Placement, as for every morph.
+    """
+
+    dim_x: Annotated[int, Field(ge=1)]
+    dim_y: Annotated[int, Field(ge=1)]
+    dim_z: Annotated[int, Field(ge=1)]
+    cell_x: PositiveFloat
+    cell_y: PositiveFloat
+    cell_z: PositiveFloat
+    vel: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    fix_left: StrictBool = False
+    fix_right: StrictBool = False
+    fix_top: StrictBool = False
+    fix_bottom: StrictBool = False
+
+
+def _refuse_morph_sequence(cls: type, data: Any) -> Any:
+    """Refuse a sequence of morphs, a heterogeneous entity, which the NeDO solver does not simulate.
+
+    Ahead of Genesis' own check, whose message names the class as ``gs.entities.<name>``, which a NeDO spec is not.
+    """
+    morph = data.get("morph") if isinstance(data, dict) else None
+    if isinstance(morph, (tuple, list)):
+        gs.raise_exception(
+            f"The NeDO solver simulates no heterogeneous entity: pass {cls.__name__} one morph, not a sequence of "
+            f"{len(morph)}."
+        )
+    return data
+
+
+class _NedoSpec(gs.entities.Spec["NedoEntity"]):
+    """Base of the NeDO specs.
+
+    Parameters
+    ----------
+    fixed_particles : tuple[int, ...]
+        Particles, as indices into the entity's particles, whose ``ACTIVE`` flag is cleared: they keep their position
+        and take no update, as Newton's fixed particles. Added to those the morph fixes itself (the fixed sides of a
+        grid). Defaults to none.
+    """
+
+    # The NeDO solver draws its bodies as they look alone, so the debug representations of the base, none, stay: a
+    # spec asking the debug view for one is refused (see `Spec._check_vis`)
+
+    # The morphs the spec takes
+    _morph_types: ClassVar[tuple[type[Morph], ...]] = ()
+
+    fixed_particles: tuple[int, ...] = ()
+
+    @model_validator(mode="before")
+    @classmethod
+    def _check_one_morph(cls, data: Any) -> Any:
+        return _refuse_morph_sequence(cls, data)
+
+    # Genesis checks that a material belongs to the solver of the spec through a table of its own solvers, which holds
+    # no NeDO material and would refuse every one. The field of each subclass admits the NeDO solver's alone.
+    @model_validator(mode="before")
+    @classmethod
+    def _check_material_solver(cls, data: Any) -> Any:
+        return data
+
+    @model_validator(mode="after")
+    def _check_morph_type(self):
+        morph_types = self._morph_types
+        if self.morph is not None and not isinstance(self.morph, morph_types):
+            gs.raise_exception(
+                f"{type(self).__name__} takes a morph among "
+                f"{[f'{cls.__module__}.{cls.__name__}' for cls in morph_types]}, got {type(self.morph).__name__}."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _check_fixed_particles(self):
+        if any(index < 0 for index in self.fixed_particles):
+            gs.raise_exception(
+                f"`fixed_particles` takes indices into the entity's particles, which are non-negative; got "
+                f"{sorted(index for index in self.fixed_particles if index < 0)}."
+            )
+        return self
+
+
+class NedoClothSpec(_NedoSpec):
+    """Spec of a cloth simulated by the NeDO solver.
+
+    Parameters
+    ----------
+    morph : NedoClothGrid | Mesh
+        The triangles of the cloth: a :class:`NedoClothGrid`, or a surface mesh (``gs.morphs.Mesh``) whose vertices are
+        welded by position and placed as Newton's ``add_cloth_mesh`` places them (scaled, rotated about the mesh
+        origin, moved).
+    material : NedoCloth
+        The cloth material. Defaults to ``NedoCloth()``.
+    fixed_particles : tuple[int, ...]
+        See ``_NedoSpec``.
+    """
+
+    _morph_types: ClassVar[tuple[type[Morph], ...]] = (NedoClothGrid, gs.morphs.Mesh)
+
+    material: nedo_materials.NedoCloth = Field(default_factory=nedo_materials.NedoCloth)
+
+
+class NedoSolidSpec(_NedoSpec):
+    """Spec of a tetrahedral solid simulated by the NeDO solver.
+
+    Parameters
+    ----------
+    morph : NedoSoftGrid | Mesh
+        The volume of the solid: a :class:`NedoSoftGrid`, or a closed surface mesh (``gs.morphs.Mesh``)
+        tetrahedralized with Genesis' ``mesh_to_elements`` and placed as Newton's ``add_soft_mesh`` places it.
+    material : NedoElastic
+        The solid material. Defaults to ``NedoElastic()``.
+    fixed_particles : tuple[int, ...]
+        See ``_NedoSpec``.
+    """
+
+    _morph_types: ClassVar[tuple[type[Morph], ...]] = (NedoSoftGrid, gs.morphs.Mesh)
+
+    material: nedo_materials.NedoElastic = Field(default_factory=nedo_materials.NedoElastic)
+
+
+#: The specs the NeDO solver takes, which the hosting maps to it.
+NEDO_SPEC_CLASSES = (NedoClothSpec, NedoSolidSpec)
+
+
+def nedo_spec(
+    morph: Morph | tuple[Morph, ...],
+    material: nedo_materials.NedoMaterial,
+    surface: Surface | None = None,
+    visualize_contact: bool | None = None,
+    name: str | None = None,
+) -> NedoClothSpec | NedoSolidSpec:
+    """The NeDO spec the individual arguments of ``Scene.add_entity`` stand for, as ``get_entity_spec`` of
+    ``genesis.options.entities`` returns the spec of a Genesis material.
+    """
+    if visualize_contact:
+        gs.raise_exception(
+            "`visualize_contact` draws the RigidSolver's contacts only; a NeDO entity has none to draw. Leave it unset."
+        )
+    spec_cls = NedoClothSpec if isinstance(material, nedo_materials.NedoCloth) else NedoSolidSpec
+    if isinstance(morph, Iterable) and not isinstance(morph, Morph):
+        morph = tuple(morph)  # refused by the spec, with the reason
+    fields = {"morph": morph, "material": material, "surface": surface, "name": name}
+    return spec_cls(**{field: value for field, value in fields.items() if value is not None})

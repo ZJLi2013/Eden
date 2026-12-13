@@ -1,0 +1,959 @@
+"""The NeDO solver: a Genesis solver holding the cloth and solids NeDO steps, and the rigid geoms they collide with.
+
+It is the Genesis side of the port of ``SolverNeDO`` (newton-neural pull request 8, head ``64911417``, Apache-2.0) in
+the configuration of spec section 1.1: Genesis' RigidSolver moves the bodies, NeDO moves the particles only, and the
+particles collide one way with the rigid geoms.
+
+One Genesis substep, in the order the simulator runs it (the hosting puts this solver ahead of the RigidSolver, see
+:mod:`eden.engine.solvers.nedo.hosting`):
+
+1. ``substep_pre_coupling``: the pose of every collider as the substep starts is copied to
+   ``nedo_state.colliders.pos_start`` / ``quat_start``. A pose set between two steps is in place by then, the read of
+   the geom poses refreshing them first;
+2. the RigidSolver's substep, then the coupler;
+3. ``substep_post_coupling``: the pose of every collider as the substep ends is copied to ``pos_end`` / ``quat_end``,
+   then for each of the ``NedoOptions.subcycles`` NeDO steps ``k`` the poses at its start and end are written to
+   ``pos_prev`` / ``quat_prev`` and ``pos`` / ``quat`` (Newton's ``body_q_prev`` and ``body_q``, interpolated linearly
+   with several steps per substep), and the stepper advances the particles by one NeDO step;
+4. the simulator commits the solver's change log, which redraws the bodies.
+
+The stepper is a :class:`NedoStepper`. Unless :meth:`NedoSolver.set_stepper` sets another before the build, it is the
+NeDO step, :class:`~eden.engine.solvers.nedo.stepper.NedoLearnedStepper`, which needs ``NedoOptions.checkpoint``.
+:class:`NedoFreeFallStepper` moves the free particles under gravity and their external force alone: the tests of the
+hosting set it.
+
+State. Everything a step reads before writing it lives in the arrays :attr:`NedoSolver.data` yields, each with its
+``DataKind``: the simulator saves and restores the STATE arrays with ``scene.get_state()`` / ``scene.reset(state,
+envs_idx)``, a full checkpoint holds the INFO and CONSTANT ones too, and ``scene.destroy()`` frees them all. A stepper
+holding arrays of its own registers them (:meth:`NedoSolver.register_struct`), so the same holds for them: a reset of an
+environment restores its particles and its optimizer history together.
+
+Pins. A kinematic particle (``ACTIVE`` clear, or mass 0) does not stay put: it moves to its target,
+``nedo_state.particles.pin_target``, at the end of each ``scene.step``, linearly over the NeDO steps of the scene step,
+so its velocity is the target's displacement over the scene step. A stepper moves it with
+:func:`func_nedo_pinned_position` and :attr:`NedoSolver.pin_steps_left`. The target starts at the initial position and
+follows :meth:`NedoSolver.set_particles_pos`, so a pin nobody moves keeps its place, as in Newton.
+:meth:`NedoSolver.set_pin_targets` moves it; :meth:`NedoSolver.set_particles_pinned` pins or frees particles after the
+build, in every environment.
+"""
+
+import types
+from collections.abc import Iterator
+from enum import auto
+from typing import TYPE_CHECKING, ClassVar
+
+import genesis as gs
+import numpy as np
+import quadrants as qd
+import torch
+from genesis.engine.render_context import (
+    ArrayRef,
+    DynamicMesh,
+    MeshKey,
+    ScopedRenderContext,
+    SegmentationKeys,
+    Shape,
+    ShapeRoles,
+    select_view_shapes,
+)
+from genesis.engine.simulator import Simulator
+from genesis.engine.solvers.base_solver import ErrorCode, GravityMixin, Solver, TimeBasedMixin
+from genesis.engine.solvers.rigid.data import GeomsState
+from genesis.engine.state_change import StateChange, mutates
+from genesis.utils.data import Config, ConfigItem, DataItem, DataKind, iter_data
+from genesis.utils.misc import qd_isfinite
+
+from eden.engine._surface import require_members
+from eden.engine.solvers.nedo.collision.colliders import NedoColliderShape, collider_shape
+from eden.engine.solvers.nedo.data import (
+    PARTICLE_FLAG_ACTIVE,
+    NedoColliders,
+    NedoCollidersInfo,
+    NedoInfo,
+    NedoParticles,
+    NedoState,
+)
+from eden.engine.solvers.nedo.entity import NedoClothEntity, NedoEntity, NedoSolidEntity
+from eden.engine.solvers.nedo.model import NedoModel, build_model
+from eden.engine.solvers.nedo.options import NedoOptions
+from eden.engine.solvers.nedo.specs import NedoClothSpec, NedoSolidSpec
+
+if TYPE_CHECKING:
+    from genesis.engine.entities.base_entity import EntityDescription
+    from genesis.engine.entities.rigid_entity import RigidEntity
+    from genesis.options.surfaces import Surface
+
+# What the solver overrides or calls on Genesis' solver classes, and the rigid arrays its kernels read by field (see
+# eden.engine._surface). `Simulator.rigid_solver` and `RigidSolver.dyn_state.geoms` are instance attributes, read at every
+# substep; tests/engine/solvers/nedo/test_hosting.py pins what the solver reads through them.
+require_members(
+    __name__,
+    {
+        Solver: (
+            "__setstate__",
+            "_read_data",
+            "_write_data",
+            "build",
+            "clear_errno",
+            "data",
+            "destroy",
+            "register_errors",
+            "set_state",
+        ),
+        GravityMixin: ("_build_gravity",),
+        TimeBasedMixin: ("substep_dt",),
+        Simulator: ("cur_substep_global", "sanitize_envs_idx", "substep_post_coupling", "substep_pre_coupling"),
+        GeomsState: ("pos", "quat"),
+        ScopedRenderContext: ("build", "update_shapes"),
+    },
+)
+
+
+class NedoErrorCode(ErrorCode):
+    """The errors the kernels of the NeDO solver flag per environment, raised at the start of the next step."""
+
+    NEDO_NON_FINITE = auto()
+    NEDO_BODY_CONTACT_OVERFLOW = auto()
+    NEDO_SELF_CONTACT_VT_OVERFLOW = auto()
+    NEDO_SELF_CONTACT_EE_OVERFLOW = auto()
+
+
+class NedoStepper:
+    """What advances the particles by one NeDO step, given to the solver with :meth:`NedoSolver.set_stepper`.
+
+    ``build`` runs once the solver's own arrays exist and before the initial state is saved, so a stepper allocating
+    arrays registers them there (:meth:`NedoSolver.register_struct`) and a reset restores them. ``step`` runs once per
+    NeDO step, with the colliders of the step in ``solver.nedo_state.colliders`` (``pos_prev`` / ``quat_prev`` at its
+    start, ``pos`` / ``quat`` at its end), and writes the particles of ``solver.nedo_state``.
+    """
+
+    def build(self, solver: "NedoSolver") -> None:
+        """Allocate what the stepper holds for the solver's model."""
+
+    def step(self, solver: "NedoSolver") -> None:
+        """Advance the particles of every environment by one NeDO step of ``solver.nedo_info.dt``."""
+        raise NotImplementedError
+
+    def flags_changed(self, solver: "NedoSolver") -> None:
+        """The particle flags changed between two steps (:meth:`NedoSolver.set_particles_pinned`): drop what was
+        learned under the old ones, as the PR's ``notify_model_changed`` binds its optimizer again
+        (``PR/solver_nedo:368-376``). Nothing to drop by default.
+        """
+
+
+class NedoFreeFallStepper(NedoStepper):
+    """The stand-in for NeDO's step: every free particle (``ACTIVE`` and of positive mass) falls under gravity and its
+    external force with semi-implicit Euler, the others move to their pin target (:func:`func_nedo_pinned_position`),
+    and the velocity is the displacement over the step, as Newton's ``_finalize_particles`` computes it. A non-finite position flags ``NEDO_NON_FINITE``.
+    """
+
+    def step(self, solver: "NedoSolver") -> None:
+        kernel_nedo_free_fall(
+            solver.kernel_sizes,
+            solver.nedo_state.particles,
+            solver.nedo_state.errno,
+            solver.nedo_info,
+            int(NedoErrorCode.NEDO_NON_FINITE),
+            solver.pin_steps_left,
+        )
+
+
+class NedoSolver(GravityMixin, TimeBasedMixin, Solver):
+    """
+    Cloth and tetrahedral solids stepped by NeDO, next to Genesis' RigidSolver, whose geoms they collide with.
+
+    Installed on one scene by :func:`~eden.engine.solvers.nedo.hosting.install_nedo_solver`. See the module docstring
+    for the substep it runs, and :mod:`eden.engine.solvers.nedo.data` for its arrays.
+    """
+
+    # The simulator reads this at its construction alone; `install_nedo_solver` maps both NeDO specs to the solver
+    entity_spec_cls: ClassVar[type[gs.entities.Spec]] = NedoClothSpec
+    # Its `data` declares every array it holds with its kind, so the simulator saves, restores and frees them
+    is_checkpointable = True
+
+    def __init__(self, sim: "Simulator", options: NedoOptions) -> None:
+        super().__init__(sim, options)
+        self._options: NedoOptions = options
+        self._n_particles = 0
+        # None until the build picks the NeDO step, unless `set_stepper` sets one first
+        self._stepper: NedoStepper | None = None
+        # The NeDO steps left in the current scene step, the running one included (see `pin_steps_left`)
+        self._pin_steps_left = 1
+        # Set at build
+        self.nedo_state: NedoState | None = None
+        self.nedo_info: NedoInfo | None = None
+        self.render_verts: qd.Tensor | None = None
+        self._model: NedoModel | None = None
+        self._collider_entities: list[RigidEntity] = []
+        self._n_colliders = 0
+        # The loop bounds of the hosting kernels, set by the build
+        self._kernel_sizes: NedoHostingSizes | None = None
+        # The structs registered by the stepper and the modules it builds on, which `data` yields (see
+        # `register_struct`)
+        self._structs = types.SimpleNamespace()
+
+    # ------------------------------------------------------------------------------------
+    # ----------------------------------- add_entity -------------------------------------
+    # ------------------------------------------------------------------------------------
+
+    def add_entity(
+        self,
+        idx: int,
+        surface: "Surface",
+        spec: NedoClothSpec | NedoSolidSpec,
+        desc: "EntityDescription | None" = None,
+    ) -> NedoEntity:
+        if desc is not None:
+            spec = desc.spec
+        if isinstance(spec, NedoClothSpec):
+            entity_cls = NedoClothEntity
+        elif isinstance(spec, NedoSolidSpec):
+            entity_cls = NedoSolidEntity
+        else:
+            gs.raise_exception(
+                "The NeDO solver simulates the entities of `NedoClothSpec` and `NedoSolidSpec` "
+                f"(eden.engine.solvers.nedo.specs), got {type(spec).__name__}."
+            )
+        entity = entity_cls(
+            idx=idx,
+            scene=self._sim.scene,
+            solver=self,
+            surface=surface,
+            spec=spec,
+            idx_in_solver=self.n_entities,
+            particle_start=self._n_particles,
+        )
+        self._entities.append(entity)
+        self._n_particles += entity.n_particles
+        return entity
+
+    # ------------------------------------------------------------------------------------
+    # -------------------------------------- stepper -------------------------------------
+    # ------------------------------------------------------------------------------------
+
+    def set_stepper(self, stepper: NedoStepper) -> None:
+        """Set what advances the particles by one NeDO step. Only before the scene is built, since the stepper builds
+        with the solver.
+        """
+        if self._is_built:
+            gs.raise_exception(
+                "The stepper of the NeDO solver builds with the scene: set it before `scene.build()`, then build."
+            )
+        if not isinstance(stepper, NedoStepper):
+            gs.raise_exception(f"`set_stepper` takes a NedoStepper, got {type(stepper).__name__}.")
+        self._stepper = stepper
+
+    @property
+    def stepper(self) -> NedoStepper | None:
+        """What advances the particles by one NeDO step (see :meth:`set_stepper`); None before the build if no stepper
+        was set.
+        """
+        return self._stepper
+
+    def register_struct(self, name: str, struct) -> None:
+        """Hold a struct of arrays (a ``genesis.utils.data.Data``, or a dataclass of quadrants arrays with a ``kind``)
+        so that the scene saves, restores and frees its arrays as it does the solver's own. Reachable as
+        ``solver.structs.<name>``.
+
+        Call it from ``NedoStepper.build``, before the initial state of the scene is saved.
+        """
+        if hasattr(self._structs, name):
+            gs.raise_exception(
+                f"The NeDO solver already holds a struct named '{name}'; the names held are {sorted(vars(self._structs))}."
+            )
+        setattr(self._structs, name, struct)
+        if self._is_built:
+            self.changelog.register_arrays(self.data)
+
+    @property
+    def structs(self) -> types.SimpleNamespace:
+        """The structs registered with :meth:`register_struct`, by name."""
+        return self._structs
+
+    # ------------------------------------------------------------------------------------
+    # ------------------------------------ build -----------------------------------------
+    # ------------------------------------------------------------------------------------
+
+    @gs.assert_unbuilt
+    def build(self, n_envs: int) -> None:
+        super().build(n_envs)
+        if not self.is_active:
+            self._is_built = True
+            return
+        if self._requires_grad:
+            gs.raise_exception("The NeDO solver does not support differentiable simulation (`requires_grad=True`).")
+        if self._force_fields.fields:
+            gs.raise_exception(
+                f"The NeDO solver applies no force field, and this scene holds "
+                f"{[type(force_field).__name__ for force_field in self._force_fields.fields]}. Remove them, or set the "
+                "force on the particles with `NedoEntity.set_particles_external_force`."
+            )
+
+        self._model = self._build_model()
+        colliders = self._resolve_colliders()
+        self._n_colliders = len(colliders)
+        self._kernel_sizes = NedoHostingSizes(
+            particles=self._n_particles, envs=self.n_envs_, colliders=self._n_colliders
+        )
+        subcycles = self._options.subcycles
+        sizes = {"envs": self.n_envs_, "particles": self._n_particles, "colliders": self._n_colliders}
+        self.nedo_state = NedoState(sizes=sizes, env_first=False)
+        self.nedo_info = NedoInfo(
+            sizes=dict(
+                sizes,
+                subcycle_bounds=subcycles + 1,
+                collider_verts=sum(len(c.verts) for c in colliders if c.verts is not None),
+                collider_faces=sum(len(c.faces) for c in colliders if c.faces is not None),
+            ),
+            # The duration of a step is rounded once, from the substep the simulator settled (see `Simulator.build`)
+            values={"dt": float(np.float32(self._substep_dt / subcycles))},
+        )
+        self.render_verts = qd.tensor(
+            qd.types.vector(3, gs.qd_float),
+            shape=(self._n_particles, self.n_envs_),
+            backend=qd.Backend.NDARRAY if gs.use_ndarray else qd.Backend.FIELD,
+        )
+        self._fill_info(colliders)
+        self._fill_state()
+        self.register_errors(
+            self.nedo_state.errno,
+            {
+                NedoErrorCode.NEDO_NON_FINITE: lambda: (
+                    "A NeDO particle position became non-finite (nan or inf). Check the external forces and the pose "
+                    "of the rigid colliders over the step, or shorten the step (`SimOptions.substeps` or "
+                    "`NedoOptions.subcycles`)."
+                ),
+                NedoErrorCode.NEDO_BODY_CONTACT_OVERFLOW: lambda: (
+                    f"A NeDO particle came within contact reach of more than "
+                    f"{min(self._options.body_contact_slots, self._n_colliders)} rigid geoms in one step, and the "
+                    "contacts past that were dropped. Raise `NedoOptions.body_contact_slots` (now "
+                    f"{self._options.body_contact_slots}; at most {self._n_colliders}, the number of colliders), or "
+                    "shrink `NedoOptions.soft_contact_gap`."
+                ),
+                NedoErrorCode.NEDO_SELF_CONTACT_VT_OVERFLOW: lambda: (
+                    "NeDO self-contact: a vertex found more vertex-triangle pairs within self_contact_margin + "
+                    "self_contact_gap than NedoOptions.vertex_contact_buffer_size "
+                    f"({self._options.vertex_contact_buffer_size}) holds, in environments "
+                    f"{self._flagged_envs(NedoErrorCode.NEDO_SELF_CONTACT_VT_OVERFLOW)}. The extra pairs were dropped, "
+                    "so those vertices can pass through triangles. Fix: raise vertex_contact_buffer_size (each slot "
+                    "costs 4 float32 vectors per particle per environment), or lower self_contact_margin / "
+                    "self_contact_gap. Masking the error flag leaves the dropped pairs dropped."
+                ),
+                NedoErrorCode.NEDO_SELF_CONTACT_EE_OVERFLOW: lambda: (
+                    "NeDO self-contact: an edge found more edge-edge pairs within self_contact_margin + "
+                    "self_contact_gap than NedoOptions.edge_contact_buffer_size "
+                    f"({self._options.edge_contact_buffer_size}) holds, in environments "
+                    f"{self._flagged_envs(NedoErrorCode.NEDO_SELF_CONTACT_EE_OVERFLOW)}. The extra pairs were dropped, "
+                    "so those edges can pass through each other. Fix: raise edge_contact_buffer_size (each slot costs "
+                    "2 float32 vectors per bending edge per environment), or lower self_contact_margin / "
+                    "self_contact_gap. Masking the error flag leaves the dropped pairs dropped."
+                ),
+            },
+        )
+        self._build_gravity(self.nedo_info.gravity)
+        for entity in self._entities:
+            entity._build()
+        if self._stepper is None:
+            # stepper.py imports this module
+            from eden.engine.solvers.nedo.stepper import NedoLearnedStepper
+
+            self._stepper = NedoLearnedStepper()
+        self._stepper.build(self)
+        self._is_built = True
+        # The arrays are tracked once they exist (see `ChangeLog.register_arrays`)
+        self.changelog.register_arrays(self.data)
+
+    def _resolve_colliders(self) -> "list[NedoColliderShape]":
+        """The rigid geoms the particles collide with, in the order of `NedoOptions.colliders`' entities and their geoms.
+
+        The RigidSolver builds after this solver, so its entities, links and geoms are read from the scene as added.
+        """
+        rigid_entities = list(self._sim.rigid_solver.entities)
+        names = [entity.name for entity in rigid_entities]
+        options = self._options
+        named = set(options.colliders) if options.colliders != "all" else set()
+        unknown = sorted((named | set(options.colliders_contact)) - set(names))
+        if unknown:
+            gs.raise_exception(
+                f"NedoOptions names the rigid entities {unknown} (`colliders` or `colliders_contact`), which no "
+                f"RigidSolver entity of this scene is called. The rigid entities are {names}. Pass some of these names, "
+                "or `colliders='all'`."
+            )
+        self._collider_entities = [
+            entity for entity in rigid_entities if options.colliders == "all" or entity.name in named
+        ]
+        colliders = []
+        for entity in self._collider_entities:
+            if entity._enable_heterogeneous:
+                gs.raise_exception(
+                    f"Rigid entity '{entity.name}' is heterogeneous (a morph per environment), which the NeDO colliders "
+                    "do not follow yet: they hold one set of geoms for every environment. Leave it out of "
+                    "`NedoOptions.colliders`."
+                )
+            contact = options.contact_of(entity.name)
+            colliders.extend(collider_shape(geom, entity, contact) for geom in entity.geoms)
+        return colliders
+
+    def _build_model(self) -> NedoModel:
+        """The host model of the scene's NeDO objects, in the order of the entities."""
+        try:
+            return build_model([entity.mesh for entity in self._entities], scale_by=self._options.scale_by)
+        except ValueError as error:
+            gs.raise_exception_from(f"The NeDO objects of this scene cannot be simulated: {error}", error)
+
+    def _fill_info(self, colliders) -> None:
+        model = self._model
+        particles_info = self.nedo_info.particles
+        particles_info.rest_pos.from_numpy(model.particle_q)
+        particles_info.mass.from_numpy(model.particle_mass)
+        particles_info.inv_mass.from_numpy(model.particle_inv_mass)
+        particles_info.radius.from_numpy(model.particle_radius)
+        particles_info.flags.from_numpy(model.particle_flags)
+        particles_info.entity_idx.from_numpy(model.particle_object)
+        particles_info.group.from_numpy(model.particle_group)
+
+        if self._n_colliders:
+            colliders_info = self.nedo_info.colliders
+
+            def put(array, values, dtype) -> None:
+                array.from_numpy(np.ascontiguousarray(np.array(values, dtype=dtype)))
+
+            put(colliders_info.geom_idx, [c.geom_idx for c in colliders], np.int32)
+            put(colliders_info.link_idx, [c.link_idx for c in colliders], np.int32)
+            put(colliders_info.entity_idx, [c.entity_idx for c in colliders], np.int32)
+            put(colliders_info.type, [c.type for c in colliders], np.int32)
+            put(colliders_info.params, [c.params for c in colliders], np.float32)
+            put(colliders_info.bound, [c.bound for c in colliders], np.float32)
+            for name in ("ke", "kd", "mu", "margin"):
+                put(getattr(colliders_info, name), [getattr(c.contact, name) for c in colliders], np.float32)
+            # The meshes of the MESH colliders, one after the other, faces re-indexed into the joined vertices
+            face_start, face_end, verts, faces = [], [], [], []
+            n_verts = n_faces = 0
+            for collider in colliders:
+                face_start.append(n_faces)
+                if collider.faces is not None:
+                    verts.append(collider.verts)
+                    faces.append(collider.faces + n_verts)
+                    n_verts += len(collider.verts)
+                    n_faces += len(collider.faces)
+                face_end.append(n_faces)
+            put(colliders_info.face_start, face_start, np.int32)
+            put(colliders_info.face_end, face_end, np.int32)
+            if n_faces:
+                meshes = self.nedo_info.collider_meshes
+                put(meshes.verts, np.concatenate(verts), np.float32)
+                put(meshes.faces, np.concatenate(faces), np.int32)
+
+        subcycles = self._options.subcycles
+        bounds = np.arange(subcycles + 1, dtype=np.float64) / subcycles
+        self.nedo_info.subcycle_bounds.from_numpy(bounds.astype(np.float32))
+
+    def _fill_state(self) -> None:
+        """Put the particles of every environment at their initial position and velocity, with no external force."""
+        n_envs = self.n_envs_
+        particles = self.nedo_state.particles
+        # The arrays hold the environment last: (n_particles, n_envs, 3)
+        pos, vel = self._model.particle_q, self._model.particle_qd
+        particles.pos.from_numpy(np.ascontiguousarray(np.broadcast_to(pos[:, None], (len(pos), n_envs, 3))))
+        particles.vel.from_numpy(np.ascontiguousarray(np.broadcast_to(vel[:, None], (len(vel), n_envs, 3))))
+        particles.external_force.fill(0.0)
+        particles.pos_prev.from_numpy(np.ascontiguousarray(np.broadcast_to(pos[:, None], (len(pos), n_envs, 3))))
+        particles.pin_target.from_numpy(np.ascontiguousarray(np.broadcast_to(pos[:, None], (len(pos), n_envs, 3))))
+
+    def _flagged_envs(self, code: "NedoErrorCode") -> list[int]:
+        """The environments whose latched error flags hold `code`, for an error report."""
+        return torch.nonzero(self._errno_latched & int(code)).flatten().tolist()
+
+    # ------------------------------------------------------------------------------------
+    # ------------------------------------- stepping -------------------------------------
+    # ------------------------------------------------------------------------------------
+
+    def substep_pre_coupling(self) -> None:
+        if self.is_active and self._n_colliders:
+            kernel_nedo_read_colliders(
+                self._kernel_sizes,
+                self.nedo_state.colliders,
+                self.nedo_info.colliders,
+                self._sim.rigid_solver.dyn_state.geoms,
+            )
+
+    def substep_post_coupling(self) -> None:
+        if not self.is_active:
+            return
+        subcycles, substeps = self._options.subcycles, self._sim.substeps
+        i_substep = self._sim.cur_substep_global % substeps
+        for i_subcycle in range(subcycles):
+            self.step_colliders(i_subcycle)
+            self._pin_steps_left = (substeps - 1 - i_substep) * subcycles + (subcycles - i_subcycle)
+            self._stepper.step(self)
+
+    def step_colliders(self, i_subcycle: int) -> None:
+        """Write the collider poses at the start and the end of NeDO step `i_subcycle` of the running substep, between
+        the poses :meth:`substep_pre_coupling` read and the ones the rigid solver ends the substep on. The first NeDO step
+        reads the end poses too, in the same launch. Nothing without colliders.
+        """
+        if self._n_colliders:
+            kernel_nedo_step_colliders(
+                self._kernel_sizes,
+                i_subcycle == 0,
+                i_subcycle,
+                self.nedo_state.colliders,
+                self.nedo_info,
+                self._sim.rigid_solver.dyn_state.geoms,
+            )
+
+    @property
+    def kernel_sizes(self) -> "NedoHostingSizes":
+        """The loop bounds of the hosting kernels, a template argument of each (see :class:`NedoHostingSizes`)."""
+        return self._kernel_sizes
+
+    @property
+    def pin_steps_left(self) -> int:
+        """The NeDO steps left in the running ``scene.step``, the one being run included: 1 on its last NeDO step. A
+        stepper hands it to :func:`func_nedo_pinned_position` as a kernel argument, so that the pins reach their
+        targets as the scene step ends.
+        """
+        return self._pin_steps_left
+
+    # ------------------------------------------------------------------------------------
+    # ----------------------------------- state get/set ----------------------------------
+    # ------------------------------------------------------------------------------------
+
+    @property
+    def data(self) -> Iterator[DataItem | ConfigItem]:
+        """Yield every array the solver and the structs registered with it hold, under its kind."""
+        if self.nedo_info is not None:
+            yield from iter_data(self, "nedo_info")
+        if self.nedo_state is not None:
+            yield from iter_data(self, "nedo_state")
+        if self.render_verts is not None:
+            # Written from the positions whenever the bodies are drawn
+            yield from iter_data(self, "render_verts", DataKind.SCRATCH)
+        for name in vars(self._structs):
+            yield from iter_data(self._structs, name)
+
+    # ------------------------------------------------------------------------------------
+    # ---------------------------------------- io ----------------------------------------
+    # ------------------------------------------------------------------------------------
+
+    def _read_particles(self, array: qd.Tensor, particles_idx, envs_idx) -> torch.Tensor:
+        tensor = self._read_data(array, envs_idx, particles_idx, copy=True)
+        return tensor[0] if self.n_envs == 0 else tensor
+
+    def get_particles_pos(self, particles_idx=None, envs_idx=None) -> torch.Tensor:
+        """Position of some particles in m, in the frame of each environment, float32.
+
+        Parameters
+        ----------
+        particles_idx : None | int | array_like, shape ([M,] N), optional
+            Indices of the particles among the solver's, all of them if None. Defaults to None.
+        envs_idx : None | int | array_like, shape (M,), optional
+            The environments, all of them if None. Defaults to None.
+
+        Returns
+        -------
+        torch.Tensor, shape ([M,] N, 3)
+            The positions; no environment dimension in a scene without parallel environments.
+        """
+        return self._read_particles(self.nedo_state.particles.pos, particles_idx, envs_idx)
+
+    def get_particles_vel(self, particles_idx=None, envs_idx=None) -> torch.Tensor:
+        """Velocity of some particles in m/s, the displacement of the last step over its duration (see
+        :meth:`get_particles_pos`).
+        """
+        return self._read_particles(self.nedo_state.particles.vel, particles_idx, envs_idx)
+
+    def get_particles_external_force(self, particles_idx=None, envs_idx=None) -> torch.Tensor:
+        """External force on some particles in N (see :meth:`get_particles_pos`)."""
+        return self._read_particles(self.nedo_state.particles.external_force, particles_idx, envs_idx)
+
+    def _write_particles(self, array: qd.Tensor, values, particles_idx, envs_idx) -> None:
+        self._write_data(
+            array,
+            values,
+            particles_idx,
+            self._n_particles,
+            "particles_idx",
+            envs_idx,
+            element_shape=(3,),
+            dtype=torch.float32,
+        )
+        if gs.use_zerocopy and gs.backend == gs.metal:
+            torch.mps.synchronize()
+
+    @gs.assert_built
+    @mutates(differentiable=False)
+    def set_particles_pos(self, pos, particles_idx=None, envs_idx=None) -> None:
+        """Set the position of some particles in m, in the frame of each environment. The velocity is left as it is.
+
+        Overwriting the positions of an environment clears the errors its former state flagged.
+
+        Parameters
+        ----------
+        pos : array_like, shape ([M,] [N,] 3)
+            The positions, rounded to float32.
+        particles_idx : None | int | array_like, shape ([M,] N), optional
+            Indices of the particles among the solver's, all of them if None. Defaults to None.
+        envs_idx : None | int | array_like, shape (M,), optional
+            The environments, all of them if None. Defaults to None.
+        """
+        particles = self.nedo_state.particles
+        self._write_particles(particles.pos, pos, particles_idx, envs_idx)
+        # A pin put somewhere stays there until its target is set
+        self._write_particles(particles.pin_target, pos, particles_idx, envs_idx)
+        self.clear_errno(envs_idx)
+
+    @gs.assert_built
+    @mutates(differentiable=False)
+    def set_particles_vel(self, vel, particles_idx=None, envs_idx=None) -> None:
+        """Set the velocity of some particles in m/s (see :meth:`set_particles_pos`)."""
+        self._write_particles(self.nedo_state.particles.vel, vel, particles_idx, envs_idx)
+
+    @gs.assert_built
+    @mutates(differentiable=False)
+    def set_particles_external_force(self, force, particles_idx=None, envs_idx=None) -> None:
+        """Set the external force on some particles in N, held until it is set again (see :meth:`set_particles_pos`)."""
+        self._write_particles(self.nedo_state.particles.external_force, force, particles_idx, envs_idx)
+
+    def get_pin_targets(self, particles_idx=None, envs_idx=None) -> torch.Tensor:
+        """Where some particles go at the end of the next step if they are kinematic, in m (see
+        :meth:`set_pin_targets` and :meth:`get_particles_pos`).
+        """
+        return self._read_particles(self.nedo_state.particles.pin_target, particles_idx, envs_idx)
+
+    @gs.assert_built
+    @mutates(differentiable=False)
+    def set_pin_targets(self, pos, particles_idx=None, envs_idx=None) -> None:
+        """Set where some particles are at the end of the next ``scene.step`` if they are kinematic (``ACTIVE``
+        clear, or mass 0), in m, in the frame of each environment.
+
+        Over the step a kinematic particle moves linearly from where it is to its target, so its velocity is the
+        displacement over the step, and it ends on the target exactly. The target holds until it is set again: a pin
+        stays on it. A free particle keeps its target unused until it is pinned (:meth:`set_particles_pinned`). The
+        targets are part of the state that ``scene.get_state()`` saves. The write launches no read back to the host.
+
+        Parameters
+        ----------
+        pos : array_like, shape ([M,] [N,] 3)
+            The targets, rounded to float32.
+        particles_idx : None | int | array_like, shape ([M,] N), optional
+            Indices of the particles among the solver's, all of them if None. Defaults to None.
+        envs_idx : None | int | array_like, shape (M,), optional
+            The environments, all of them if None. Defaults to None.
+        """
+        self._write_particles(self.nedo_state.particles.pin_target, pos, particles_idx, envs_idx)
+
+    def get_particles_pinned(self, particles_idx=None) -> torch.Tensor:
+        """Whether some particles are pinned (``ACTIVE`` clear), the same in every environment.
+
+        Parameters
+        ----------
+        particles_idx : None | int | array_like, shape (N,), optional
+            Indices of the particles among the solver's, all of them if None. Defaults to None.
+
+        Returns
+        -------
+        torch.Tensor, shape (N,)
+            True where the particle is pinned. A particle of mass 0 does not move either, pinned or not.
+        """
+        flags = torch.as_tensor(self.nedo_info.particles.flags.to_numpy(), device=gs.device)
+        pinned = (flags & PARTICLE_FLAG_ACTIVE) == 0
+        return pinned if particles_idx is None else pinned[self._host_particles_idx(particles_idx)]
+
+    @gs.assert_built
+    def set_particles_pinned(self, pinned: bool, particles_idx=None) -> None:
+        """Pin some particles, or free them, in every environment, between two steps.
+
+        A pinned particle clears Newton's ``ACTIVE`` flag: the step neither moves it by its dynamics nor detects its
+        contacts, and it follows its target (:meth:`set_pin_targets`), which pinning sets to where it is in each
+        environment, so it stays there. A freed particle moves by its dynamics from the next step, starting from the
+        velocity of its last step. The pins are part of the model, not of the state: ``scene.reset`` keeps them.
+
+        Parameters
+        ----------
+        pinned : bool
+            True to pin, False to free.
+        particles_idx : None | int | array_like, shape (N,), optional
+            Indices of the particles among the solver's, all of them if None. Defaults to None.
+        """
+        idx = self._host_particles_idx(particles_idx)
+        info = self.nedo_info.particles
+        flags = info.flags.to_numpy()
+        if not pinned:
+            massless = idx[info.mass.to_numpy()[idx] <= 0.0]
+            if len(massless):
+                gs.raise_exception(
+                    f"Cannot free NeDO particles {massless[:10].tolist()}{' ...' if len(massless) > 10 else ''}: their "
+                    "mass is 0, so they would stay kinematic. A NedoClothGrid or NedoSoftGrid gives its fixed sides "
+                    "(`fix_left`, ...) mass 0, as Newton's builder does. To free them later, build the grid without "
+                    "fixed sides and pin those particles after the build with `set_particles_pinned(True, ...)`."
+                )
+            flags[idx] |= PARTICLE_FLAG_ACTIVE
+        else:
+            flags[idx] &= ~np.int32(PARTICLE_FLAG_ACTIVE)
+            # A new pin stays where it is
+            particles = self.nedo_state.particles
+            self._write_particles(particles.pin_target, self._read_particles(particles.pos, idx, None), idx, None)
+        info.flags.from_numpy(flags)
+        self._stepper.flags_changed(self)
+
+    def _host_particles_idx(self, particles_idx) -> np.ndarray:
+        """Particle indices on the host, checked against the solver's particles."""
+        if particles_idx is None:
+            return np.arange(self._n_particles)
+        if isinstance(particles_idx, torch.Tensor):
+            particles_idx = particles_idx.cpu().numpy()
+        idx = np.atleast_1d(np.asarray(particles_idx))
+        if idx.ndim != 1 or not np.issubdtype(idx.dtype, np.integer):
+            gs.raise_exception(f"`particles_idx` takes integer indices in one dimension, got {particles_idx!r}.")
+        if len(idx) and (idx.min() < 0 or idx.max() >= self._n_particles):
+            gs.raise_exception(
+                f"`particles_idx` {idx.tolist()[:10]} is out of the solver's {self._n_particles} particles "
+                f"[0, {self._n_particles})."
+            )
+        return idx
+
+    def get_colliders_pose(self, which: str = "end", envs_idx=None) -> tuple[torch.Tensor, torch.Tensor]:
+        """The poses of the colliders the last substep read, float32: position (m) and quaternion (wxyz).
+
+        Parameters
+        ----------
+        which : str
+            "start" (before the rigid substep), "end" (after it), "prev" / "step" (the start / end of the last NeDO
+            step).
+        envs_idx : None | int | array_like, shape (M,), optional
+            The environments, all of them if None. Defaults to None.
+
+        Returns
+        -------
+        tuple[torch.Tensor, torch.Tensor], shapes ([M,] n_colliders, 3) and ([M,] n_colliders, 4)
+            The positions and the orientations, in the order of :attr:`colliders_geom_idx`.
+        """
+        names = {
+            "start": ("pos_start", "quat_start"),
+            "end": ("pos_end", "quat_end"),
+            "prev": ("pos_prev", "quat_prev"),
+        }
+        names["step"] = ("pos", "quat")
+        if which not in names:
+            gs.raise_exception(f"`which` is one of {sorted(names)}, got {which!r}.")
+        colliders = self.nedo_state.colliders
+        pos, quat = (self._read_particles(getattr(colliders, name), None, envs_idx) for name in names[which])
+        return pos, quat
+
+    def _update_render(self) -> None:
+        """Write the render vertices of every environment from the particle positions."""
+        kernel_nedo_render_verts(self._kernel_sizes, self.render_verts, self.nedo_state.particles.pos)
+
+    # ------------------------------------------------------------------------------------
+    # ----------------------------------- properties -------------------------------------
+    # ------------------------------------------------------------------------------------
+
+    @property
+    def is_active(self) -> bool:
+        # Counted from the entities, so the answer stands before the build (see `Simulator.build`)
+        return self._n_particles > 0
+
+    @property
+    def options(self) -> NedoOptions:
+        return self._options
+
+    @property
+    def model(self) -> NedoModel | None:
+        """The host model of the scene's NeDO objects (:func:`eden.engine.solvers.nedo.model.build_model`), None until
+        the scene is built.
+        """
+        return self._model
+
+    @property
+    def n_particles(self) -> int:
+        return self._n_particles
+
+    @property
+    def n_colliders(self) -> int:
+        return self._n_colliders
+
+    @property
+    def collider_entities(self) -> "list[RigidEntity]":
+        """The rigid entities the particles collide with, as `NedoOptions.colliders` resolved at build."""
+        return self._collider_entities
+
+    @property
+    def colliders_geom_idx(self) -> np.ndarray:
+        """The Genesis geom of each collider."""
+        return self.nedo_info.colliders.geom_idx.to_numpy()[: self._n_colliders]
+
+
+class NedoScopedRenderContext(ScopedRenderContext[NedoSolver]):
+    """The surfaces of the NeDO bodies: one mesh per entity whose vertices stand at its particles, drawn with the
+    entity's surface and redrawn after every change of the solver's geometry (a substep, a setter, a reset).
+
+    A cloth draws its triangles, a solid the boundary triangles of its tetrahedra (``NedoEntity.surface_faces``).
+    """
+
+    def build(self) -> None:
+        solver = self.owner
+        # Every surface views the render vertices of the whole solver, so that a renderer reads them once for all
+        verts = ArrayRef(solver.render_verts)
+        shapes = []
+        for entity in solver.entities:
+            if any(isinstance(texture, gs.textures.DynamicTexture) for _, texture in entity.surface):
+                gs.raise_exception(
+                    f"NeDO entity '{entity.name}' declares a gs.textures.DynamicTexture on its surface, which the NeDO "
+                    "solver does not draw. Give it a static texture or a color instead."
+                )
+            shapes.append(
+                DynamicMesh(
+                    entity.surface_faces,
+                    entity.surface,
+                    verts,
+                    None,
+                    SegmentationKeys(entity.idx, entity.idx, MeshKey(entity.idx, 0)),
+                    verts_idx=np.arange(entity.particle_start, entity.particle_end, dtype=gs.np_int),
+                    roles=ShapeRoles.of(entity.idx, is_looks=True, is_debug=False),
+                    invalidated_by={solver: (StateChange.GEOMETRY,)},
+                )
+            )
+        self._shapes = tuple(shapes)
+
+    def update_shapes(self, envs_idx: torch.Tensor | None, view: str) -> tuple[Shape, ...]:
+        # The render vertices of every environment are written at once
+        if envs_idx is not None:
+            self.owner._update_render()
+        return select_view_shapes(self._shapes, view)
+
+
+# ------------------------------------------------------------------------------------
+# -------------------------------------- kernels -------------------------------------
+# ------------------------------------------------------------------------------------
+
+
+class NedoHostingSizes(Config):
+    """The loop bounds of the hosting kernels and Newton's ``ACTIVE`` bit, compile-time: a range over a runtime array
+    shape would launch a saturating grid after a one-thread kernel that computes the bound.
+    """
+
+    particles: int
+    envs: int
+    colliders: int
+    active_flag: int = PARTICLE_FLAG_ACTIVE
+
+
+@qd.kernel(fastcache=True)
+def kernel_nedo_read_colliders(
+    sizes: qd.template(), colliders: NedoColliders, colliders_info: NedoCollidersInfo, geoms_state: GeomsState
+):
+    """Copy the pose of every collider's geom, rounded to float32, to the start poses of the substep."""
+    for i_c, i_b in qd.ndrange(sizes.colliders, sizes.envs):
+        i_g = colliders_info.geom_idx[i_c]
+        colliders.pos_start[i_c, i_b] = qd.cast(geoms_state.pos[i_g, i_b], qd.f32)
+        colliders.quat_start[i_c, i_b] = qd.cast(geoms_state.quat[i_g, i_b], qd.f32)
+
+
+@qd.func
+def func_nedo_pose_at(t, pos_start, quat_start, pos_end, quat_end):
+    """The pose a fraction `t` of the way from the start pose to the end pose: the position interpolated linearly, the
+    orientation by normalized linear interpolation on the hemisphere of the start. The two ends are exact copies.
+
+    Everything is float32: a bare literal would be of Genesis' precision, which promotes the expression under 64 bits.
+    """
+    pos = pos_start
+    quat = quat_start
+    if t >= qd.f32(1.0):
+        pos = pos_end
+        quat = quat_end
+    elif t > qd.f32(0.0):
+        s = qd.f32(1.0) - t
+        t_signed = t if quat_start.dot(quat_end) >= qd.f32(0.0) else -t
+        pos = s * pos_start + t * pos_end
+        quat = s * quat_start + t_signed * quat_end
+        # Of norm at least 1/sqrt(2), the two ends lying on one hemisphere
+        quat = quat / qd.sqrt(quat.dot(quat))
+    return pos, quat
+
+
+@qd.kernel(fastcache=True)
+def kernel_nedo_step_colliders(
+    sizes: qd.template(),
+    read_end: qd.template(),
+    i_subcycle: qd.i32,
+    colliders: NedoColliders,
+    nedo_info: NedoInfo,
+    geoms_state: GeomsState,
+):
+    """Write the poses of the colliders at the start and the end of NeDO step `i_subcycle` of the substep. With
+    `read_end`, first copy the pose of every collider's geom, rounded to float32, to the end poses of the substep.
+
+    Every scalar is read inside the loop: a statement outside it would be a one-thread launch of its own.
+    """
+    for i_c, i_b in qd.ndrange(sizes.colliders, sizes.envs):
+        if qd.static(read_end):
+            i_g = nedo_info.colliders.geom_idx[i_c]
+            colliders.pos_end[i_c, i_b] = qd.cast(geoms_state.pos[i_g, i_b], qd.f32)
+            colliders.quat_end[i_c, i_b] = qd.cast(geoms_state.quat[i_g, i_b], qd.f32)
+        t_prev = nedo_info.subcycle_bounds[i_subcycle]
+        t = nedo_info.subcycle_bounds[i_subcycle + 1]
+        pos_start, quat_start = colliders.pos_start[i_c, i_b], colliders.quat_start[i_c, i_b]
+        pos_end, quat_end = colliders.pos_end[i_c, i_b], colliders.quat_end[i_c, i_b]
+        pos_prev, quat_prev = func_nedo_pose_at(t_prev, pos_start, quat_start, pos_end, quat_end)
+        pos, quat = func_nedo_pose_at(t, pos_start, quat_start, pos_end, quat_end)
+        colliders.pos_prev[i_c, i_b] = pos_prev
+        colliders.quat_prev[i_c, i_b] = quat_prev
+        colliders.pos[i_c, i_b] = pos
+        colliders.quat[i_c, i_b] = quat
+
+
+@qd.func
+def func_nedo_pinned_position(pos, target, steps_left: qd.i32):
+    """Where a kinematic particle at `pos` is at the end of this NeDO step: on `target` when the scene step ends with
+    it (`steps_left` 1, see :attr:`NedoSolver.pin_steps_left`), else a `1 / steps_left` share of the way there. Over
+    the NeDO steps of a scene step that is a straight line at constant speed from where the particle started.
+    """
+    out = target
+    if steps_left > 1:
+        out = pos + (target - pos) / qd.cast(steps_left, qd.f32)
+    return out
+
+
+@qd.kernel(fastcache=True)
+def kernel_nedo_free_fall(
+    sizes: qd.template(),
+    particles: NedoParticles,
+    errno: qd.Tensor,
+    nedo_info: NedoInfo,
+    non_finite_code: qd.i32,
+    steps_left: qd.i32,
+):
+    """One step of `NedoFreeFallStepper`: semi-implicit Euler for the free particles, the kinematic ones on their way
+    to their pin target, Newton's velocity update for all.
+
+    Each environment's error flags are a bitwise OR of its particles', an integer reduction whose result does not
+    depend on the order of the threads.
+    """
+    for i_p, i_b in qd.ndrange(sizes.particles, sizes.envs):
+        dt = nedo_info.dt[None]
+        pos = particles.pos[i_p, i_b]
+        particles.pos_prev[i_p, i_b] = pos
+        mass = nedo_info.particles.mass[i_p]
+        if (nedo_info.particles.flags[i_p] & sizes.active_flag) != 0 and mass > qd.f32(0.0):
+            gravity = qd.cast(nedo_info.gravity[i_b], qd.f32)
+            vel = particles.vel[i_p, i_b] + dt * (
+                gravity + particles.external_force[i_p, i_b] * nedo_info.particles.inv_mass[i_p]
+            )
+            pos_new = pos + dt * vel
+            particles.pos[i_p, i_b] = pos_new
+            particles.vel[i_p, i_b] = (pos_new - pos) / dt
+            # A magnitude test, which fast math keeps, unlike `qd.math.isnan` (see `qd_isfinite`)
+            if not qd_isfinite(pos_new):
+                qd.atomic_or(errno[i_b], non_finite_code)
+        else:
+            pos_new = func_nedo_pinned_position(pos, particles.pin_target[i_p, i_b], steps_left)
+            particles.pos[i_p, i_b] = pos_new
+            particles.vel[i_p, i_b] = (pos_new - pos) / dt
+
+
+@qd.kernel(fastcache=True)
+def kernel_nedo_render_verts(sizes: qd.template(), render_verts: qd.Tensor, pos: qd.Tensor):
+    """Copy the particle positions to the render vertices, in Genesis' precision."""
+    for i_p, i_b in qd.ndrange(sizes.particles, sizes.envs):
+        render_verts[i_p, i_b] = qd.cast(pos[i_p, i_b], gs.qd_float)

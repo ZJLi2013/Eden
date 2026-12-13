@@ -1,0 +1,59 @@
+"""NeDO, the Neural Dynamics Optimizer solver, hosted by Eden on stock Genesis.
+
+A port to quadrants of the particle side of ``SolverNeDO`` from newton-physics/newton-neural pull request 8 (head
+``64911417``, Apache-2.0): the step of Newton's ``SolverVBD`` whose iterations are a force pass and a learned
+optimizer (NeDO deformable) for cloth and tetrahedral solids, coupled one way to Genesis' rigid bodies.
+
+**Provenance.** Written anew against the pull request and Newton 1.8.0; no module is copied from either. The hosting
+follows the MochiSolver's (:mod:`eden.engine.solvers.mochi.hosting`), with one difference: the NeDO solver shares the
+scene with Genesis' RigidSolver and sits ahead of it in the simulator's solvers (see :mod:`.hosting`).
+
+- :mod:`.options`: ``NedoOptions`` and the per-collider contact parameters ``NedoColliderContact``;
+- :mod:`.materials`, :mod:`.specs`: the ``NedoCloth`` and ``NedoElastic`` materials, their specs, and the grid morphs
+  ``NedoClothGrid`` and ``NedoSoftGrid``;
+- :mod:`.entity`: the cloth and solid entities, which turn a morph into the input of :mod:`.model`;
+- :mod:`.data`: the solver's arrays, environment last, each with its ``DataKind``;
+- :mod:`.solver`: the Genesis solver, its substep hooks, state and render context;
+- :mod:`.hosting`: installing the solver on one scene.
+"""
+
+import importlib
+from typing import Any
+
+# Re-exported lazily (PEP 562), so that importing the options or the materials loads no kernel.
+_LAZY_NAMES = {
+    "NedoCloth": "eden.engine.solvers.nedo.materials",
+    "NedoClothEntity": "eden.engine.solvers.nedo.entity",
+    "NedoClothGrid": "eden.engine.solvers.nedo.specs",
+    "NedoClothSpec": "eden.engine.solvers.nedo.specs",
+    "NedoColliderContact": "eden.engine.solvers.nedo.options",
+    "NedoElastic": "eden.engine.solvers.nedo.materials",
+    "NedoEntity": "eden.engine.solvers.nedo.entity",
+    "NedoOptions": "eden.engine.solvers.nedo.options",
+    "NedoSolidEntity": "eden.engine.solvers.nedo.entity",
+    "NedoSoftGrid": "eden.engine.solvers.nedo.specs",
+    "NedoSolidSpec": "eden.engine.solvers.nedo.specs",
+    "NedoSolver": "eden.engine.solvers.nedo.solver",
+    "NedoStepper": "eden.engine.solvers.nedo.solver",
+    "add_nedo_entity": "eden.engine.solvers.nedo.hosting",
+    "create_nedo_scene": "eden.engine.solvers.nedo.hosting",
+    "find_nedo_solver": "eden.engine.solvers.nedo.hosting",
+    "install_nedo_solver": "eden.engine.solvers.nedo.hosting",
+}
+
+
+def __getattr__(name: str) -> Any:
+    module_path = _LAZY_NAMES.get(name)
+    if module_path is None:
+        # A submodule (`from eden.engine.solvers.nedo import materials`) is imported by the import system after this.
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(importlib.import_module(module_path), name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted({*globals(), *_LAZY_NAMES})
+
+
+__all__ = sorted(_LAZY_NAMES)

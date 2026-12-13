@@ -5,4 +5,6 @@ Upstream builds its solvers from a fixed list, so a solver here is not installed
 
 - :mod:`eden.engine.solvers.mochi` — the MochiSolver: a fully implicit solver of rigid, articulated and deformable
   bodies (solids, shells, rods) with smooth penalty contact.
+- :mod:`eden.engine.solvers.nedo` — the NeDO solver: cloth and tetrahedral solids stepped by a learned optimizer
+  (newton-neural's ``SolverNeDO``), colliding one way with the RigidSolver's bodies.
 """
