@@ -90,12 +90,14 @@ needs is a branch on a constexpr, so the deformable network compiles the kernels
   partials at a time, so that a program holds no 256 x 256 weight block in registers.
 - A block-kernel program of E environments holds at most :data:`CHOSEN_PROGRAM_ROWS` ``* 96 / W`` rows, so the rigid
   width takes half the environments per program of the deformable one, and never more than :func:`max_program_rows`
-  (32 at width 192, against the shared memory).
+  (32 at width 192 against 99 KiB of shared memory per block, 16 against less).
 - A graph whose groups have at most :data:`SMALL_GROUP` nodes (a robot's bodies) takes tiles of 4 or 8 rows, and every
   program, the encoder's too, holds 16 / tile environments at least, so a 16-row product holds several environments'
   bodies instead of padding. With more than one environment per program, IEEE float32 sums its pool with the TF32
   path's selector product, and holds a fixed count of environments, so its layout stays the tile's alone.
 """
+
+import functools
 
 import numpy as np
 import torch
@@ -147,6 +149,8 @@ CHOSEN_PROGRAM_WIDTH = 96
 #: Rows per block program that ``envs_per_program=`` may ask for at width 96: 256 rows exceed an RTX 3080's shared
 #: memory. :func:`max_program_rows` scales it to other widths.
 MAX_PROGRAM_ROWS = 128
+#: Shared memory per block of the GPUs :func:`max_program_rows` was measured on (an L40S, an RTX 3080) [bytes].
+MEASURED_SHARED_MEMORY = 99 * 1024
 #: Warps per program of the encoder and the block kernel for a tile asked for by ``tile_rows=``.
 NUM_WARPS = {"tf32": {4: 4, 8: 4, 16: 4, 32: 2, 64: 4, 128: 8}, "fp32": {4: 4, 8: 4, 16: 4, 32: 4, 64: 16, 128: 16}}
 
@@ -577,16 +581,31 @@ def _power_of_two(n: int, least: int = 16) -> int:
     return max(least, 1 << (int(n) - 1).bit_length())
 
 
+@functools.cache
+def _shared_memory_per_block() -> int:
+    """The shared memory a block of the current GPU may use [bytes]: :data:`MEASURED_SHARED_MEMORY` when torch sees
+    no GPU, as at test collection on a machine without one.
+    """
+    if not torch.cuda.is_available():
+        return MEASURED_SHARED_MEMORY
+    return triton.runtime.driver.active.utils.get_device_properties(torch.cuda.current_device())["max_shared_mem"]
+
+
 def max_program_rows(width: int) -> int:
     """The most rows a block-kernel program of a ``width``-channel network may hold: :data:`MAX_PROGRAM_ROWS` at width
     96, and a quarter per doubling of the width, whose weight blocks and rows both grow. Measured: at width 192 a
     program of 64 rows asks for 112 KiB of shared memory (TF32) and one of 128 rows for 160 KiB, over the 99 KiB an L40S
-    or an RTX 3080 gives a block; 32 rows fit.
+    or an RTX 3080 gives a block; 32 rows fit. A GPU with less shared memory per block than that holds half the rows of
+    a wider network: on an MI325X (64 KiB) a 32-row program at width 192 asks for 80 KiB in TF32, while 128 rows at
+    width 96 fit.
     """
     rows = MAX_PROGRAM_ROWS
+    wide = width > CHOSEN_PROGRAM_WIDTH
     while width > CHOSEN_PROGRAM_WIDTH and rows > min(TILE_ROWS):
         rows //= 4
         width //= 2
+    if wide and _shared_memory_per_block() < MEASURED_SHARED_MEMORY:
+        rows //= 2
     return rows
 
 

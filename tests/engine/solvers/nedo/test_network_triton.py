@@ -299,9 +299,10 @@ def test_rigid_environment_alone_gives_its_bits_in_a_batch(rigid_checkpoint, pre
 
 def test_rigid_tiles_and_programs(rigid_checkpoint, checkpoint):  # noqa: F811
     """Groups of at most 8 bodies take tiles of the next power of two (at least 4 rows), and a program holds at least
-    16 rows; at width 192 it holds at most 32, so 16-row tiles take 2 environments where the deformable width takes 4.
-    The deformable choices are unchanged.
+    16 rows; at width 192 it holds at most 32 (16 on a GPU with less than 99 KiB of shared memory per block), so 16-row
+    tiles take 2 environments (1) where the deformable width takes 4. The deformable choices are unchanged.
     """
+    wide = network_triton.max_program_rows(192)
     grasp = NedoTritonNetwork(rigid_checkpoint, grasp_topology(), 4096)
     assert (grasp.tile_rows, grasp.encode_envs_per_program) == (4, 4) and grasp.envs_per_program in (4, 8)
     assert NedoTritonNetwork(rigid_checkpoint, grasp_topology(), 1).envs_per_program == 4
@@ -310,7 +311,7 @@ def test_rigid_tiles_and_programs(rigid_checkpoint, checkpoint):  # noqa: F811
     five = NetworkTopology.from_pairs(pairs, 5, np.zeros(5, dtype=np.int64))
     assert NedoTritonNetwork(rigid_checkpoint, five, 1).tile_rows == 8
     chain = NedoTritonNetwork(rigid_checkpoint, chain_topology(), 4096)
-    assert (chain.tile_rows, chain.envs_per_program, chain.encode_envs_per_program) == (16, 2, 1)
+    assert (chain.tile_rows, chain.envs_per_program, chain.encode_envs_per_program) == (16, wide // 16, 1)
     deformable = NedoTritonNetwork(checkpoint, grid_topology(33, 33, 1), 1024)
     assert deformable.envs_per_program == network_triton.ENVS_PER_PROGRAM["tf32"]
     assert deformable.encode_envs_per_program == 1
@@ -321,16 +322,20 @@ def test_rigid_tiles_and_programs(rigid_checkpoint, checkpoint):  # noqa: F811
 
 
 def test_rigid_refuses_programs_larger_than_the_shared_memory(rigid_checkpoint, checkpoint):  # noqa: F811
-    """At width 192 a program of 64 rows needs 112 KiB of shared memory; the constructor refuses it before a launch
-    would, and the tile choice keeps under it on any graph.
+    """At width 192 a program of 64 rows needs 112 KiB of shared memory, and one of 32 rows 80 KiB on a 64 KiB GPU; the
+    constructor refuses them before a launch would, and the tile choice keeps under them on any graph.
     """
-    assert network_triton.max_program_rows(96) == 128 and network_triton.max_program_rows(192) == 32
-    with pytest.raises(ValueError, match=r"tile_rows=64 at width 192; a block program of this width holds at most 32"):
+    measured = network_triton._shared_memory_per_block() >= network_triton.MEASURED_SHARED_MEMORY
+    wide = 32 if measured else 16
+    assert network_triton.max_program_rows(96) == 128 and network_triton.max_program_rows(192) == wide
+    refused_tile = rf"tile_rows=64 at width 192; a block program of this width holds at most {wide}"
+    with pytest.raises(ValueError, match=refused_tile):
         NedoTritonNetwork(rigid_checkpoint, grasp_topology(), 1, tile_rows=64)
-    with pytest.raises(ValueError, match=r"envs_per_program=4 with tiles of 16 rows; .* at most 32 rows per program"):
+    refused_envs = rf"envs_per_program=4 with tiles of 16 rows; .* at most {wide} rows per program"
+    with pytest.raises(ValueError, match=refused_envs):
         NedoTritonNetwork(rigid_checkpoint, chain_topology(), 8, envs_per_program=4)
     large = chain_topology(4000, 1)
-    assert NedoTritonNetwork(rigid_checkpoint, large, 1).tile_rows <= 32
+    assert NedoTritonNetwork(rigid_checkpoint, large, 1).tile_rows <= wide
     assert NedoTritonNetwork(checkpoint, grid_topology(317, 317, 1), 1).tile_rows == 64
 
 
