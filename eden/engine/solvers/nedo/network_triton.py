@@ -599,16 +599,24 @@ def _shared_memory_per_block(device: torch.device | None = None) -> int:
 
 
 @functools.cache
-def supports_tf32() -> bool:
-    """Whether ``tl.dot`` takes ``input_precision="tf32"`` on the current GPU's Triton target: always on CUDA; on AMD
-    GPUs when Triton's backend allows it for the architecture (gfx942, not gfx950 or gfx90a).
+def hip_arch_has_tf32(arch: str) -> bool:
+    """Whether Triton's AMD backend allows ``tl.dot(input_precision="tf32")`` on the architecture ``arch`` (gfx942,
+    not gfx950 or gfx90a).
     """
-    target = triton.runtime.driver.active.get_current_target()
-    if target.backend != "hip":
-        return True
     from triton.backends.amd.compiler import HIPBackend
+    from triton.backends.compiler import GPUTarget
 
-    return "tf32" in HIPBackend(target).parse_options({}).allowed_dot_input_precisions
+    return "tf32" in HIPBackend(GPUTarget("hip", arch, 64)).parse_options({}).allowed_dot_input_precisions
+
+
+def supports_tf32(device: torch.device | None = None) -> bool:
+    """Whether the Triton network has TF32 products on ``device`` (the current GPU by default): always on CUDA, on AMD
+    GPUs per :func:`hip_arch_has_tf32` of the device's architecture.
+    """
+    if torch.version.hip is None:
+        return True
+    index = device.index if device is not None and device.index is not None else torch.cuda.current_device()
+    return hip_arch_has_tf32(torch.cuda.get_device_properties(index).gcnArchName.split(":")[0])
 
 
 def max_program_rows(width: int, device: torch.device | None = None) -> int:
@@ -728,9 +736,9 @@ class NedoTritonNetwork:
                 f"(torch.cuda.is_available() = {torch.cuda.is_available()}).\n"
                 "Fix: use the quadrants network, eden.engine.solvers.nedo.network.NedoNetwork, on other devices."
             )
-        if precision == "tf32" and not supports_tf32():
+        if precision == "tf32" and not supports_tf32(device):
             raise ValueError(
-                f"NedoTritonNetwork: precision='tf32' on {triton.runtime.driver.active.get_current_target().arch}, "
+                f"NedoTritonNetwork: precision='tf32' on {torch.cuda.get_device_properties(device).gcnArchName}, "
                 "whose Triton target has no TF32 products (on AMD GPUs only gfx942 has them).\n"
                 "Fix: precision='fp32' (IEEE float32), or precision='auto' through NedoOptions, which picks it here."
             )

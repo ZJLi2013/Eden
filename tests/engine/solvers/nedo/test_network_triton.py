@@ -208,15 +208,17 @@ def test_the_kernels_round_to_tf32_as_the_host_does():
     np.testing.assert_array_equal(got[np.isinf(values)], values[np.isinf(values)])
 
 
-def test_tf32_is_refused_on_a_gpu_without_tf32_products(checkpoint, monkeypatch):  # noqa: F811
-    """On a GPU whose Triton target has no TF32 products (an AMD GPU other than gfx942) the constructor refuses TF32
-    with the fix, and IEEE float32 still builds.
+def test_tf32_follows_the_triton_target():
+    """Among AMD architectures Triton gives TF32 products to gfx942 alone, and this GPU's answer is its
+    architecture's (always yes on CUDA).
     """
-    monkeypatch.setattr(network_triton, "supports_tf32", lambda: False)
-    topology = grid_topology(9, 9, 1)
-    with pytest.raises(ValueError, match=r"precision='tf32' on \w+, whose Triton target has no TF32 products"):
-        NedoTritonNetwork(checkpoint, topology, 1, precision="tf32")
-    NedoTritonNetwork(checkpoint, topology, 1, precision="fp32")
+    assert network_triton.hip_arch_has_tf32("gfx942")
+    assert not network_triton.hip_arch_has_tf32("gfx950") and not network_triton.hip_arch_has_tf32("gfx90a")
+    if torch.version.hip is None:
+        assert network_triton.supports_tf32()
+    else:
+        arch = torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]
+        assert network_triton.supports_tf32(torch.device("cuda", 0)) == network_triton.hip_arch_has_tf32(arch)
 
 
 def test_tile_choice_depends_on_the_mesh_alone(checkpoint):  # noqa: F811
