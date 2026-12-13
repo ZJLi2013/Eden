@@ -176,7 +176,9 @@ def _round_tf32(x):
     bits instead.
     """
     if ON_HIP:
-        bits = (x.to(tl.uint32, bitcast=True) + 0x1000) & 0xFFFFE000
+        # :func:`_round_tf32_host`'s rounding; NaN and infinity keep their bits, which the carry would corrupt
+        bits = x.to(tl.uint32, bitcast=True)
+        bits = tl.where((bits & 0x7F800000) == 0x7F800000, bits, (bits + 0x1000) & 0xFFFFE000)
     else:
         bits = tl.inline_asm_elementwise(
             "cvt.rna.tf32.f32 $0, $1;", "=r,r", [x.to(tl.uint32, bitcast=True)], dtype=tl.uint32, is_pure=True, pack=1
