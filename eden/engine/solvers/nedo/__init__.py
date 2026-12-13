@@ -9,9 +9,10 @@ follows the MochiSolver's (:mod:`eden.engine.solvers.mochi.hosting`), with one d
 scene with Genesis' RigidSolver and sits ahead of it in the simulator's solvers (see :mod:`.hosting`).
 
 - :mod:`.options`: ``NedoOptions`` and the per-collider contact parameters ``NedoColliderContact``;
-- :mod:`.materials`, :mod:`.specs`: the ``NedoCloth`` and ``NedoElastic`` materials, their specs, and the grid morphs
-  ``NedoClothGrid`` and ``NedoSoftGrid``;
-- :mod:`.entity`: the cloth and solid entities, which turn a morph into the input of :mod:`.model`;
+- :mod:`.materials`, :mod:`.specs`: the ``NedoCloth``, ``NedoElastic`` and ``NedoRigid`` materials, their specs, and
+  the grid morphs ``NedoClothGrid`` and ``NedoSoftGrid``;
+- :mod:`.entity`: the cloth and solid entities, which turn a morph into the input of :mod:`.model`, and the rigid
+  entity (NeDO bodies), whose description :mod:`.rigid_model` turns into Newton's body and joint arrays;
 - :mod:`.data`: the solver's arrays, environment last, each with its ``DataKind``;
 - :mod:`.solver`: the Genesis solver, its substep hooks, state and render context;
 - :mod:`.hosting`: installing the solver on one scene.
@@ -30,6 +31,9 @@ _LAZY_NAMES = {
     "NedoElastic": "eden.engine.solvers.nedo.materials",
     "NedoEntity": "eden.engine.solvers.nedo.entity",
     "NedoOptions": "eden.engine.solvers.nedo.options",
+    "NedoRigid": "eden.engine.solvers.nedo.materials",
+    "NedoRigidEntity": "eden.engine.solvers.nedo.entity",
+    "NedoRigidSpec": "eden.engine.solvers.nedo.specs",
     "NedoSolidEntity": "eden.engine.solvers.nedo.entity",
     "NedoSoftGrid": "eden.engine.solvers.nedo.specs",
     "NedoSolidSpec": "eden.engine.solvers.nedo.specs",

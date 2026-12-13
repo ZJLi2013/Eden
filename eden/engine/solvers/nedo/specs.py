@@ -1,9 +1,10 @@
-"""Entity specs of the bodies the NeDO solver simulates, the NeDO counterparts of ``gs.entities.FEM``, and the grid
-morphs that reproduce Newton's builder.
+"""Entity specs of the bodies the NeDO solver simulates, the NeDO counterparts of ``gs.entities.FEM`` and
+``gs.entities.Rigid``, and the grid morphs that reproduce Newton's builder.
 
 Genesis creates every entity from a spec, whose class decides the solver that simulates it (``Simulator.add_entity``
-looks the class up along its MRO). :func:`~eden.engine.solvers.nedo.hosting.install_nedo_solver` maps both classes below
-to the NeDO solver of the scene; elsewhere no solver takes them.
+looks the class up along its MRO). :func:`~eden.engine.solvers.nedo.hosting.install_nedo_solver` maps the classes of
+:data:`NEDO_SPEC_CLASSES` to the NeDO solver of the scene. Elsewhere no solver takes the cloth and solid specs, and
+``NedoRigidSpec``, a ``gs.entities.Rigid``, goes to the RigidSolver.
 """
 
 from collections.abc import Iterable
@@ -194,17 +195,76 @@ class NedoSolidSpec(_NedoSpec):
     material: nedo_materials.NedoElastic = Field(default_factory=nedo_materials.NedoElastic)
 
 
+class NedoRigidSpec(gs.entities.Rigid):
+    """Spec of rigid bodies NeDO moves itself, with their joints (spec section 12): each link of the entity is one
+    NeDO body, and its joint one of Newton's.
+
+    Genesis parses the morph as it parses a RigidSolver entity (``RigidEntityDescription.resolve``), so any rigid morph
+    describes one: ``gs.morphs.Box``, ``Sphere``, ``Cylinder``, ``MJCF`` or ``URDF``. A capsule comes from an MJCF
+    geom. What NeDO bodies cannot hold raises as the entity is added: a mesh collision geom, a link with several
+    joints, a joint turned against its link or not at its rest pose, an equality, an actuator that is not a position
+    servo (see :func:`eden.engine.solvers.nedo.rigid_model.build_rigid_model`). A fixed root (``fixed=True``) is welded
+    to the world: its geoms are static shapes, as a fixed RigidSolver entity's are.
+
+    Parameters
+    ----------
+    morph : Box | Sphere | Cylinder | MJCF | URDF
+        The bodies, posed as the morph authors them.
+    material : NedoRigid
+        Density, friction, contact and joint-limit parameters. Defaults to ``NedoRigid()``.
+    kinematic : bool, optional
+        Make every body of the entity Newton's KINEMATIC: the step does not move it, and it stays where its pose is set
+        (``NedoRigidEntity.set_links_pose``). Defaults to False.
+    """
+
+    _admits_variants = False
+    # The NeDO solver draws its bodies as they look alone, so the debug view has nothing of them
+    _debug_vis_modes = ()
+
+    material: nedo_materials.NedoRigid = Field(default_factory=nedo_materials.NedoRigid)
+    kinematic: StrictBool = False
+
+    @model_validator(mode="before")
+    @classmethod
+    def _check_one_morph(cls, data: Any) -> Any:
+        return _refuse_morph_sequence(cls, data)
+
+    @model_validator(mode="after")
+    def _check_rigid_morph(self):
+        morph_types = (gs.morphs.Box, gs.morphs.Sphere, gs.morphs.Cylinder, gs.morphs.MJCF, gs.morphs.URDF)
+        if self.morph is not None and not isinstance(self.morph, morph_types):
+            gs.raise_exception(
+                f"NedoRigidSpec takes a morph among {[f'gs.morphs.{cls.__name__}' for cls in morph_types]}, got "
+                f"{type(self.morph).__name__}."
+            )
+        unsupported = [
+            name
+            for name, value in (
+                ("visualize_contact", self.visualize_contact),
+                ("dynamic_vertices", self.dynamic_vertices),
+                ("use_visual_raycasting", self.use_visual_raycasting),
+            )
+            if value
+        ]
+        if unsupported:
+            gs.raise_exception(
+                f"NedoRigidSpec does not take {unsupported}: they draw or sense through Genesis' RigidSolver, which "
+                "does not hold NeDO bodies. Leave them unset."
+            )
+        return self
+
+
 #: The specs the NeDO solver takes, which the hosting maps to it.
-NEDO_SPEC_CLASSES = (NedoClothSpec, NedoSolidSpec)
+NEDO_SPEC_CLASSES = (NedoClothSpec, NedoSolidSpec, NedoRigidSpec)
 
 
 def nedo_spec(
     morph: Morph | tuple[Morph, ...],
-    material: nedo_materials.NedoMaterial,
+    material: "nedo_materials.NedoMaterial | nedo_materials.NedoRigid",
     surface: Surface | None = None,
     visualize_contact: bool | None = None,
     name: str | None = None,
-) -> NedoClothSpec | NedoSolidSpec:
+) -> "NedoClothSpec | NedoSolidSpec | NedoRigidSpec":
     """The NeDO spec the individual arguments of ``Scene.add_entity`` stand for, as ``get_entity_spec`` of
     ``genesis.options.entities`` returns the spec of a Genesis material.
     """
@@ -212,7 +272,10 @@ def nedo_spec(
         gs.raise_exception(
             "`visualize_contact` draws the RigidSolver's contacts only; a NeDO entity has none to draw. Leave it unset."
         )
-    spec_cls = NedoClothSpec if isinstance(material, nedo_materials.NedoCloth) else NedoSolidSpec
+    if isinstance(material, nedo_materials.NedoRigid):
+        spec_cls = NedoRigidSpec
+    else:
+        spec_cls = NedoClothSpec if isinstance(material, nedo_materials.NedoCloth) else NedoSolidSpec
     if isinstance(morph, Iterable) and not isinstance(morph, Morph):
         morph = tuple(morph)  # refused by the spec, with the reason
     fields = {"morph": morph, "material": material, "surface": surface, "name": name}

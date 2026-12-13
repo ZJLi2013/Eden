@@ -1,5 +1,5 @@
-"""Tests of the float32 quadrants NeDO network against the PR's parity recording, a float64 torch copy of the PR's
-``NeDONetwork.forward``, its own reruns, and itself with one environment.
+"""Tests of the float32 quadrants NeDO network against the PR's parity recordings, a float64 torch copy of the PR's
+``NeDONetwork.forward``, its own reruns, and itself with one environment; the deformable network, then the rigid one.
 """
 
 import numpy as np
@@ -7,20 +7,35 @@ import pytest
 import quadrants as qd
 import torch
 
-from eden.engine.solvers.nedo.checkpoint import NedoCheckpoint, load_nedo_checkpoint
+from eden.engine.solvers.nedo.checkpoint import RIGID_WEIGHTS, NedoCheckpoint, fetch_nedo_weights, load_nedo_checkpoint
 from eden.engine.solvers.nedo.network import NedoNetwork, NetworkTopology, _array
 
 # PR_PARITY: the deformable parity tensors of newton-neural PR 8, recorded from the training code. RECORDINGS: the
 # recordings of PR 8's solver (task S1.0), per scene the model's NeDO graph and, per iteration of each detail step, the
 # network's inputs and outputs.
-from tests.engine.solvers.nedo.recorded_scenes import PR_PARITY, RECORDINGS, weights_path
+from tests.engine.solvers.nedo.recorded_scenes import PR8_ROOT, PR_PARITY, RECORDINGS, weights_path
 
 RECORDED_SCENES = ("cloth_hang", "cloth_sphere", "tet_drop", "two_layer")
+#: The rigid parity tensors of newton-neural PR 8, recorded from the training code: two worlds, an articulation and a
+#: free body in each, one kinematic body (``tests/test_nedo.py:423-467``).
+RIGID_PARITY = PR8_ROOT / "newton_neural/tests/reference/nedo_rigid_parity.pt"
 
 
 @pytest.fixture(scope="module")
 def checkpoint() -> NedoCheckpoint:
     return load_nedo_checkpoint(weights_path())
+
+
+@pytest.fixture(scope="module")
+def rigid_checkpoint() -> NedoCheckpoint:
+    return load_nedo_checkpoint(fetch_nedo_weights(RIGID_WEIGHTS), model="NeDORigid")
+
+
+@pytest.fixture(scope="module")
+def rigid_parity() -> dict:
+    if not RIGID_PARITY.is_file():
+        pytest.skip(f"needs the rigid parity tensors of newton-neural PR 8 at {RIGID_PARITY} (set NEDO_PR8_ROOT)")
+    return torch.load(RIGID_PARITY, weights_only=True)
 
 
 @pytest.fixture(scope="module")
@@ -94,6 +109,9 @@ def torch_forward(checkpoint: NedoCheckpoint, topology: NetworkTopology, feature
     pooled = torch.zeros(topology.group_count, z.shape[1], dtype=dtype).index_add_(0, group, z)
     pooled = pooled * torch.from_numpy(topology.inv_group_size).to(dtype)[:, None]
     control = linear("scale_head.2", silu(linear("scale_head.0", pooled)))
+    if checkpoint.settings["scale_response"] == "log_reciprocal":
+        magnitude = torch.log1p(torch.log1p(control.abs()))
+        return direction, log_scale.to(dtype) + torch.where(control >= 0, magnitude, -magnitude)
     return direction, log_scale.to(dtype) + 2.0 * torch.tanh(control / 2.0) - 1.0
 
 
@@ -128,7 +146,7 @@ def recorded_calls(scene: str, run: str):
 
 
 def run_quadrants(network: NedoNetwork, features: torch.Tensor, log_scale: torch.Tensor):
-    """Run the quadrants network on (N, B, 9) and (G, B, S) torch tensors; return the outputs as torch tensors."""
+    """Run the quadrants network on (N, B, IN) and (G, B, S) torch tensors; return the outputs as torch tensors."""
     top, sizes = network.topology, network.sizes
     inputs = _array(qd.f32, tuple(features.shape), features.numpy())
     scales = _array(qd.f32, tuple(log_scale.shape), log_scale.numpy())
@@ -248,3 +266,149 @@ def test_topology_refuses_a_csr_that_does_not_fit_the_groups():
         NetworkTopology(np.arange(3), np.array([0, 1, 3]), np.zeros(3, dtype=np.int64))
     with pytest.raises(ValueError, match=r"group ids must be 0..G-1 with every id used; got ids \[0, 2\]"):
         NetworkTopology(np.arange(2), np.arange(3), np.array([0, 2]))
+
+
+# ----------------------------------------------------------------------------------------------------------------
+# NeDO rigid
+# ----------------------------------------------------------------------------------------------------------------
+
+#: The bodies of PR 8's ``example_nedo_grasp.py``: a palm on a world joint and two fingers jointed to it; one group.
+GRASP_PAIRS, GRASP_BODIES = np.array([[0, 1], [0, 2]]), 3
+
+
+def grasp_topology() -> NetworkTopology:
+    return NetworkTopology.from_pairs(GRASP_PAIRS, GRASP_BODIES, np.zeros(GRASP_BODIES, dtype=np.int64))
+
+
+def rigid_parity_case(parity: dict) -> tuple[NetworkTopology, torch.Tensor, torch.Tensor]:
+    """``(topology, features (7, 42), log_scale (2, 2))`` of the rigid parity file: the joint pairs, one group per
+    world, as the PR's ``test_rigid_network_parity`` builds its ``Graph``. The two worlds share one graph here, as in
+    the PR's test; in the port each world is an environment.
+    """
+    topology = NetworkTopology.from_pairs(parity["pairs"].numpy(), len(parity["world"]), parity["world"].numpy())
+    return topology, parity["features"].float(), parity["log_scale"].float()
+
+
+def rigid_inputs(topology: NetworkTopology, envs: int, seed: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Random rigid inputs: soft-clipped features (N, B, 42) and log scales around 1e-4 (G, B, 2)."""
+    generator = torch.Generator().manual_seed(seed)
+    features = 10.0 * torch.tanh(3.0 * torch.randn((topology.node_count, envs, 42), generator=generator))
+    log_scale = np.log(1.0e-4) + 3.0 * torch.randn((topology.group_count, envs, 2), generator=generator)
+    return features, log_scale.float()
+
+
+def test_rigid_matches_the_training_recording(rigid_checkpoint, rigid_parity):
+    """S3.1 acceptance (a): direction and new log scale within 1e-4 of the recorded ones, as the PR's
+    ``test_rigid_network_parity`` checks its own network.
+    """
+    topology, features, log_scale = rigid_parity_case(rigid_parity)
+    network = NedoNetwork(rigid_checkpoint, topology, 1)
+    assert network.sizes.log_reciprocal
+    direction, new_log_scale = run_quadrants(network, features[:, None], log_scale[:, None])
+    assert float((direction[:, 0] - rigid_parity["direction"]).abs().max()) < 1.0e-4
+    assert float((new_log_scale[:, 0] - rigid_parity["new_log_scale"]).abs().max()) < 1.0e-4
+
+
+def test_rigid_matches_the_network_in_float64(rigid_checkpoint, rigid_parity):
+    topology, features, log_scale = rigid_parity_case(rigid_parity)
+    network = NedoNetwork(rigid_checkpoint, topology, 1)
+    cases = [(features, log_scale)]
+    cases += [(f[:, 0], s[:, 0]) for f, s in (rigid_inputs(topology, 1, seed) for seed in range(3))]
+    for case_features, case_log_scale in cases:
+        direction, new_log_scale = run_quadrants(network, case_features[:, None], case_log_scale[:, None])
+        expected = torch_forward(rigid_checkpoint, topology, case_features, case_log_scale)
+        assert output_error(direction[:, 0], new_log_scale[:, 0], *expected, case_log_scale) < 1.0e-5
+
+
+def test_rigid_original_response_matches_the_network_in_float64(rigid_checkpoint, rigid_parity):
+    """The PR's rigid optimizer takes either response; the same weights with ``"original"`` exercise the other one."""
+    settings = {**rigid_checkpoint.settings, "scale_response": "original"}
+    original = NedoCheckpoint(**{**vars(rigid_checkpoint), "settings": settings})
+    topology, features, log_scale = rigid_parity_case(rigid_parity)
+    network = NedoNetwork(original, topology, 1)
+    assert not network.sizes.log_reciprocal
+    direction, new_log_scale = run_quadrants(network, features[:, None], log_scale[:, None])
+    expected = torch_forward(original, topology, features, log_scale)
+    assert output_error(direction[:, 0], new_log_scale[:, 0], *expected, log_scale) < 1.0e-5
+
+
+def test_rigid_reruns_give_the_same_bits(rigid_checkpoint):
+    """S3.1 acceptance (b) on the CPU: three reruns give the bits of a first network's call."""
+    topology = grasp_topology()
+    features, log_scale = rigid_inputs(topology, 4, seed=5)
+    first = run_quadrants(NedoNetwork(rigid_checkpoint, topology, 4), features, log_scale)
+    network = NedoNetwork(rigid_checkpoint, topology, 4)
+    for _ in range(3):
+        again = run_quadrants(network, features, log_scale)
+        assert all(torch.equal(a, b) for a, b in zip(first, again))
+
+
+def test_rigid_environment_alone_gives_its_bits_in_a_batch(rigid_checkpoint, rigid_parity):
+    """S3.1 acceptance (b) on the CPU: environment ``b`` alone equals environment ``b`` in a batch of 4."""
+    for topology in (grasp_topology(), rigid_parity_case(rigid_parity)[0]):
+        features, log_scale = rigid_inputs(topology, 4, seed=6)
+        batch = run_quadrants(NedoNetwork(rigid_checkpoint, topology, 4), features, log_scale)
+        alone = NedoNetwork(rigid_checkpoint, topology, 1)
+        for b in range(4):
+            single = run_quadrants(alone, features[:, b : b + 1].contiguous(), log_scale[:, b : b + 1].contiguous())
+            assert torch.equal(single[0][:, 0], batch[0][:, b])
+            assert torch.equal(single[1][:, 0], batch[1][:, b])
+
+
+#: The rigid examples of PR 8 recorded by task S3.0 (``recordings/<scene>``).
+RIGID_SCENES = ("box_stack", "rigid_chain", "chain_on_ground", "box_on_soft", "cloth_on_boxes", "grasp")
+
+
+def rigid_recorded_calls(scene: str):
+    """``(topology, calls)`` of a PR 8 rigid recording: the bodies' graph, built with ``from_pairs`` from the model's
+    joints and checked against the recorded CSR, and a list of ``(name, features (N, 42), log_scale (G, 2), direction
+    (N, 6), new_log_scale (G, 2))``, one per recorded network call; ``log_scale`` is the network's input, after the
+    carry clamp. Skips when the files are missing.
+    """
+    model_path, run_path = RECORDINGS / scene / "model.pt", RECORDINGS / scene / "cpu-fp32-run0.pt"
+    if not (model_path.is_file() and run_path.is_file()):
+        pytest.skip(f"needs the PR 8 recordings of task S3.0 at {model_path} and {run_path}")
+    model = torch.load(model_path, map_location="cpu", weights_only=True)
+    record = torch.load(run_path, map_location="cpu", weights_only=True)
+    parent, child = model["model/joint_parent"].numpy(), model["model/joint_child"].numpy()
+    keep = (
+        (parent >= 0) & (child >= 0) & model["model/joint_enabled"].numpy() & (model["model/joint_type"].numpy() != 4)
+    )
+    group = model["rnedo/graph_group"].numpy()
+    topology = NetworkTopology.from_pairs(np.stack((parent[keep], child[keep]), 1), len(group), group)
+    assert np.array_equal(topology.source, model["rnedo/graph_source"].numpy())
+    assert np.array_equal(topology.row_ptr, model["rnedo/graph_row_ptr"].numpy())
+    assert np.array_equal(topology.inv_degree, model["rnedo/graph_inv_degree"][:, 0].numpy())
+    assert np.array_equal(topology.inv_group_size, model["rnedo/graph_inv_group_size"][:, 0].numpy())
+    calls = []
+    for key in sorted(k for k in record if k.endswith("/ropt/features")):
+        prefix = key[: -len("features")]
+        names = ("features", "log_scale", "network_direction", "network_new_log_scale")
+        calls.append((prefix, *(record[prefix + name] for name in names)))
+    return topology, calls
+
+
+@pytest.mark.parametrize("scene", RIGID_SCENES)
+def test_rigid_matches_the_recorded_network_calls_of_the_pr(rigid_checkpoint, scene):
+    """Every rigid network call of the PR's CPU float32 run within the PR's float32 tolerance, 1e-4 of its output; the
+    graph of ``from_pairs`` equals the recorded one (free joints and joints to the world add no edge).
+    """
+    topology, calls = rigid_recorded_calls(scene)
+    network = NedoNetwork(rigid_checkpoint, topology, 1)
+    assert calls
+    for name, features, log_scale, expected_direction, expected_log_scale in calls:
+        direction, new_log_scale = run_quadrants(
+            network, features[:, None].contiguous(), log_scale[:, None].contiguous()
+        )
+        error = output_error(direction[:, 0], new_log_scale[:, 0], expected_direction, expected_log_scale, log_scale)
+        assert error < 1.0e-4, f"{scene} {name}: {error:.3g}"
+
+
+def test_topology_from_pairs_is_the_graph_of_the_pr():
+    """``from_pairs`` builds the PR's ``Graph``: both directions and a self loop, CSR by target, stable order."""
+    topology = NetworkTopology.from_pairs(np.array([[0, 1], [1, 2], [0, 2]]), 4, np.array([0, 0, 0, 1]))
+    assert topology.row_ptr.tolist() == [0, 3, 6, 9, 10]
+    assert topology.source.tolist() == [1, 2, 0, 0, 2, 1, 1, 0, 2, 3]
+    assert np.array_equal(topology.inv_degree, np.float32([1 / 3, 1 / 3, 1 / 3, 1.0]))
+    with pytest.raises(ValueError, match=r"a pair names node -1 or 2, outside 0..3"):
+        NetworkTopology.from_pairs(np.array([[-1, 0], [1, 2]]), 4, np.zeros(4, dtype=np.int64))

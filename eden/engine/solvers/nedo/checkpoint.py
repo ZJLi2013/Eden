@@ -6,14 +6,20 @@ that wrote it), ``model`` (the optimizer class the weights belong to), ``setting
 ``NeDONetwork``) and ``metadata`` (the training's provenance). Every file is read with ``torch.load(weights_only=True)``,
 so a checkpoint can hold tensors and plain data only.
 
-The settings check is closed, as ``NeDODeformable._check_settings`` is in the PR (``_src/nedo/deformable.py:31-41`` and
-``_check_closed_settings`` in ``_src/nedo/rigid.py:230-253``): the keys must be exactly the ten arguments, every setting
-must equal a supported value in type and value, and ``initial_scale`` must be a positive float. A checkpoint outside the
-list is refused; nothing falls back to a default. The first line of each message is the PR's, so the PR's checkpoint
-tests (``tests/test_nedo.py:287-320``) match the same patterns here.
+The settings check is closed, as ``_check_settings`` of the two optimizers is in the PR
+(``_src/nedo/deformable.py:31-41``, ``_src/nedo/rigid.py:85-100`` and ``_check_closed_settings`` in
+``_src/nedo/rigid.py:230-253``): the keys must be exactly the ten arguments, every setting listed in
+:data:`SUPPORTED_SETTINGS` must equal a supported value in type and value, and ``initial_scale`` must be a positive
+float. ``NeDORigid`` checks four more settings on their own, as the PR does: the history window is a positive int ``w``,
+``input_size`` is ``6 + 12 w``, ``initial_rotational_scale`` is a positive finite float and ``scale_carry_ratio`` a
+finite float of at least 1. A checkpoint outside the list is refused; nothing falls back to a default. The first line of
+each message is the PR's, so the PR's checkpoint tests (``tests/test_nedo.py:287-320``) match the same patterns here.
 
-Only ``NeDODeformable`` is supported. ``NeDORigid`` (input 42, width 192, vector 6, scale 2, history window 3,
-``"log_reciprocal"``) is stage 3; its settings table goes into :data:`SUPPORTED_SETTINGS` next to the deformable one.
+The two optimizers' networks:
+
+- ``NeDODeformable``: input 9, width 96, vector 3, scale 1, depth 1, history window 1, ``"original"`` response.
+- ``NeDORigid``: width 192, vector 6, scale 2, depth 1, either response. PR 8's file has history window 3 (input 42),
+  start scales 1e-4 m and 1e-4 rad, carry ratio 1e8 and ``"log_reciprocal"``.
 
 PR 8's two weight files are mirrored, byte for byte, on the Hub dataset ``Kashu7100/eden_policies`` under ``nedo/``
 (:data:`DEFORMABLE_WEIGHTS`, :data:`RIGID_WEIGHTS`). :func:`fetch_nedo_weights` turns that repo path into a local file,
@@ -22,6 +28,7 @@ downloading it into the policies cache on first use.
 Use::
 
     checkpoint = load_nedo_checkpoint(fetch_nedo_weights())   # NedoCheckpoint: settings, metadata, CPU state dict
+    rigid = load_nedo_checkpoint(fetch_nedo_weights(RIGID_WEIGHTS), model="NeDORigid")
 """
 
 import dataclasses
@@ -92,6 +99,14 @@ SUPPORTED_SETTINGS: dict[str, dict[str, tuple]] = {
         "scale_carry_ratio": (None,),
         "scale_response": ("original",),
     },
+    # history_window, input_size, initial_rotational_scale and scale_carry_ratio: _check_rigid_settings
+    "NeDORigid": {
+        "width": (192,),
+        "vector_size": (6,),
+        "scale_size": (2,),
+        "depth": (1,),
+        "scale_response": ("original", "log_reciprocal"),
+    },
 }
 
 
@@ -118,6 +133,18 @@ class NedoCheckpoint:
         if rotational is None:
             return [math.log(self.settings["initial_scale"])]
         return [math.log(self.settings["initial_scale"]), math.log(rotational)]
+
+    @property
+    def carry_log_scale_bounds(self) -> tuple[list[float], list[float]] | None:
+        """NeDO rigid: ``(lower, upper)``, the bounds that a log step scale carried into a new time step is clamped to,
+        ``initial_log_scale -+ log(scale_carry_ratio)`` (``_src/nedo/rigid.py:131-135``). ``None`` without a carry
+        ratio (NeDO deformable).
+        """
+        ratio = self.settings["scale_carry_ratio"]
+        if ratio is None:
+            return None
+        radius = math.log(ratio)
+        return [v - radius for v in self.initial_log_scale], [v + radius for v in self.initial_log_scale]
 
 
 def read_checkpoint(path: str | os.PathLike[str]) -> tuple[dict[str, Any], dict[str, torch.Tensor]]:
@@ -192,6 +219,36 @@ def check_settings(path: str | os.PathLike[str], settings: dict[str, Any], model
             f"{path}: initial_scale = {initial_scale!r}; it must be a positive number (a float, in meters).\n"
             "Fix: write the start step scale the network trained with, such as 1e-4."
         )
+    if model == "NeDORigid":
+        _check_rigid_settings(path, settings)
+
+
+def _check_rigid_settings(path: str | os.PathLike[str], settings: dict[str, Any]) -> None:
+    """The settings ``NeDORigid._check_settings`` checks apart from the closed table (``_src/nedo/rigid.py:85-100``)."""
+    fix = (
+        "Fix: load a checkpoint trained with a valid value. Do not edit the setting in the file: the weights were "
+        "trained for it."
+    )
+    window = settings["history_window"]
+    if type(window) is not int or window < 1:
+        raise ValueError(f"{path}: history_window = {window!r}; it must be a positive integer.\n{fix}")
+    inputs = settings["input_size"]
+    if inputs != 6 + 12 * window:
+        raise ValueError(
+            f"{path}: input_size = {inputs!r}; a rigid network with a history window of {window} has "
+            f"{6 + 12 * window} inputs (6 for the gradient, 12 per iteration of the window).\n{fix}"
+        )
+    scale = settings["initial_rotational_scale"]
+    if not (isinstance(scale, float) and math.isfinite(scale) and scale > 0.0):
+        raise ValueError(
+            f"{path}: initial_rotational_scale = {scale!r}; it must be a positive number (a finite float, in "
+            f"radians).\n{fix}"
+        )
+    ratio = settings["scale_carry_ratio"]
+    if not (isinstance(ratio, float) and math.isfinite(ratio) and ratio >= 1.0):
+        raise ValueError(
+            f"{path}: scale_carry_ratio = {ratio!r}; it must be a number of at least 1 (a finite float).\n{fix}"
+        )
 
 
 def expected_state_shapes(settings: dict[str, Any]) -> dict[str, tuple[int, ...]]:
@@ -255,7 +312,7 @@ def load_nedo_checkpoint(path: str | os.PathLike[str], model: str = "NeDODeforma
 
     Args:
         path: The checkpoint file on disk, for example ``fetch_nedo_weights()``.
-        model: The optimizer that loads the weights. Only ``"NeDODeformable"`` is supported.
+        model: The optimizer that loads the weights, ``"NeDODeformable"`` or ``"NeDORigid"``.
 
     Raises
     ------
@@ -265,8 +322,8 @@ def load_nedo_checkpoint(path: str | os.PathLike[str], model: str = "NeDODeforma
     if model not in SUPPORTED_SETTINGS:
         raise ValueError(
             f"model={model!r}: the NeDO port loads the networks of {sorted(SUPPORTED_SETTINGS)}.\n"
-            "NeDORigid is stage 3 of the port and is not implemented yet.\n"
-            "Fix: load_nedo_checkpoint(path, model='NeDODeformable')."
+            "Fix: load_nedo_checkpoint(path, model='NeDODeformable') for the particles' weights "
+            f"({DEFORMABLE_WEIGHTS}), or model='NeDORigid' for the bodies' ({RIGID_WEIGHTS})."
         )
     path = Path(path)
     manifest, state = read_checkpoint(path)

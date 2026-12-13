@@ -39,12 +39,17 @@ class NedoColliderContact(Options):
     margin : float, optional
         Margin of the shape in m: the particles collide with the surface offset outwards by this distance. Defaults to
         0.0025.
+    gap : float, optional
+        Contact gap of the shape in m, read by the contact of NeDO bodies only: a body shape and this one closer than
+        the sum of their gaps hold contact records. The particles reach with ``NedoOptions.soft_contact_gap`` instead.
+        Defaults to 0.1, Newton's ``ModelBuilder.rigid_gap``, which the shapes of the PR's examples take.
     """
 
     ke: PositiveFloat = 3.0e4
     kd: NonNegativeFloat = 0.0
     mu: NonNegativeFloat = 0.6
     margin: NonNegativeFloat = 0.0025
+    gap: NonNegativeFloat = 0.1
 
 
 class NedoOptions(GravityMixin, TimeBasedMixin):
@@ -138,6 +143,28 @@ class NedoOptions(GravityMixin, TimeBasedMixin):
         skips quadrants' per-call dispatch (about 9 us of host time per call on an RTX 3080, 33 calls per step) and
         gives the same results. It uses quadrants internals, checked at build. False launches through quadrants' own
         call. Defaults to True.
+    rigid_joint_linear_ke : float, optional
+        Penalty stiffness of the position constraints of the joints of NeDO bodies in N/m (``rigid_joint_linear_ke``
+        of ``SolverNeDO``, ``PR/solver:98-103``): the linear row of every joint but a free one. Defaults to 1e5, the
+        PR's value when the scene sets none.
+    rigid_joint_angular_ke : float, optional
+        The same for the rotation constraints, in N m/rad. Defaults to 1e5.
+    rigid_joint_linear_kd : float, optional
+        Damping of the position constraints of the joints in N s/m. Defaults to 0, the PR's value.
+    rigid_joint_angular_kd : float, optional
+        The same for the rotation constraints, in N m s/rad. Defaults to 0.
+    rigid_scale_by : str, optional
+        The NeDO bodies that share one pair of step scales of NeDO rigid (``scale_by`` of ``NeDORigid``,
+        ``PR/rigid:73-81``): "world", every body of an environment, the grouping the network of the package trained
+        with; "articulation", the bodies of one articulation, a body in none being its own group. Defaults to
+        "world".
+    rigid_checkpoint : str, optional
+        The NeDO rigid weights, which move the NeDO bodies, in the format and from the places of ``checkpoint``.
+        Loaded only for a scene with NeDO bodies. Defaults to "nedo/nedo_rigid.pt", newton-neural PR 8's file.
+    rigid_history_at_step_start : str, optional
+        ``history_at_step_start`` of the NeDO bodies' optimizer (``NeDORigid``, ``PR/rigid:82``). Defaults to "carry",
+        what NeDO rigid trained with: the history goes on from the last step, with the log step scales clamped to the
+        checkpoint's carry bounds.
     dt : float, optional
         See ``TimeBasedMixin``: the substep every active solver of the scene takes. Defaults to None.
     gravity : tuple, optional
@@ -173,6 +200,13 @@ class NedoOptions(GravityMixin, TimeBasedMixin):
     colliders_contact: dict[str, NedoColliderContact] = Field(default_factory=dict)
     body_contact_slots: PositiveInt = 8
     bound_launches: bool = True
+    rigid_joint_linear_ke: PositiveFloat = 1.0e5
+    rigid_joint_angular_ke: PositiveFloat = 1.0e5
+    rigid_joint_linear_kd: NonNegativeFloat = 0.0
+    rigid_joint_angular_kd: NonNegativeFloat = 0.0
+    rigid_scale_by: Literal["world", "articulation"] = "world"
+    rigid_checkpoint: str = "nedo/nedo_rigid.pt"
+    rigid_history_at_step_start: Literal["clear", "carry", "keep_scale", "reset_scale"] = "carry"
 
     def contact_of(self, entity_name: str) -> NedoColliderContact:
         """The contact parameters of the rigid entity of this name as a collider."""

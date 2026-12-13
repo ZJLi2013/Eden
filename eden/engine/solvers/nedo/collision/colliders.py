@@ -1,7 +1,11 @@
-"""Body-particle contact: the NeDO particles against Genesis' rigid geoms, one way.
+"""Body-particle contact: the NeDO particles against Genesis' rigid geoms (one way) and against NeDO bodies (two way).
 
-What ``SolverNeDO`` of newton-neural PR 8 does with the soft contacts of Newton's collision pipeline (spec 2.8), with
-the records made here instead of by the pipeline:
+What ``SolverNeDO`` of newton-neural PR 8 does with the soft contacts of Newton's collision pipeline (spec 2.8 and
+12.3), with the records made here instead of by the pipeline. The geoms of Genesis' RigidSolver are the colliders of
+the first part below; the shapes of NeDO bodies have records of their own (:class:`NedoBodyShapeContacts`, last part
+of this docstring), because a particle pushes them back.
+
+Colliders (RigidSolver geoms), one way:
 
 Detection (:meth:`NedoBodyContacts.detect`, Newton's ``create_soft_contacts``, ``NW/gk:1184-1380``). Once per NeDO
 step, at the step-start particle positions and the collider poses at the start of the step (``NedoColliders.pos_prev``
@@ -31,9 +35,28 @@ with self-contact. A Genesis geom has no surface velocity, Newton's
 
 Each particle sums its records in slot order and writes the total to the force pass's ``body_contact`` buffer
 (:mod:`eden.engine.solvers.nedo.forces`), every row, so no float atomic is involved and a rerun, or environment ``b``
-alone, gives the same bits. Each record also keeps, for two-way coupling later (spec 8.4), the Genesis link of its
-geom, the world contact point ``bx`` and the force on the particle; the reaction on the link is minus that force,
-applied at that point (what ``func_add_external_wrench`` of Genesis takes).
+alone, gives the same bits. Each record also keeps the Genesis link of its geom, the world contact point ``bx`` and the
+force on the particle. Nothing pushes a RigidSolver link back: its geoms are fixed or kinematic in a NeDO scene (spec
+12.6).
+
+NeDO body shapes, two way (:class:`NedoBodyShapeContacts`, spec 12.3 "Body-particle contact, two-way"). The shapes are
+Newton's (``NedoRigidShapesInfo``: Newton ``GeoType`` codes, a pose in the body frame, Newton's sizes), and the body
+poses Newton transforms ``(px, py, pz, qx, qy, qz, qw)``. Detection runs with the collider detection, at the step-start
+particle positions and body poses: the shape's world pose ``X_ws = body_q * X_bs``, the point in its frame, the same
+SDFs, the same reach; a record holds the surface point in the body frame (Newton's ``body_pos``, ``X_bs * (x_local - n
+d)``) and the world normal. Records again fill fixed slots per particle, in shape order, past the slots flagging
+``NEDO_BODY_CONTACT_OVERFLOW``.
+
+The force of a record is the collider law with the body pose ``X = body_q`` at the iterate and ``X_prev =
+body_q_prev`` (``PR/solver:871-883``), the shape's own material and margin; a primitive has no surface velocity. Each
+particle adds the sum of its records, in slot order, to the collider forces already in ``out`` (or writes it when the
+scene has no collider). The record keeps the force on the particle and the torque on the body about its centre of
+mass, ``(bx - X * com) x (-f)`` (``write_body``, ``PR/K:803-805``).
+
+The reaction on each body is a sum in a fixed order with no float atomic (spec 12.5): one thread per block of
+:data:`REACTION_BLOCK` particles, body and environment sums the records of its block that name the body, particle by
+particle and slot by slot; then one thread per body and environment sums the blocks in order. A scene without NeDO
+bodies builds none of this and launches nothing for it.
 """
 
 import dataclasses
@@ -43,13 +66,24 @@ import numpy as np
 import quadrants as qd
 from genesis.utils.data import ENVS, Config, Data, DataKind, Size, field
 
+from eden.engine.solvers.nedo.collision.rigid_pairs import (
+    func_cross,
+    func_tf_multiply,
+    func_tf_point,
+    func_tf_point_inv,
+    func_tf_pos,
+    func_tf_quat,
+)
+from eden.engine.solvers.nedo.collision.rigid_pairs import func_quat_rotate as func_quat_rotate_xyzw
 from eden.engine.solvers.nedo.data import (
+    BODIES,
     PARTICLE_FLAG_ACTIVE,
     PARTICLES,
     NedoColliderMeshes,
     NedoColliders,
     NedoCollidersInfo,
     NedoParticlesInfo,
+    NedoRigidShapesInfo,
 )
 from eden.engine.solvers.nedo.forces import (
     CONTACT_PENALTY_CUBIC,
@@ -58,9 +92,18 @@ from eden.engine.solvers.nedo.forces import (
     func_projected_isotropic_friction,
 )
 from eden.engine.solvers.nedo.options import NedoColliderContact
+from eden.engine.solvers.nedo.rigid_model import GEO_BOX, GEO_CAPSULE, GEO_CYLINDER, GEO_SPHERE
 
 #: The contact slots of one particle.
 BODY_CONTACT_SLOTS = Size("body_contact_slots")
+#: The contact slots of one particle for the shapes of NeDO bodies.
+BODY_SHAPE_CONTACT_SLOTS = Size("body_shape_contact_slots")
+#: The blocks of :data:`REACTION_BLOCK` particles whose records the reaction on a body sums first.
+REACTION_BLOCKS = Size("reaction_blocks")
+#: Particles per block of the reaction sum.
+REACTION_BLOCK = 32
+#: The Newton shape types a NeDO body shape may have for body-particle contact.
+BODY_SHAPE_TYPES = {GEO_SPHERE: "SPHERE", GEO_CAPSULE: "CAPSULE", GEO_CYLINDER: "CYLINDER", GEO_BOX: "BOX"}
 
 #: The geom types a collider may have; ELLIPSOID and TERRAIN are refused at build.
 COLLIDER_TYPES = (
@@ -709,4 +752,431 @@ class NedoBodyContacts:
             solver.nedo_info.colliders,
             self.records,
             out,
+        )
+
+
+# ----------------------------------------------------------------------------------------------------------------
+# NeDO body shapes, two way
+# ----------------------------------------------------------------------------------------------------------------
+
+
+class NedoBodyShapeContactRecords(Data, kind=DataKind.SCRATCH, shape=(PARTICLES, BODY_SHAPE_CONTACT_SLOTS, ENVS)):
+    """
+    The records of the particles against the shapes of NeDO bodies in one step, in fixed slots per particle and
+    environment, and the block sums of the reaction.
+
+    Slots ``0 .. count[p, b] - 1`` of particle ``p`` hold its records in shape order. `shape` indexes the rigid shapes
+    (``NedoRigidShapesInfo``). `body_pos` is the closest surface point in the frame of the shape's body and `normal` the
+    world normal, both at detection. `force` (on the particle) and `torque` (on the body, about its centre of mass) are
+    written by each force evaluation. `block_force` / `block_torque` hold the reaction on each body from the records of
+    each block of :data:`REACTION_BLOCK` particles.
+    """
+
+    shape: qd.Tensor = field(qd.i32)
+    body_pos: qd.Tensor = field((qd.f32, 3))
+    normal: qd.Tensor = field((qd.f32, 3))
+    force: qd.Tensor = field((qd.f32, 3))
+    torque: qd.Tensor = field((qd.f32, 3))
+    count: qd.Tensor = field(qd.i32, shape=(PARTICLES, ENVS))
+    block_force: qd.Tensor = field((qd.f32, 3), shape=(REACTION_BLOCKS, BODIES, ENVS))
+    block_torque: qd.Tensor = field((qd.f32, 3), shape=(REACTION_BLOCKS, BODIES, ENVS))
+
+
+class BodyShapeContactConfig(Config):
+    """Compile-time constants of the body-shape contact kernels: loop bounds, the contact law, whether the particle
+    forces add to the colliders' (`after_colliders`), Newton's shape type codes and its ``ACTIVE`` bit.
+    """
+
+    particles: int
+    envs: int
+    shapes: int
+    bodies: int
+    slots: int
+    blocks: int
+    contact_penalty: int
+    after_colliders: bool
+    block_size: int = REACTION_BLOCK
+    active_flag: int = PARTICLE_FLAG_ACTIVE
+    sphere: int = GEO_SPHERE
+    capsule: int = GEO_CAPSULE
+    cylinder: int = GEO_CYLINDER
+    box: int = GEO_BOX
+
+
+@qd.func
+def func_body_shape_sdf(cfg: qd.template(), shape_type, scale, p):
+    """Signed distance and outward normal of the point ``p`` (in the frame of the shape) to a shape of Newton type
+    ``shape_type`` and size ``scale``: Newton's ``sdf_*`` and ``sdf_*_grad`` for a sphere, a box, a capsule and a
+    straight cylinder along z.
+    """
+    d = qd.f32(1.0e6)
+    n = qd.Vector([0.0, 0.0, 1.0], dt=qd.f32)
+    if shape_type == cfg.sphere:
+        d, n = func_sdf_sphere(p, scale[0])
+    elif shape_type == cfg.box:
+        d, n = func_sdf_box(p, scale[0], scale[1], scale[2])
+    elif shape_type == cfg.capsule:
+        d, n = func_sdf_capsule(p, scale[0], scale[1])
+    elif shape_type == cfg.cylinder:
+        d, n = func_sdf_cylinder(p, scale[0], scale[1])
+    return d, n
+
+
+@qd.func
+def func_nedo_detect_body_shape_contacts(
+    cfg: qd.template(),
+    gap: qd.template(),
+    overflow_code: qd.template(),
+    pos: qd.Tensor,
+    particles_info: NedoParticlesInfo,
+    body_q: qd.Tensor,
+    shapes: NedoRigidShapesInfo,
+    records: NedoBodyShapeContactRecords,
+    errno: qd.Tensor,
+):
+    """The records of every (particle, environment) against the shapes of NeDO bodies, at the particle positions
+    ``pos`` and the body poses ``body_q`` ((BODIES, B) Newton transforms), both of the step start
+    (``create_soft_contacts``, ``NW/gk:1184-1380``). See the module docstring.
+
+    Its loop over (particle, environment) is a parallel loop of the kernel that calls it at its top level; the scalars
+    are template parameters, as for :func:`func_nedo_detect_body_contacts`.
+    """
+    for i_p, i_b in qd.ndrange(cfg.particles, cfg.envs):
+        count = 0
+        if (particles_info.flags[i_p] & cfg.active_flag) != 0:
+            x = pos[i_p, i_b]
+            radius = particles_info.radius[i_p]
+            for i_s in range(cfg.shapes):
+                body = shapes.body[i_s]
+                if body >= 0:
+                    X_bs = shapes.transform[i_s]
+                    X_ws = func_tf_multiply(body_q[body, i_b], X_bs)
+                    reach = gap + shapes.margin[i_s] + radius
+                    # A point farther from the shape's origin than its bounding sphere plus the reach has no record;
+                    # the factor keeps the float32 rounding of the bound from dropping one at the edge of the reach
+                    bound = (shapes.collision_radius[i_s] + reach) * qd.f32(1.00001)
+                    if func_length(x - func_tf_pos(X_ws)) < bound:
+                        x_local = func_tf_point_inv(X_ws, x)
+                        d, n = func_body_shape_sdf(cfg, shapes.type[i_s], shapes.scale[i_s], x_local)
+                        if d < reach:
+                            if count < cfg.slots:
+                                records.shape[i_p, count, i_b] = i_s
+                                records.body_pos[i_p, count, i_b] = func_tf_point(X_bs, x_local - n * d)
+                                records.normal[i_p, count, i_b] = func_quat_rotate_xyzw(func_tf_quat(X_ws), n)
+                                count += 1
+                            else:
+                                qd.atomic_or(errno[i_b], overflow_code)
+        records.count[i_p, i_b] = count
+
+
+@qd.func
+def func_nedo_body_shape_contact_forces(
+    cfg: qd.template(),
+    dt: qd.template(),
+    friction_epsilon: qd.template(),
+    soft_ke: qd.template(),
+    soft_kd: qd.template(),
+    soft_mu: qd.template(),
+    pos: qd.Tensor,
+    pos_prev: qd.Tensor,
+    particles_info: NedoParticlesInfo,
+    body_q: qd.Tensor,
+    body_q_prev: qd.Tensor,
+    body_com: qd.Tensor,
+    shapes: NedoRigidShapesInfo,
+    records: NedoBodyShapeContactRecords,
+    out: qd.Tensor,
+):
+    """The force of every body-shape record at the iterate ``pos`` and the body iterate ``body_q``
+    (``body_particle_contact``, ``PR/K:632-735``), its torque on the body, and each particle's sum of them in slot order,
+    added to ``out`` (written when ``cfg.after_colliders`` is False). See the module docstring.
+
+    Its loop over (particle, environment) is a parallel loop of the kernel that calls it at its top level; every scalar
+    is computed inside it.
+    """
+    for i_p, i_b in qd.ndrange(cfg.particles, cfg.envs):
+        eps_u = friction_epsilon * dt
+        zero = qd.Vector([0.0, 0.0, 0.0], dt=qd.f32)
+        total = zero
+        x = pos[i_p, i_b]
+        x_prev = pos_prev[i_p, i_b]
+        radius = particles_info.radius[i_p]
+        for k in range(records.count[i_p, i_b]):
+            i_s = records.shape[i_p, k, i_b]
+            body = shapes.body[i_s]
+            X = body_q[body, i_b]
+            body_pos = records.body_pos[i_p, k, i_b]
+            n = records.normal[i_p, k, i_b]
+            bx = func_tf_point(X, body_pos)
+            distance = n.dot(x - bx)
+            band = radius + shapes.margin[i_s]
+            force = zero
+            torque = zero
+            if band - distance > qd.f32(0.0):
+                ke = qd.f32(0.5) * (soft_ke + shapes.ke[i_s])
+                kd = qd.f32(0.5) * (soft_kd + shapes.kd[i_s])
+                mu = qd.sqrt(soft_mu * shapes.mu[i_s])
+                load = func_contact_load(cfg.contact_penalty, distance, band, ke)
+                force = load * n
+                bx_prev = func_tf_point(body_q_prev[body, i_b], body_pos)
+                bv = (bx - bx_prev) / dt
+                u = (x - x_prev) - bv * dt
+                approach = n.dot(u)
+                if approach < qd.f32(0.0):
+                    force = force - (kd / dt) * approach * n
+                force = force + func_projected_isotropic_friction(mu, load, n, u, eps_u)
+                torque = func_cross(bx - func_tf_point(X, body_com[body]), -force)
+            records.force[i_p, k, i_b] = force
+            records.torque[i_p, k, i_b] = torque
+            total = total + force
+        if qd.static(cfg.after_colliders):
+            out[i_p, i_b] = out[i_p, i_b] + total
+        else:
+            out[i_p, i_b] = total
+
+
+@qd.func
+def func_nedo_body_shape_contact_reaction(
+    cfg: qd.template(),
+    shapes: NedoRigidShapesInfo,
+    records: NedoBodyShapeContactRecords,
+    out_force: qd.Tensor,
+    out_torque: qd.Tensor,
+):
+    """The reaction of the particles on each NeDO body, written into every row of ``out_force`` / ``out_torque``
+    ((BODIES, B) vec3, world frame, the torque about the centre of mass): minus the force of every record naming one of
+    the body's shapes, and its torque, summed by block of particles and then over the blocks in order (spec 12.5).
+
+    Two top-level loops, each a parallel loop of the kernel that calls this func at its top level.
+    """
+    for i_k, i_body, i_b in qd.ndrange(cfg.blocks, cfg.bodies, cfg.envs):
+        force = qd.Vector([0.0, 0.0, 0.0], dt=qd.f32)
+        torque = qd.Vector([0.0, 0.0, 0.0], dt=qd.f32)
+        for j in range(cfg.block_size):
+            i_p = i_k * cfg.block_size + j
+            if i_p < cfg.particles:
+                for k in range(records.count[i_p, i_b]):
+                    if shapes.body[records.shape[i_p, k, i_b]] == i_body:
+                        force = force - records.force[i_p, k, i_b]
+                        torque = torque + records.torque[i_p, k, i_b]
+        records.block_force[i_k, i_body, i_b] = force
+        records.block_torque[i_k, i_body, i_b] = torque
+    for i_body, i_b in qd.ndrange(cfg.bodies, cfg.envs):
+        force = qd.Vector([0.0, 0.0, 0.0], dt=qd.f32)
+        torque = qd.Vector([0.0, 0.0, 0.0], dt=qd.f32)
+        for i_k in range(cfg.blocks):
+            force = force + records.block_force[i_k, i_body, i_b]
+            torque = torque + records.block_torque[i_k, i_body, i_b]
+        out_force[i_body, i_b] = force
+        out_torque[i_body, i_b] = torque
+
+
+@qd.kernel(fastcache=True)
+def kernel_nedo_detect_body_shape_contacts(
+    cfg: qd.template(),
+    gap: qd.f32,
+    overflow_code: qd.i32,
+    pos: qd.Tensor,
+    particles_info: NedoParticlesInfo,
+    body_q: qd.Tensor,
+    shapes: NedoRigidShapesInfo,
+    records: NedoBodyShapeContactRecords,
+    errno: qd.Tensor,
+):
+    """One launch of :func:`func_nedo_detect_body_shape_contacts`."""
+    func_nedo_detect_body_shape_contacts(cfg, gap, overflow_code, pos, particles_info, body_q, shapes, records, errno)
+
+
+@qd.kernel(fastcache=True)
+def kernel_nedo_body_shape_contact_forces(
+    cfg: qd.template(),
+    dt: qd.f32,
+    friction_epsilon: qd.f32,
+    soft_ke: qd.f32,
+    soft_kd: qd.f32,
+    soft_mu: qd.f32,
+    pos: qd.Tensor,
+    pos_prev: qd.Tensor,
+    particles_info: NedoParticlesInfo,
+    body_q: qd.Tensor,
+    body_q_prev: qd.Tensor,
+    body_com: qd.Tensor,
+    shapes: NedoRigidShapesInfo,
+    records: NedoBodyShapeContactRecords,
+    out: qd.Tensor,
+    out_force: qd.Tensor,
+    out_torque: qd.Tensor,
+):
+    """:func:`func_nedo_body_shape_contact_forces`, then :func:`func_nedo_body_shape_contact_reaction`."""
+    func_nedo_body_shape_contact_forces(
+        cfg, dt, friction_epsilon, soft_ke, soft_kd, soft_mu, pos, pos_prev, particles_info, body_q, body_q_prev,
+        body_com, shapes, records, out,
+    )  # fmt: skip
+    func_nedo_body_shape_contact_reaction(cfg, shapes, records, out_force, out_torque)
+
+
+class NedoBodyShapeContacts:
+    """The contacts of the particles with the shapes of NeDO bodies, both ways: the records and the launches of a step.
+
+    Args:
+        n_particles: Particles of the solver.
+        n_envs: Environments (at least 1).
+        shape_type: (S,) Newton ``GeoType`` of every rigid shape (``NedoRigidModel.shape_type``).
+        shape_body: (S,) the body of every rigid shape, -1 for a static one (a collider, which this class skips).
+        shape_scale: (S, 3) Newton's size of every rigid shape.
+        n_bodies: NeDO bodies of the solver.
+        slots: ``NedoOptions.body_contact_slots``: a particle keeps at most this many records against body shapes, at
+            most one per shape.
+        contact_penalty: ``NedoOptions.contact_penalty``, ``"cubic"`` or ``"quadratic"``.
+        after_colliders: Whether the scene has colliders, whose contact forces are in ``out`` when :meth:`evaluate`
+            adds these; without colliders it writes ``out``.
+
+    Raises
+    ------
+        GenesisException: No shape is on a body, a body shape has a type the particles cannot collide with, or a body
+            shape is a cylinder with a curved side.
+
+    Use, from a stepper (``bodies`` the solver's ``NedoBodies``, ``rigid`` its ``NedoRigidInfo``)::
+
+        contacts = NedoBodyShapeContacts(n_particles=P, n_envs=B, shape_type=model.shape_type, ...)
+        solver.register_struct("body_shape_contacts", contacts.records)
+        contacts.detect(pos, particles_info, bodies.q, rigid.shapes, errno, gap)   # P2, at the step start
+        contacts.evaluate(                                                          # each force pass, after the colliders
+            pos, pos_prev, particles_info, bodies.q, bodies.q_prev, rigid.bodies.com, rigid.shapes,
+            forces.buffers.body_contact, rigid_forces.buffers.soft_contact_force,
+            rigid_forces.buffers.soft_contact_torque, dt, friction_epsilon, soft_ke, soft_kd, soft_mu,
+        )
+
+    The reaction is not masked for kinematic bodies: the rigid force pass (``rigid_forces.py``) folds the
+    ``soft_contact_*`` buffers in and applies the kinematic mask.
+    """
+
+    def __init__(
+        self,
+        *,
+        n_particles: int,
+        n_envs: int,
+        shape_type: np.ndarray,
+        shape_body: np.ndarray,
+        shape_scale: np.ndarray,
+        n_bodies: int,
+        slots: int,
+        contact_penalty: str,
+        after_colliders: bool,
+    ) -> None:
+        from eden.engine.solvers.nedo.solver import NedoErrorCode  # the solver imports this module
+
+        shape_type = np.asarray(shape_type, dtype=np.int64)
+        shape_body = np.asarray(shape_body, dtype=np.int64)
+        shape_scale = np.asarray(shape_scale, dtype=np.float64).reshape(-1, 3)
+        body_shapes = np.flatnonzero(shape_body >= 0)
+        if len(body_shapes) == 0:
+            gs.raise_exception(
+                f"NedoBodyShapeContacts got {len(shape_body)} rigid shapes and none on a NeDO body (shape_body "
+                f"{shape_body.tolist()}), so it has nothing to detect. Build it only for a scene whose NeDO bodies have "
+                "shapes; a scene without them launches nothing for body-shape contact and its bodies get no reaction."
+            )
+        for i_s in body_shapes.tolist():
+            geo_type, body = int(shape_type[i_s]), int(shape_body[i_s])
+            if geo_type not in BODY_SHAPE_TYPES:
+                gs.raise_exception(
+                    f"Shape {i_s} of NeDO body {body} has Newton type {geo_type}, which the NeDO particles cannot "
+                    f"collide with: a body shape takes {sorted(BODY_SHAPE_TYPES.values())} (Newton codes "
+                    f"{sorted(BODY_SHAPE_TYPES)}). Give the body one of those geoms."
+                )
+            if geo_type == GEO_CYLINDER and shape_scale[i_s, 2] != 0.0:
+                gs.raise_exception(
+                    f"Shape {i_s} of NeDO body {body} is a cylinder with a curved side (barrel radius "
+                    f"{shape_scale[i_s, 2]}), and the NeDO particles collide only with straight cylinders. Set its "
+                    "third scale to 0."
+                )
+        self.overflow_code = int(NedoErrorCode.NEDO_BODY_CONTACT_OVERFLOW)
+        blocks = -(-n_particles // REACTION_BLOCK)
+        self.cfg = BodyShapeContactConfig(
+            particles=n_particles,
+            envs=n_envs,
+            shapes=len(shape_type),
+            bodies=n_bodies,
+            slots=max(1, min(slots, len(body_shapes))),
+            blocks=blocks,
+            contact_penalty=CONTACT_PENALTY_CODES[contact_penalty],
+            after_colliders=bool(after_colliders),
+        )
+        self.records = NedoBodyShapeContactRecords(
+            sizes={
+                "particles": n_particles,
+                "body_shape_contact_slots": self.cfg.slots,
+                "reaction_blocks": blocks,
+                "bodies": n_bodies,
+                "envs": n_envs,
+            },
+            env_first=False,
+        )
+        self.records.count.fill(0)
+
+    def detect(
+        self,
+        pos: qd.Tensor,
+        particles_info: NedoParticlesInfo,
+        body_q: qd.Tensor,
+        shapes: NedoRigidShapesInfo,
+        errno: qd.Tensor,
+        gap: float,
+    ) -> None:
+        """Make the records of the step at the particle positions ``pos`` ((P, B) vec3) and the body poses ``body_q``
+        ((BODIES, B) Newton transforms), both of the step start; ``gap`` is ``NedoOptions.soft_contact_gap``.
+        """
+        kernel_nedo_detect_body_shape_contacts(
+            self.cfg,
+            float(np.float32(gap)),
+            self.overflow_code,
+            pos,
+            particles_info,
+            body_q,
+            shapes,
+            self.records,
+            errno,
+        )
+
+    def evaluate(
+        self,
+        pos: qd.Tensor,
+        pos_prev: qd.Tensor,
+        particles_info: NedoParticlesInfo,
+        body_q: qd.Tensor,
+        body_q_prev: qd.Tensor,
+        body_com: qd.Tensor,
+        shapes: NedoRigidShapesInfo,
+        out: qd.Tensor,
+        out_force: qd.Tensor,
+        out_torque: qd.Tensor,
+        dt: float,
+        friction_epsilon: float,
+        soft_ke: float,
+        soft_kd: float,
+        soft_mu: float,
+    ) -> None:
+        """Add to ``out`` ((P, B) vec3) the force of the body shapes on each particle at the iterate ``pos`` and the
+        body iterate ``body_q`` (write it, without colliders), and write the reaction on each body into every row of
+        ``out_force`` / ``out_torque`` ((BODIES, B) vec3). ``pos_prev`` and ``body_q_prev`` are where the step's
+        relative motion starts, ``body_com`` (BODIES,) the centres of mass in the body frames.
+        """
+        kernel_nedo_body_shape_contact_forces(
+            self.cfg,
+            float(np.float32(dt)),
+            float(np.float32(friction_epsilon)),
+            float(np.float32(soft_ke)),
+            float(np.float32(soft_kd)),
+            float(np.float32(soft_mu)),
+            pos,
+            pos_prev,
+            particles_info,
+            body_q,
+            body_q_prev,
+            body_com,
+            shapes,
+            self.records,
+            out,
+            out_force,
+            out_torque,
         )

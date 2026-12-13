@@ -16,10 +16,14 @@ Use::
     network = NedoTritonNetwork(checkpoint, topology, n_envs, precision="tf32")
     direction, new_log_scale = network.forward(features, log_scale)   # or pass the outputs to write in place
 
+The class runs both checkpoints: NeDO deformable (one node per particle) and NeDO rigid (one node per body, the joint
+graph of ``NetworkTopology.from_pairs``; :mod:`eden.engine.solvers.nedo.network` describes its inputs).
+
 Interface for the stepper. ``forward`` takes torch CUDA float32 tensors only, contiguous, of shapes ``features``
-(N, B, 9), ``log_scale`` (G, B, 1), ``direction`` (N, B, 3) and ``new_log_scale`` (G, B, 1); it raises on any other
-shape, dtype or stride. The optimizer (:mod:`eden.engine.solvers.nedo.optimizer`) keeps these four as quadrants arrays,
-stored row-major with the environment second, and the quadrants network takes them as they are. To run this network on
+(N, B, IN), ``log_scale`` (G, B, S), ``direction`` (N, B, V) and ``new_log_scale`` (G, B, S): IN, V, S are 9, 3, 1 for
+NeDO deformable and 42, 6, 2 for NeDO rigid. It raises on any other shape, dtype or stride. The optimizer
+(:mod:`eden.engine.solvers.nedo.optimizer`) keeps these four as quadrants arrays, stored row-major with the environment
+second, and the quadrants network takes them as they are. To run this network on
 them, pass zero-copy torch views of the same memory, ``genesis.utils.misc.qd_to_torch(array, copy=False)`` on CUDA
 ndarrays, built once at solver build. Zero-copy views of the optimizer's arrays are untested: check once at build
 that each view is contiguous with the shape above and shares memory with its array (write through one, read through
@@ -49,9 +53,9 @@ order:
 
 Layout as in the quadrants network: node arrays ``(N, B, C)``, group arrays ``(G, B, S)``, torch CUDA float32 tensors.
 Triton blocks are powers of two, so a hidden row of W = 96 channels is held as two parts, ``WA`` = 64 and ``WB`` = 32
-channels, and every product over the width is two products, the WA rows of the weight then the WB rows. Padding the
-row to 128 channels (S1.7) spent a quarter of the products on zeros; the split is 1.35 times faster per row at 1,024
-environments of 1,089 nodes.
+channels (W = 192, the rigid width: 128 and 64), and every product over the width is two products, the WA rows of the
+weight then the WB rows. Padding the row to 128 channels (S1.7) spent a quarter of the products on zeros; the split is
+1.35 times faster per row at 1,024 environments of 1,089 nodes.
 
 A call is three kernels:
 
@@ -77,9 +81,20 @@ row). The tile sets the pool's bits, which is why the batch never picks it. ``ti
 Triton's FMA contraction is set explicitly (``enable_fp_fusion=True``): its default changes in Triton 3.10, which would
 move the last bits.
 
-Room for NeDO rigid (stage 3): input, width, vector and scale sizes are ``tl.constexpr``, and width 192 splits into
-128 + 64 channels, a multiple of the chunk. The rigid response ``"log_reciprocal"`` would be a constexpr branch in
-``_finish``; it is not implemented.
+NeDO rigid (task S3.1) runs the same three kernels with other ``tl.constexpr`` sizes; whatever only the rigid network
+needs is a branch on a constexpr, so the deformable network compiles the kernels it compiled before:
+
+- ``_finish``'s ``LOG_RECIPROCAL`` selects the response ``sign(c) log(1 + log(1 + |c|))``.
+- Above :data:`FINISH_WIDTH` padded channels (the rigid width pads to 256), ``_finish`` runs its scale head's hidden
+  layer in :data:`CHUNK`-wide chunks summed in chunk order, and pools :data:`POOL_BLOCK` ``* FINISH_WIDTH / WP`` tile
+  partials at a time, so that a program holds no 256 x 256 weight block in registers.
+- A block-kernel program of E environments holds at most :data:`CHOSEN_PROGRAM_ROWS` ``* 96 / W`` rows, so the rigid
+  width takes half the environments per program of the deformable one, and never more than :func:`max_program_rows`
+  (32 at width 192, against the shared memory).
+- A graph whose groups have at most :data:`SMALL_GROUP` nodes (a robot's bodies) takes tiles of 4 or 8 rows, and every
+  program, the encoder's too, holds 16 / tile environments at least, so a 16-row product holds several environments'
+  bodies instead of padding. With more than one environment per program, IEEE float32 sums its pool with the TF32
+  path's selector product, and holds a fixed count of environments, so its layout stays the tile's alone.
 """
 
 import numpy as np
@@ -97,16 +112,25 @@ except ImportError as error:  # pragma: no cover - depends on the environment
     ) from error
 
 from eden.engine.solvers.nedo.checkpoint import NedoCheckpoint
-from eden.engine.solvers.nedo.network import LAYER_NORM_EPS, NetworkTopology, transposed_weights
+from eden.engine.solvers.nedo.network import LAYER_NORM_EPS, SCALE_RESPONSES, NetworkTopology, transposed_weights
 
 #: Precisions of the Triton network and the ``input_precision`` of ``tl.dot`` each uses.
 PRECISIONS = {"fp32": "ieee", "tf32": "tf32"}
-#: Tile partials per block of the scale head's fixed-order pool.
+#: Tile partials per block of the scale head's fixed-order pool, at most FINISH_WIDTH padded channels.
 POOL_BLOCK = 64
+#: Padded width up to which ``_finish`` holds the scale head's first weight whole (the deformable 128); a wider one (the
+#: rigid 256) runs that layer in chunks of CHUNK output channels and pools fewer partials at a time.
+FINISH_WIDTH = 128
 #: Channels of a chunk of a hidden layer: each Linear pair runs over its hidden layer CHUNK channels at a time.
 CHUNK = 32
 #: Tile rows a caller may ask for (``tile_rows=``).
-TILE_ROWS = (128, 64, 32, 16)
+TILE_ROWS = (128, 64, 32, 16, 8, 4)
+#: Rows of the smallest product ``tl.dot`` takes: a program of tiles under 16 rows holds 16 / rows environments at
+#: least, in the encoder and in the block kernel alike.
+PRODUCT_ROWS = 16
+#: Groups of at most this many nodes (the bodies of one articulation or world, for NeDO rigid) take tiles of the next
+#: power of two of rows, at least 4, so that a 16-row program holds several environments instead of padding rows.
+SMALL_GROUP = 8
 #: The (tile rows, warps) the network chooses from for each precision, largest tile first: it takes the first that
 #: gives at least TILES_PER_SM tiles per SM, else the last. Measured on an RTX 3080 at 1,089, 10,201 and 100,489 nodes.
 TILE_CHOICES = {"tf32": ((64, 4), (16, 4)), "fp32": ((32, 4), (16, 4))}
@@ -118,10 +142,13 @@ TILES_PER_SM = 4
 #: size measured; programs of larger tiles take one environment.
 ENVS_PER_PROGRAM = {"tf32": 4, "fp32": 1}
 CHOSEN_PROGRAM_ROWS = 64
-#: Rows per block program that ``envs_per_program=`` may ask for: 256 rows exceed an RTX 3080's shared memory.
+#: The width CHOSEN_PROGRAM_ROWS was measured at: a wider network allows proportionally fewer rows per program.
+CHOSEN_PROGRAM_WIDTH = 96
+#: Rows per block program that ``envs_per_program=`` may ask for at width 96: 256 rows exceed an RTX 3080's shared
+#: memory. :func:`max_program_rows` scales it to other widths.
 MAX_PROGRAM_ROWS = 128
 #: Warps per program of the encoder and the block kernel for a tile asked for by ``tile_rows=``.
-NUM_WARPS = {"tf32": {16: 4, 32: 2, 64: 4, 128: 8}, "fp32": {16: 4, 32: 4, 64: 16, 128: 16}}
+NUM_WARPS = {"tf32": {4: 4, 8: 4, 16: 4, 32: 2, 64: 4, 128: 8}, "fp32": {4: 4, 8: 4, 16: 4, 32: 4, 64: 16, 128: 16}}
 
 
 @triton.jit
@@ -434,6 +461,9 @@ def _block(
     tile = tl.program_id(0)
     if PRECISION == "tf32":
         za, zb = _layer_norm_parts(ha, hb, out_g, out_b, ca, cb, W, EPS)
+    else:
+        za, zb = _layer_norm_free(ha, hb, out_g, out_b, ca, cb, W, EPS)
+    if PRECISION == "tf32" or E > 1:
         # each environment's share of its group's pool: an IEEE product with a 0/1 selector sums the rows in row
         # order, whatever the layout, and the other environments' rows add exact zeros
         e = tl.arange(0, 16)
@@ -444,8 +474,7 @@ def _block(
         tl.store(partial + at + ca[None, :], tl.dot(select, za, input_precision="ieee"), mask=keep)
         tl.store(partial + at + cb[None, :], tl.dot(select, zb, input_precision="ieee"), mask=keep)
     else:
-        # IEEE float32 runs one environment per program (E = 1), so the layout is the tile's alone: S2.4's kernel
-        za, zb = _layer_norm_free(ha, hb, out_g, out_b, ca, cb, W, EPS)
+        # IEEE float32 with one environment per program: the layout is the tile's alone, S2.4's kernel
         at = (tile * B + tl.program_id(1)) * WP
         tl.store(partial + at + ca, tl.sum(tl.where(valid[:, None], za, 0.0), axis=0))
         tl.store(partial + at + cb, tl.sum(tl.where(valid[:, None], zb, 0.0), axis=0))
@@ -480,6 +509,8 @@ def _finish(
     S: tl.constexpr,
     SP: tl.constexpr,
     BLOCK: tl.constexpr,
+    SC: tl.constexpr,
+    LOG_RECIPROCAL: tl.constexpr,
 ):
     g = tl.program_id(0)
     b = tl.program_id(1)
@@ -492,12 +523,27 @@ def _finish(
         block = tl.load(partial + (tile * B + b)[:, None] * WP + c[None, :], mask=(tile < last)[:, None], other=0.0)
         pooled += tl.sum(block, axis=0)
     pooled = pooled * tl.load(inv_group_size + g)
-    wt = tl.load(sc1_wt + c[:, None] * WP + c[None, :])
-    s1 = _silu(tl.sum(pooled[:, None] * wt, axis=0) + tl.load(sc1_b + c))
     o = tl.arange(0, SP)
-    wt = tl.load(sc2_wt + c[:, None] * SP + o[None, :])
-    control = tl.sum(s1[:, None] * wt, axis=0) + tl.load(sc2_b + o)
-    change = 2.0 * libdevice.tanh(0.5 * control) - 1.0
+    if SC == WP:
+        wt = tl.load(sc1_wt + c[:, None] * WP + c[None, :])
+        s1 = _silu(tl.sum(pooled[:, None] * wt, axis=0) + tl.load(sc1_b + c))
+        wt = tl.load(sc2_wt + c[:, None] * SP + o[None, :])
+        control = tl.sum(s1[:, None] * wt, axis=0) + tl.load(sc2_b + o)
+    else:
+        # the hidden layer SC channels at a time, each chunk's share of the output summed in chunk order
+        control = tl.zeros((SP,), dtype=tl.float32)
+        for chunk in tl.static_range(WP // SC):
+            j = chunk * SC + tl.arange(0, SC)
+            wt = tl.load(sc1_wt + c[:, None] * WP + j[None, :])
+            s1 = _silu(tl.sum(pooled[:, None] * wt, axis=0) + tl.load(sc1_b + j))
+            wt = tl.load(sc2_wt + j[:, None] * SP + o[None, :])
+            control += tl.sum(s1[:, None] * wt, axis=0)
+        control = control + tl.load(sc2_b + o)
+    if LOG_RECIPROCAL:
+        magnitude = libdevice.log1p(libdevice.log1p(tl.abs(control)))
+        change = tl.where(control >= 0.0, magnitude, -magnitude)
+    else:
+        change = 2.0 * libdevice.tanh(0.5 * control) - 1.0
     at = (g * B + b) * S + o
     old = tl.load(log_scale + at, mask=o < S, other=0.0)
     tl.store(new_log_scale + at, old + change, mask=o < S)
@@ -519,12 +565,32 @@ def _power_of_two(n: int, least: int = 16) -> int:
     return max(least, 1 << (int(n) - 1).bit_length())
 
 
-def tile_rows_for(topology: NetworkTopology, device: torch.device, precision: str = "tf32") -> tuple[int, int]:
-    """``(tile rows, warps)``: the first of :data:`TILE_CHOICES` that gives at least :data:`TILES_PER_SM` tiles per SM
-    of ``device``, else the last; from the mesh, the GPU and the precision alone, so the batch never changes it.
+def max_program_rows(width: int) -> int:
+    """The most rows a block-kernel program of a ``width``-channel network may hold: :data:`MAX_PROGRAM_ROWS` at width
+    96, and a quarter per doubling of the width, whose weight blocks and rows both grow. Measured: at width 192 a
+    program of 64 rows asks for 112 KiB of shared memory (TF32) and one of 128 rows for 160 KiB, over the 99 KiB an L40S
+    or an RTX 3080 gives a block; 32 rows fit.
     """
+    rows = MAX_PROGRAM_ROWS
+    while width > CHOSEN_PROGRAM_WIDTH and rows > min(TILE_ROWS):
+        rows //= 4
+        width //= 2
+    return rows
+
+
+def tile_rows_for(
+    topology: NetworkTopology, device: torch.device, precision: str = "tf32", width: int = CHOSEN_PROGRAM_WIDTH
+) -> tuple[int, int]:
+    """``(tile rows, warps)``: the first of :data:`TILE_CHOICES` that gives at least :data:`TILES_PER_SM` tiles per SM
+    of ``device``, else the last, among those that fit :func:`max_program_rows` of ``width``; from the mesh, the GPU,
+    the width and the precision alone, so the batch never changes it. A graph whose groups have at most
+    :data:`SMALL_GROUP` nodes takes the next power of two of its largest group, at least 4 rows, and 4 warps.
+    """
+    largest = int(topology.group_size.max()) if topology.group_count else 1
+    if largest <= SMALL_GROUP:
+        return _power_of_two(largest, 4), 4
     sms = torch.cuda.get_device_properties(device).multi_processor_count
-    choices = TILE_CHOICES[precision]
+    choices = tuple(choice for choice in TILE_CHOICES[precision] if choice[0] <= max_program_rows(width))
     for rows, warps in choices:
         tiles = int(np.sum((topology.group_size + rows - 1) // rows))
         if tiles >= TILES_PER_SM * sms:
@@ -532,18 +598,38 @@ def tile_rows_for(topology: NetworkTopology, device: torch.device, precision: st
     return choices[-1]
 
 
-def envs_per_program_for(tiles: int, tile_rows: int, n_envs: int, device: torch.device, precision: str) -> int:
-    """Environments per block-kernel program: :data:`ENVS_PER_PROGRAM` when the batch fills them, the grid keeps
-    :data:`TILES_PER_SM` programs per SM and a program holds at most :data:`CHOSEN_PROGRAM_ROWS` rows, else 1. It may follow the batch: a row's
-    bits are the same at any count (``test_network_triton.py`` checks every count at batches of 3 to 1,024).
+def min_envs_per_program(tile_rows: int) -> int:
+    """The fewest environments a program of ``tile_rows``-row tiles holds: :data:`PRODUCT_ROWS` rows at least."""
+    return max(1, PRODUCT_ROWS // tile_rows)
+
+
+def envs_per_program_for(
+    tiles: int, tile_rows: int, n_envs: int, device: torch.device, precision: str, width: int = CHOSEN_PROGRAM_WIDTH
+) -> int:
+    """Environments per block-kernel program: the most of :data:`ENVS_PER_PROGRAM`, halving, for which the batch fills
+    them, the grid keeps :data:`TILES_PER_SM` programs per SM and a program holds at most
+    :data:`CHOSEN_PROGRAM_ROWS` ``* 96 / width`` rows, else 1. At width 96 that is the table's value or 1. It may follow
+    the batch: a row's bits are the same at any count (``test_network_triton.py`` checks every count at batches of 3 to
+    1,024). Tiles under 16 rows hold :func:`min_envs_per_program` environments at least; IEEE float32 holds exactly
+    that many, so that its program's layout stays the tile's alone.
     """
     sms = torch.cuda.get_device_properties(device).multi_processor_count
+    rows = min(CHOSEN_PROGRAM_ROWS * CHOSEN_PROGRAM_WIDTH // width, max_program_rows(width))
+    least = min_envs_per_program(tile_rows)
+    if least > 1:
+        # tiles under 16 rows: the fewest environments that fill a product, or for TF32 the most that fit and keep
+        # TILES_PER_SM programs per SM
+        if precision == "fp32":
+            return least
+        per_program = min(8, rows // tile_rows)
+        while per_program > least and tiles * -(-n_envs // per_program) < TILES_PER_SM * sms:
+            per_program //= 2
+        return per_program
     per_program = ENVS_PER_PROGRAM[precision]
-    if (
-        n_envs < per_program
-        or per_program * tile_rows > CHOSEN_PROGRAM_ROWS
-        or tiles * -(-n_envs // per_program) < TILES_PER_SM * sms
-    ):
+    if width > CHOSEN_PROGRAM_WIDTH:
+        while per_program > 1 and per_program * tile_rows > rows:
+            per_program //= 2
+    if n_envs < per_program or per_program * tile_rows > rows or tiles * -(-n_envs // per_program) < TILES_PER_SM * sms:
         return 1
     return per_program
 
@@ -552,7 +638,7 @@ class NedoTritonNetwork:
     """The network of one checkpoint over one graph and ``n_envs`` environments, in Triton on a CUDA device.
 
     Args:
-        checkpoint: A checked deformable checkpoint.
+        checkpoint: A checked checkpoint of either optimizer.
         topology: The graph and the groups of the model.
         n_envs: Environments B of every array.
         precision: ``"tf32"`` (default, the PR's) or ``"fp32"`` (IEEE); see the module docstring.
@@ -594,11 +680,11 @@ class NedoTritonNetwork:
         if tile_rows is not None and tile_rows not in TILE_ROWS:
             raise ValueError(f"NedoTritonNetwork: tile_rows={tile_rows!r}; supported: {TILE_ROWS}.")
         settings = checkpoint.settings
-        if settings["depth"] != 1 or settings["scale_response"] != "original":
+        if settings["depth"] != 1 or settings["scale_response"] not in SCALE_RESPONSES:
             raise ValueError(
                 f"NedoTritonNetwork: depth={settings['depth']!r}, scale_response={settings['scale_response']!r}; the "
-                "Triton network implements depth 1 with the 'original' response.\n"
-                "Fix: load the checkpoint with load_nedo_checkpoint(path), which refuses other settings."
+                f"Triton network implements depth 1 with the responses {SCALE_RESPONSES}.\n"
+                "Fix: load the checkpoint with load_nedo_checkpoint(path, model=...), which refuses other settings."
             )
         if n_envs < 1:
             raise ValueError(f"NedoTritonNetwork: n_envs={n_envs!r}; pass max(1, scene.n_envs).")
@@ -617,6 +703,7 @@ class NedoTritonNetwork:
             "S": settings["scale_size"],
             "SP": _power_of_two(settings["scale_size"]),
             "WA": 1 << (int(width).bit_length() - 1),
+            "LOG_RECIPROCAL": settings["scale_response"] == "log_reciprocal",
         }
         self.sizes["WB"] = width - self.sizes["WA"]
         wp, wb = self.sizes["WP"], self.sizes["WB"]
@@ -627,11 +714,18 @@ class NedoTritonNetwork:
                 "so the width must be such a sum and a multiple of the chunk (96 = 64 + 32 and 192 = 128 + 64 are)."
             )
         if tile_rows is None:
-            self.tile_rows, warps = tile_rows_for(topology, device, precision)
+            self.tile_rows, warps = tile_rows_for(topology, device, precision, width)
         else:
             self.tile_rows, warps = tile_rows, NUM_WARPS[precision][tile_rows]
         self.num_warps = warps if num_warps is None else num_warps
         self.num_stages = num_stages
+        if self.tile_rows > max_program_rows(width):
+            raise ValueError(
+                f"NedoTritonNetwork: tile_rows={self.tile_rows!r} at width {width}; a block program of this width holds "
+                f"at most {max_program_rows(width)} rows, and a larger one exceeds the GPU's shared memory.\n"
+                f"Fix: tile_rows=None (the network's choice) or one of "
+                f"{[rows for rows in TILE_ROWS if rows <= max_program_rows(width)]}."
+            )
 
         host = transposed_weights(checkpoint)
         inp, vp, sp = self.sizes["INP"], self.sizes["VP"], self.sizes["SP"]
@@ -654,21 +748,29 @@ class NedoTritonNetwork:
         start, count, group_ptr = topology.chunks(self.tile_rows)
         self.tile_count = len(start)
         if envs_per_program is None:
-            envs_per_program = envs_per_program_for(self.tile_count, self.tile_rows, self.n_envs, device, precision)
-        if precision == "fp32" and envs_per_program != 1:
+            envs_per_program = envs_per_program_for(
+                self.tile_count, self.tile_rows, self.n_envs, device, precision, width
+            )
+        least = min_envs_per_program(self.tile_rows)
+        if precision == "fp32" and envs_per_program != least:
             raise ValueError(
                 f"NedoTritonNetwork: envs_per_program={envs_per_program!r} with precision='fp32'; IEEE float32 runs "
-                "one environment per program, whose LayerNorm and pool sums follow the program's layout, so more "
-                "would change a row's bits with the batch.\nFix: leave envs_per_program=None, or use precision='tf32'. "
-                "Enabling it means giving fp32 the pinned LayerNorm and selector pool of tf32 first."
+                f"{'one environment' if least == 1 else f'{least} environments'} per program with tiles of "
+                f"{self.tile_rows} rows (the fewest that fill a 16-row product), whose LayerNorm sums follow the "
+                "program's layout, so another count would change a row's bits with the batch.\nFix: leave envs_per_program=None, or use precision='tf32'. "
+                "Enabling it means giving fp32 the pinned LayerNorm of tf32 first."
             )
-        if envs_per_program not in (1, 2, 4, 8) or envs_per_program * self.tile_rows > MAX_PROGRAM_ROWS:
+        most = max_program_rows(width)
+        if envs_per_program not in (1, 2, 4, 8) or envs_per_program < least or envs_per_program * self.tile_rows > most:
             raise ValueError(
                 f"NedoTritonNetwork: envs_per_program={envs_per_program!r} with tiles of {self.tile_rows} rows; it "
-                f"must be 1, 2, 4 or 8, with at most {MAX_PROGRAM_ROWS} rows per program.\n"
+                f"must be 1, 2, 4 or 8, at least {least} (16 rows per program) and with at most {most} rows per "
+                f"program at width {width} (a larger program exceeds the GPU's shared memory).\n"
                 "Fix: leave envs_per_program=None to take the GPU's table."
             )
         self.envs_per_program = envs_per_program
+        #: Environments per encoder program: the fewest that fill a product, whatever the batch.
+        self.encode_envs_per_program = least
 
         def tensor(values, dtype):
             values = np.asarray(values)
@@ -728,7 +830,7 @@ class NedoTritonNetwork:
             "num_stages": self.num_stages,
             "enable_fp_fusion": True,
         }
-        _encode[(self.tile_count, envs)](
+        _encode[(self.tile_count, triton.cdiv(envs, self.encode_envs_per_program))](
             features,
             self.hidden,
             self.normed,
@@ -747,7 +849,7 @@ class NedoTritonNetwork:
             W=s["W"],
             WA=s["WA"],
             WB=s["WB"],
-            **{**common, "E": 1},
+            **{**common, "E": self.encode_envs_per_program},
         )
         _block[grid](
             self.hidden,
@@ -798,7 +900,9 @@ class NedoTritonNetwork:
             WP=s["WP"],
             S=s["S"],
             SP=s["SP"],
-            BLOCK=POOL_BLOCK,
+            BLOCK=POOL_BLOCK if s["WP"] <= FINISH_WIDTH else POOL_BLOCK * FINISH_WIDTH // s["WP"],
+            SC=s["WP"] if s["WP"] <= FINISH_WIDTH else CHUNK,
+            LOG_RECIPROCAL=s["LOG_RECIPROCAL"],
             num_warps=4,
             enable_fp_fusion=True,
         )

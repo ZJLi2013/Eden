@@ -17,6 +17,14 @@ One Genesis substep, in the order the simulator runs it (the hosting puts this s
    with several steps per substep), and the stepper advances the particles by one NeDO step;
 4. the simulator commits the solver's change log, which redraws the bodies.
 
+NeDO bodies (spec section 12). A scene may also hold rigid bodies NeDO moves itself: ``NedoRigidSpec`` entities
+(``material=NedoRigid()``), each link one body (:class:`~eden.engine.solvers.nedo.entity.NedoRigidEntity`). The build
+turns them and the colliders into Newton's model arrays (:func:`~eden.engine.solvers.nedo.rigid_model.build_rigid_model`,
+:attr:`NedoSolver.rigid_model`), held in ``nedo_rigid_info`` and ``nedo_bodies`` (:mod:`eden.engine.solvers.nedo.data`)
+with the loop bounds :attr:`NedoSolver.rigid_sizes`. The colliders are then static shapes of the bodies at their pose
+at the build, so the RigidSolver may hold fixed entities only. A scene without NeDO bodies allocates none of this and
+launches no body kernel.
+
 The stepper is a :class:`NedoStepper`. Unless :meth:`NedoSolver.set_stepper` sets another before the build, it is the
 NeDO step, :class:`~eden.engine.solvers.nedo.stepper.NedoLearnedStepper`, which needs ``NedoOptions.checkpoint``.
 :class:`NedoFreeFallStepper` moves the free particles under gravity and their external force alone: the tests of the
@@ -49,11 +57,13 @@ import torch
 from genesis.engine.render_context import (
     ArrayRef,
     DynamicMesh,
+    MeshGeometry,
     MeshKey,
     ScopedRenderContext,
     SegmentationKeys,
     Shape,
     ShapeRoles,
+    StaticMeshBatch,
     select_view_shapes,
 )
 from genesis.engine.simulator import Simulator
@@ -64,19 +74,25 @@ from genesis.utils.data import Config, ConfigItem, DataItem, DataKind, iter_data
 from genesis.utils.misc import qd_isfinite
 
 from eden.engine._surface import require_members
+from eden.engine.solvers.nedo import rigid_model
 from eden.engine.solvers.nedo.collision.colliders import NedoColliderShape, collider_shape
 from eden.engine.solvers.nedo.data import (
+    BODY_FLAG_KINEMATIC,
     PARTICLE_FLAG_ACTIVE,
+    NedoBodies,
+    NedoBodiesInfo,
     NedoColliders,
     NedoCollidersInfo,
     NedoInfo,
     NedoParticles,
+    NedoRigidInfo,
     NedoState,
 )
-from eden.engine.solvers.nedo.entity import NedoClothEntity, NedoEntity, NedoSolidEntity
+from eden.engine.solvers.nedo.entity import NedoClothEntity, NedoEntity, NedoRigidEntity, NedoSolidEntity
 from eden.engine.solvers.nedo.model import NedoModel, build_model
 from eden.engine.solvers.nedo.options import NedoOptions
-from eden.engine.solvers.nedo.specs import NedoClothSpec, NedoSolidSpec
+from eden.engine.solvers.nedo.rigid_model import NedoRigidModel
+from eden.engine.solvers.nedo.specs import NedoClothSpec, NedoRigidSpec, NedoSolidSpec
 
 if TYPE_CHECKING:
     from genesis.engine.entities.base_entity import EntityDescription
@@ -145,6 +161,10 @@ class NedoFreeFallStepper(NedoStepper):
     """The stand-in for NeDO's step: every free particle (``ACTIVE`` and of positive mass) falls under gravity and its
     external force with semi-implicit Euler, the others move to their pin target (:func:`func_nedo_pinned_position`),
     and the velocity is the displacement over the step, as Newton's ``_finalize_particles`` computes it. A non-finite position flags ``NEDO_NON_FINITE``.
+
+    Each dynamic NeDO body falls the same way under gravity and its external wrench, free of its joints and contacts
+    (:func:`kernel_nedo_bodies_free_fall`); a kinematic body stays where it is. A scene without NeDO bodies launches no
+    body kernel.
     """
 
     def step(self, solver: "NedoSolver") -> None:
@@ -156,6 +176,15 @@ class NedoFreeFallStepper(NedoStepper):
             int(NedoErrorCode.NEDO_NON_FINITE),
             solver.pin_steps_left,
         )
+        if solver.n_bodies:
+            kernel_nedo_bodies_free_fall(
+                solver.rigid_sizes,
+                solver.nedo_bodies,
+                solver.nedo_rigid_info.bodies,
+                solver.nedo_state.errno,
+                solver.nedo_info,
+                int(NedoErrorCode.NEDO_NON_FINITE),
+            )
 
 
 class NedoSolver(GravityMixin, TimeBasedMixin, Solver):
@@ -175,6 +204,7 @@ class NedoSolver(GravityMixin, TimeBasedMixin, Solver):
         super().__init__(sim, options)
         self._options: NedoOptions = options
         self._n_particles = 0
+        self._n_bodies = 0
         # None until the build picks the NeDO step, unless `set_stepper` sets one first
         self._stepper: NedoStepper | None = None
         # The NeDO steps left in the current scene step, the running one included (see `pin_steps_left`)
@@ -188,6 +218,18 @@ class NedoSolver(GravityMixin, TimeBasedMixin, Solver):
         self._n_colliders = 0
         # The loop bounds of the hosting kernels, set by the build
         self._kernel_sizes: NedoHostingSizes | None = None
+        # The NeDO bodies, set by the build of a scene holding at least one (see `_build_bodies`)
+        self.nedo_bodies: NedoBodies | None = None
+        self.nedo_rigid_info: NedoRigidInfo | None = None
+        self._rigid_model: NedoRigidModel | None = None
+        self._collider_build_poses: tuple[np.ndarray, np.ndarray] | None = None
+        self._rigid_sizes: NedoRigidSizes | None = None
+        # The visual geoms of the bodies, each drawn at its body's pose (see `NedoScopedRenderContext`)
+        self.render_vgeoms_pos: qd.Tensor | None = None
+        self.render_vgeoms_quat: qd.Tensor | None = None
+        self.render_vgeoms_body: qd.Tensor | None = None
+        self.render_vgeoms_local: qd.Tensor | None = None
+        self._render_vgeoms: list = []
         # The structs registered by the stepper and the modules it builds on, which `data` yields (see
         # `register_struct`)
         self._structs = types.SimpleNamespace()
@@ -200,18 +242,38 @@ class NedoSolver(GravityMixin, TimeBasedMixin, Solver):
         self,
         idx: int,
         surface: "Surface",
-        spec: NedoClothSpec | NedoSolidSpec,
+        spec: NedoClothSpec | NedoSolidSpec | NedoRigidSpec,
         desc: "EntityDescription | None" = None,
-    ) -> NedoEntity:
+    ) -> NedoEntity | NedoRigidEntity:
         if desc is not None:
             spec = desc.spec
+        if isinstance(spec, NedoRigidSpec):
+            entity = NedoRigidEntity(
+                idx=idx,
+                scene=self._sim.scene,
+                solver=self,
+                surface=surface,
+                spec=spec,
+                idx_in_solver=self.n_entities,
+                body_start=self._n_bodies,
+                rigid_options=self._sim.rigid_solver._options,
+            )
+            if entity.n_links == 0:
+                gs.raise_exception(
+                    f"NeDO rigid entity '{entity.name}' has no body that moves: its links are all welded to the world. "
+                    "Add it as a fixed RigidSolver entity instead (`gs.materials.Rigid()` with a fixed morph), which "
+                    "the NeDO bodies and particles collide with."
+                )
+            self._entities.append(entity)
+            self._n_bodies += entity.n_links
+            return entity
         if isinstance(spec, NedoClothSpec):
             entity_cls = NedoClothEntity
         elif isinstance(spec, NedoSolidSpec):
             entity_cls = NedoSolidEntity
         else:
             gs.raise_exception(
-                "The NeDO solver simulates the entities of `NedoClothSpec` and `NedoSolidSpec` "
+                "The NeDO solver simulates the entities of `NedoClothSpec`, `NedoSolidSpec` and `NedoRigidSpec` "
                 f"(eden.engine.solvers.nedo.specs), got {type(spec).__name__}."
             )
         entity = entity_cls(
@@ -289,7 +351,8 @@ class NedoSolver(GravityMixin, TimeBasedMixin, Solver):
                 "force on the particles with `NedoEntity.set_particles_external_force`."
             )
 
-        self._model = self._build_model()
+        # A scene of NeDO bodies alone has no particle model, and particle arrays of no particle
+        self._model = self._build_model() if self._n_particles else None
         colliders = self._resolve_colliders()
         self._n_colliders = len(colliders)
         self._kernel_sizes = NedoHostingSizes(
@@ -308,11 +371,12 @@ class NedoSolver(GravityMixin, TimeBasedMixin, Solver):
             # The duration of a step is rounded once, from the substep the simulator settled (see `Simulator.build`)
             values={"dt": float(np.float32(self._substep_dt / subcycles))},
         )
-        self.render_verts = qd.tensor(
-            qd.types.vector(3, gs.qd_float),
-            shape=(self._n_particles, self.n_envs_),
-            backend=qd.Backend.NDARRAY if gs.use_ndarray else qd.Backend.FIELD,
-        )
+        if self._n_particles:
+            self.render_verts = qd.tensor(
+                qd.types.vector(3, gs.qd_float),
+                shape=(self._n_particles, self.n_envs_),
+                backend=qd.Backend.NDARRAY if gs.use_ndarray else qd.Backend.FIELD,
+            )
         self._fill_info(colliders)
         self._fill_state()
         self.register_errors(
@@ -351,8 +415,13 @@ class NedoSolver(GravityMixin, TimeBasedMixin, Solver):
             },
         )
         self._build_gravity(self.nedo_info.gravity)
+        if self._n_bodies:
+            self._build_bodies(colliders)
         for entity in self._entities:
-            entity._build()
+            if isinstance(entity, NedoRigidEntity):
+                entity._build(self._target_coords_of(entity))
+            else:
+                entity._build()
         if self._stepper is None:
             # stepper.py imports this module
             from eden.engine.solvers.nedo.stepper import NedoLearnedStepper
@@ -396,21 +465,267 @@ class NedoSolver(GravityMixin, TimeBasedMixin, Solver):
 
     def _build_model(self) -> NedoModel:
         """The host model of the scene's NeDO objects, in the order of the entities."""
+        meshes = [entity.mesh for entity in self._entities if isinstance(entity, NedoEntity)]
         try:
-            return build_model([entity.mesh for entity in self._entities], scale_by=self._options.scale_by)
+            return build_model(meshes, scale_by=self._options.scale_by)
         except ValueError as error:
             gs.raise_exception_from(f"The NeDO objects of this scene cannot be simulated: {error}", error)
 
+    def _build_bodies(self, colliders: "list[NedoColliderShape]") -> None:
+        """Build the NeDO bodies: the host model of the NeDO rigid entities and of the colliders, their static shapes
+        (:func:`~eden.engine.solvers.nedo.rigid_model.build_rigid_model`), then the arrays, at the authored poses.
+
+        NeDO bodies move nothing of the RigidSolver, which moves its entities by itself: every RigidSolver entity of a
+        scene with NeDO bodies must be fixed, the RigidSolver then moving none of them, so that the bodies collide with
+        their geoms where they stand at the build.
+        """
+        moving = [entity.name for entity in self._sim.rigid_solver.entities if entity.n_dofs > 0]
+        if moving:
+            gs.raise_exception(
+                f"The RigidSolver entities {moving} move (they have DOFs), and this scene has NeDO bodies, which "
+                "collide with the RigidSolver's geoms where they stand at the build and push nothing of the RigidSolver "
+                "back. Make each of them a NeDO body (`material=NedoRigid()`, or `NedoRigidSpec(kinematic=True)` for "
+                "one you move by its pose), or fix it (`fixed=True` on its morph)."
+            )
+        sources = [(entity.idx, entity.source) for entity in self._entities if isinstance(entity, NedoRigidEntity)]
+        i_collider = 0
+        build_pos, build_quat = [], []
+        for entity in self._collider_entities:
+            geoms = [(geom, link) for link in rigid_model.authored_links(entity.desc) for geom in link.geoms]
+            for geom, link in geoms:
+                collider = colliders[i_collider]
+                pos, quat = gs.utils.geom.transform_pos_quat_by_trans_quat(
+                    geom.pos, geom.quat, link.world_pos, link.world_quat
+                )
+                if geom.type == gs.GEOM_TYPE.MESH:
+                    gs.raise_exception(
+                        f"Rigid entity '{entity.name}' has a mesh geom, which NeDO bodies do not collide with (they take "
+                        "planes, spheres, capsules, cylinders and boxes). Leave it out of `NedoOptions.colliders` in a "
+                        "scene with NeDO bodies, or give it primitive collision geoms."
+                    )
+                build_pos.append(np.asarray(pos, dtype=np.float64))
+                build_quat.append(np.asarray(quat, dtype=np.float64))
+                sources.append(
+                    (
+                        entity.idx,
+                        rigid_model.StaticShapeSource(
+                            name=f"{entity.name}/{link.name}",
+                            collider=i_collider,
+                            type=geom.type,
+                            data=geom.data,
+                            pos=pos,
+                            quat=quat,
+                            ke=collider.contact.ke,
+                            kd=collider.contact.kd,
+                            mu=collider.contact.mu,
+                            margin=collider.contact.margin,
+                            gap=collider.contact.gap,
+                        ),
+                    )
+                )
+                i_collider += 1
+        # The shapes and bodies in the order of the scene's entities (a stable sort keeps an entity's geoms in order)
+        sources.sort(key=lambda item: item[0])
+        try:
+            options = self._options
+            model = rigid_model.build_rigid_model(
+                [source for _, source in sources],
+                joint_linear_ke=options.rigid_joint_linear_ke,
+                joint_angular_ke=options.rigid_joint_angular_ke,
+                joint_linear_kd=options.rigid_joint_linear_kd,
+                joint_angular_kd=options.rigid_joint_angular_kd,
+                scale_by=options.rigid_scale_by,
+            )
+        except ValueError as error:
+            gs.raise_exception_from(f"The NeDO bodies of this scene cannot be simulated: {error}", error)
+        self._rigid_model = model
+        self._collider_build_poses = (
+            np.asarray(build_pos, dtype=np.float64).reshape(-1, 3),
+            np.asarray(build_quat, dtype=np.float64).reshape(-1, 4),
+        )
+        self._rigid_sizes = NedoRigidSizes(
+            bodies=model.body_count,
+            joints=model.joint_count,
+            joint_dofs=model.joint_dof_count,
+            joint_coords=model.joint_coord_count,
+            joint_rows=model.joint_row_count,
+            rigid_shapes=model.shape_count,
+            shape_pairs=len(model.shape_contact_pairs),
+            rigid_objects=model.object_count,
+            rigid_groups=model.group_count,
+            envs=self.n_envs_,
+        )
+        sizes = {
+            "bodies": model.body_count,
+            "joints": model.joint_count,
+            "joint_dofs": model.joint_dof_count,
+            "joint_rows": model.joint_row_count,
+            "rigid_shapes": model.shape_count,
+            "shape_pairs": len(model.shape_contact_pairs),
+            "body_joint_entries": len(model.body_joint_entry),
+        }
+        self.nedo_rigid_info = NedoRigidInfo(sizes=sizes)
+        self.nedo_bodies = NedoBodies(
+            sizes={
+                "envs": self.n_envs_,
+                "bodies": model.body_count,
+                "joint_dofs": model.joint_dof_count,
+                "joint_coords": model.joint_coord_count,
+            },
+            env_first=False,
+        )
+        self._fill_rigid_info()
+        self._fill_bodies()
+        self._build_render_vgeoms()
+
+    def _fill_rigid_info(self) -> None:
+        model, info = self._rigid_model, self.nedo_rigid_info
+
+        def put(array, values) -> None:
+            # An array of no item is allocated with one, which nothing reads
+            if len(values):
+                array.from_numpy(np.ascontiguousarray(values))
+
+        bodies = info.bodies
+        for name, values in (
+            ("q_rest", model.body_q),
+            ("mass", model.body_mass),
+            ("inv_mass", model.body_inv_mass),
+            ("inv_mass_effective", model.body_inv_mass_effective),
+            ("com", model.body_com),
+            ("inertia", model.body_inertia),
+            ("inv_inertia", model.body_inv_inertia),
+            ("inv_inertia_effective", model.body_inv_inertia_effective),
+            ("flags", model.body_flags),
+            ("entity_idx", model.body_entity),
+            ("joint_ptr", model.body_joint_ptr),
+            ("joint_entry", model.body_joint_entry),
+            ("shape_start", model.body_shape_start),
+            ("shape_end", model.body_shape_end),
+        ):
+            put(getattr(bodies, name), values)
+        joints = info.joints
+        for name, values in (
+            ("type", model.joint_type),
+            ("parent", model.joint_parent),
+            ("child", model.joint_child),
+            ("X_p", model.joint_X_p),
+            ("X_c", model.joint_X_c),
+            ("q_start", model.joint_q_start),
+            ("qd_start", model.joint_qd_start),
+            ("dof_dim", model.joint_dof_dim),
+            ("constraint_start", model.joint_constraint_start),
+            ("constraint_dim", model.joint_constraint_dim),
+            ("enabled", model.joint_enabled),
+            ("articulation", model.joint_articulation),
+            ("axis", model.joint_axis),
+            ("rest_angle", model.joint_rest_angle),
+            ("target_ke", model.joint_target_ke),
+            ("target_kd", model.joint_target_kd),
+            ("limit_lower", model.joint_limit_lower),
+            ("limit_upper", model.joint_limit_upper),
+            ("limit_ke", model.joint_limit_ke),
+            ("limit_kd", model.joint_limit_kd),
+            ("material_k", model.joint_material_k),
+            ("penalty_kd", model.joint_penalty_kd),
+        ):
+            put(getattr(joints, name), values)
+        shapes = info.shapes
+        for name, values in (
+            ("type", model.shape_type),
+            ("body", model.shape_body),
+            ("transform", model.shape_transform),
+            ("scale", model.shape_scale),
+            ("collision_radius", model.shape_collision_radius),
+            ("margin", model.shape_margin),
+            ("gap", model.shape_gap),
+            ("ke", model.shape_material_ke),
+            ("kd", model.shape_material_kd),
+            ("mu", model.shape_material_mu),
+            ("collider", model.shape_collider),
+            ("pair", model.shape_contact_pairs),
+        ):
+            put(getattr(shapes, name), values)
+
+    def _fill_bodies(self) -> None:
+        """Put the bodies of every environment at their authored pose, at rest, with no external wrench, and the joint
+        targets at their initial values (Newton's ``State`` and ``Control`` as ``ModelBuilder.finalize`` leaves them).
+        """
+        model, bodies, n_envs = self._rigid_model, self.nedo_bodies, self.n_envs_
+
+        def per_env(values: np.ndarray) -> np.ndarray:
+            return np.ascontiguousarray(np.broadcast_to(values[:, None], (len(values), n_envs, *values.shape[1:])))
+
+        bodies.q.from_numpy(per_env(model.body_q))
+        bodies.q_prev.from_numpy(per_env(model.body_q))
+        bodies.vel.from_numpy(per_env(model.body_qd))
+        bodies.f.fill(0.0)
+        bodies.adaptive_scale.fill(1.0)
+        if model.joint_coord_count:
+            bodies.joint_target_q.from_numpy(per_env(model.joint_target_q))
+        if model.joint_dof_count:
+            bodies.joint_target_qd.from_numpy(per_env(model.joint_target_qd))
+            # VBD starts the unwrapped hinge angles at the rest angles (`joint_angle_prev = clone(joint_rest_angle)`);
+            # a per-env reset restores them with the rest of the state saved after the build
+            bodies.joint_angle_prev.from_numpy(per_env(model.joint_rest_angle))
+
+    def _build_render_vgeoms(self) -> None:
+        """The visual geoms of the NeDO bodies, each with its pose in its body's frame (in the world for a link welded
+        to it), and the arrays their poses in each environment are written to when they are drawn.
+        """
+        vgeoms, bodies, local = [], [], []
+        for entity in self._entities:
+            if not isinstance(entity, NedoRigidEntity):
+                continue
+            links = entity.source.links
+            link_body = dict(zip(NedoRigidEntity._body_links(links), range(entity.body_start, entity.body_end)))
+            for i_l, link in enumerate(links):
+                for vgeom in link.vgeoms:
+                    body = link_body.get(i_l, -1)
+                    pos, quat = vgeom.pos, vgeom.quat
+                    if body == -1:
+                        pos, quat = gs.utils.geom.transform_pos_quat_by_trans_quat(
+                            pos, quat, link.world_pos, link.world_quat
+                        )
+                    vgeoms.append((entity, vgeom))
+                    bodies.append(body)
+                    local.append(np.concatenate((pos, np.roll(quat, -1))))
+        self._render_vgeoms = vgeoms
+        if not vgeoms:
+            return
+        backend = qd.Backend.NDARRAY if gs.use_ndarray else qd.Backend.FIELD
+        n_vgeoms = len(vgeoms)
+        self.render_vgeoms_pos = qd.tensor(
+            qd.types.vector(3, gs.qd_float), shape=(n_vgeoms, self.n_envs_), backend=backend
+        )
+        self.render_vgeoms_quat = qd.tensor(
+            qd.types.vector(4, gs.qd_float), shape=(n_vgeoms, self.n_envs_), backend=backend
+        )
+        self.render_vgeoms_body = qd.tensor(qd.i32, shape=(n_vgeoms,), backend=backend)
+        self.render_vgeoms_local = qd.tensor(qd.types.vector(7, qd.f32), shape=(n_vgeoms,), backend=backend)
+        self.render_vgeoms_body.from_numpy(np.asarray(bodies, dtype=np.int32))
+        self.render_vgeoms_local.from_numpy(np.asarray(local, dtype=np.float32))
+
+    def _target_coords_of(self, entity: "NedoRigidEntity") -> np.ndarray:
+        """The joint coordinates of the revolute and prismatic joints of a NeDO rigid entity, in body order."""
+        model = self._rigid_model
+        joints = range(entity.body_start, entity.body_end)
+        return np.asarray(
+            [model.joint_q_start[j] for j in joints if model.joint_type[j] in rigid_model.JOINTS_ONE_DOF],
+            dtype=np.int64,
+        )
+
     def _fill_info(self, colliders) -> None:
         model = self._model
-        particles_info = self.nedo_info.particles
-        particles_info.rest_pos.from_numpy(model.particle_q)
-        particles_info.mass.from_numpy(model.particle_mass)
-        particles_info.inv_mass.from_numpy(model.particle_inv_mass)
-        particles_info.radius.from_numpy(model.particle_radius)
-        particles_info.flags.from_numpy(model.particle_flags)
-        particles_info.entity_idx.from_numpy(model.particle_object)
-        particles_info.group.from_numpy(model.particle_group)
+        if model is not None:
+            particles_info = self.nedo_info.particles
+            particles_info.rest_pos.from_numpy(model.particle_q)
+            particles_info.mass.from_numpy(model.particle_mass)
+            particles_info.inv_mass.from_numpy(model.particle_inv_mass)
+            particles_info.radius.from_numpy(model.particle_radius)
+            particles_info.flags.from_numpy(model.particle_flags)
+            particles_info.entity_idx.from_numpy(model.particle_object)
+            particles_info.group.from_numpy(model.particle_group)
 
         if self._n_colliders:
             colliders_info = self.nedo_info.colliders
@@ -450,6 +765,8 @@ class NedoSolver(GravityMixin, TimeBasedMixin, Solver):
 
     def _fill_state(self) -> None:
         """Put the particles of every environment at their initial position and velocity, with no external force."""
+        if self._model is None:
+            return
         n_envs = self.n_envs_
         particles = self.nedo_state.particles
         # The arrays hold the environment last: (n_particles, n_envs, 3)
@@ -529,6 +846,15 @@ class NedoSolver(GravityMixin, TimeBasedMixin, Solver):
         if self.render_verts is not None:
             # Written from the positions whenever the bodies are drawn
             yield from iter_data(self, "render_verts", DataKind.SCRATCH)
+        if self.nedo_rigid_info is not None:
+            yield from iter_data(self, "nedo_rigid_info")
+            yield from iter_data(self, "nedo_bodies")
+        if self.render_vgeoms_pos is not None:
+            # Written from the body poses whenever the bodies are drawn
+            yield from iter_data(self, "render_vgeoms_pos", DataKind.SCRATCH)
+            yield from iter_data(self, "render_vgeoms_quat", DataKind.SCRATCH)
+            yield from iter_data(self, "render_vgeoms_body", DataKind.CONSTANT)
+            yield from iter_data(self, "render_vgeoms_local", DataKind.CONSTANT)
         for name in vars(self._structs):
             yield from iter_data(self._structs, name)
 
@@ -741,9 +1067,134 @@ class NedoSolver(GravityMixin, TimeBasedMixin, Solver):
         pos, quat = (self._read_particles(getattr(colliders, name), None, envs_idx) for name in names[which])
         return pos, quat
 
+    # ------------------------------------------------------------------------------------
+    # -------------------------------------- bodies --------------------------------------
+    # ------------------------------------------------------------------------------------
+
+    def _read_bodies(self, array: qd.Tensor, bodies_idx, envs_idx) -> torch.Tensor:
+        tensor = self._read_data(array, envs_idx, bodies_idx, copy=True)
+        return tensor[0] if self.n_envs == 0 else tensor
+
+    def get_bodies_pose(self, bodies_idx=None, envs_idx=None) -> tuple[torch.Tensor, torch.Tensor]:
+        """The pose of some NeDO bodies: the position of each body frame in m and its orientation, wxyz, float32.
+
+        Parameters
+        ----------
+        bodies_idx : None | int | array_like, shape ([M,] N), optional
+            Indices of the bodies among the solver's, all of them if None. Defaults to None.
+        envs_idx : None | int | array_like, shape (M,), optional
+            The environments, all of them if None. Defaults to None.
+
+        Returns
+        -------
+        tuple[torch.Tensor, torch.Tensor], shapes ([M,] N, 3) and ([M,] N, 4)
+            No environment dimension in a scene without parallel environments.
+        """
+        q = self._read_bodies(self.nedo_bodies.q, bodies_idx, envs_idx)
+        return q[..., :3], torch.roll(q[..., 3:], 1, dims=-1)
+
+    def get_bodies_vel(self, bodies_idx=None, envs_idx=None) -> tuple[torch.Tensor, torch.Tensor]:
+        """The linear velocity of the centre of mass (m/s) and the angular velocity (rad/s) of some NeDO bodies, world
+        frame (see :meth:`get_bodies_pose`).
+        """
+        vel = self._read_bodies(self.nedo_bodies.vel, bodies_idx, envs_idx)
+        return vel[..., :3], vel[..., 3:]
+
+    def _write_bodies(self, array: qd.Tensor, values, bodies_idx, envs_idx, width: int) -> None:
+        self._write_data(
+            array,
+            values,
+            bodies_idx,
+            self._n_bodies,
+            "bodies_idx",
+            envs_idx,
+            element_shape=(width,),
+            dtype=torch.float32,
+        )
+        if gs.use_zerocopy and gs.backend == gs.metal:
+            torch.mps.synchronize()
+
+    @gs.assert_built
+    @mutates(differentiable=False)
+    def set_bodies_pose(self, pos=None, quat=None, bodies_idx=None, envs_idx=None) -> None:
+        """Put some NeDO bodies at a pose, as the start and the end of the last step alike (Newton's ``body_q`` and
+        ``body_q_prev``), so that the move is no motion within a step. The velocities are left as they are, and the
+        errors the former state of the environments flagged are cleared.
+
+        Parameters
+        ----------
+        pos : array_like, shape ([M,] [N,] 3), optional
+            Position of each body frame in m, in the frame of each environment; None keeps it.
+        quat : array_like, shape ([M,] [N,] 4), optional
+            Orientation of each body, wxyz, normalized here; None keeps it.
+        bodies_idx : None | int | array_like, shape ([M,] N), optional
+            Indices of the bodies among the solver's, all of them if None. Defaults to None.
+        envs_idx : None | int | array_like, shape (M,), optional
+            The environments, all of them if None. Defaults to None.
+        """
+        q = self._read_bodies(self.nedo_bodies.q, bodies_idx, envs_idx)
+        if pos is not None:
+            q[..., :3] = torch.as_tensor(pos, dtype=torch.float32, device=q.device)
+        if quat is not None:
+            quat = torch.as_tensor(quat, dtype=torch.float32, device=q.device)
+            quat = quat / torch.linalg.norm(quat, dim=-1, keepdim=True)
+            q[..., 3:] = torch.roll(quat, -1, dims=-1)
+        self._write_bodies(self.nedo_bodies.q, q, bodies_idx, envs_idx, 7)
+        self._write_bodies(self.nedo_bodies.q_prev, q, bodies_idx, envs_idx, 7)
+        self.clear_errno(envs_idx)
+
+    @gs.assert_built
+    @mutates(differentiable=False)
+    def set_bodies_vel(self, vel=None, ang=None, bodies_idx=None, envs_idx=None) -> None:
+        """Set the linear velocity of the centre of mass (m/s) and the angular velocity (rad/s) of some NeDO bodies,
+        world frame, shapes ``([M,] [N,] 3)``; None keeps it (see :meth:`set_bodies_pose`).
+        """
+        values = self._read_bodies(self.nedo_bodies.vel, bodies_idx, envs_idx)
+        if vel is not None:
+            values[..., :3] = torch.as_tensor(vel, dtype=torch.float32, device=values.device)
+        if ang is not None:
+            values[..., 3:] = torch.as_tensor(ang, dtype=torch.float32, device=values.device)
+        self._write_bodies(self.nedo_bodies.vel, values, bodies_idx, envs_idx, 6)
+
+    def get_joint_targets(self, coords_idx, envs_idx=None) -> torch.Tensor:
+        """The drive targets of some joint coordinates (Newton's ``joint_target_q``), shape ``([M,] N)``."""
+        tensor = self._read_data(self.nedo_bodies.joint_target_q, envs_idx, coords_idx, copy=True)
+        return tensor[0] if self.n_envs == 0 else tensor
+
+    @gs.assert_built
+    @mutates(differentiable=False)
+    def set_joint_targets(self, values, coords_idx, envs_idx=None) -> None:
+        """Set the drive targets of some joint coordinates (Newton's ``joint_target_q``), shape ``([M,] N)``, held until
+        they are set again.
+        """
+        self._write_data(
+            self.nedo_bodies.joint_target_q,
+            values,
+            coords_idx,
+            self._rigid_model.joint_coord_count,
+            "coords_idx",
+            envs_idx,
+            dtype=torch.float32,
+        )
+        if gs.use_zerocopy and gs.backend == gs.metal:
+            torch.mps.synchronize()
+
     def _update_render(self) -> None:
-        """Write the render vertices of every environment from the particle positions."""
-        kernel_nedo_render_verts(self._kernel_sizes, self.render_verts, self.nedo_state.particles.pos)
+        """Write the render vertices of every environment from the particle positions, and the poses of the visual
+        geoms of the bodies from the body poses.
+        """
+        if self._n_particles:
+            kernel_nedo_render_verts(self._kernel_sizes, self.render_verts, self.nedo_state.particles.pos)
+        if self._render_vgeoms:
+            kernel_nedo_render_vgeoms(
+                self._rigid_sizes,
+                len(self._render_vgeoms),
+                self.render_vgeoms_pos,
+                self.render_vgeoms_quat,
+                self.render_vgeoms_body,
+                self.render_vgeoms_local,
+                self.nedo_bodies.q,
+            )
 
     # ------------------------------------------------------------------------------------
     # ----------------------------------- properties -------------------------------------
@@ -752,7 +1203,7 @@ class NedoSolver(GravityMixin, TimeBasedMixin, Solver):
     @property
     def is_active(self) -> bool:
         # Counted from the entities, so the answer stands before the build (see `Simulator.build`)
-        return self._n_particles > 0
+        return self._n_particles > 0 or self._n_bodies > 0
 
     @property
     def options(self) -> NedoOptions:
@@ -768,6 +1219,32 @@ class NedoSolver(GravityMixin, TimeBasedMixin, Solver):
     @property
     def n_particles(self) -> int:
         return self._n_particles
+
+    @property
+    def n_bodies(self) -> int:
+        """The NeDO bodies of the scene, counted from the entities as they are added."""
+        return self._n_bodies
+
+    @property
+    def rigid_model(self) -> NedoRigidModel | None:
+        """The host model of the NeDO bodies and the shapes they collide with
+        (:func:`eden.engine.solvers.nedo.rigid_model.build_rigid_model`), None until a scene with NeDO bodies is built.
+        """
+        return self._rigid_model
+
+    @property
+    def collider_build_poses(self) -> tuple[np.ndarray, np.ndarray]:
+        """The world pose of every collider geom at the build, ``(C, 3)`` positions and ``(C, 4)`` quaternions (wxyz),
+        from which the static shapes of the NeDO bodies were built; only in a scene with NeDO bodies.
+        """
+        return self._collider_build_poses
+
+    @property
+    def rigid_sizes(self) -> "NedoRigidSizes | None":
+        """The loop bounds of the body kernels, a template argument of each (see :class:`NedoRigidSizes`); None without
+        NeDO bodies.
+        """
+        return self._rigid_sizes
 
     @property
     def n_colliders(self) -> int:
@@ -794,7 +1271,7 @@ class NedoScopedRenderContext(ScopedRenderContext[NedoSolver]):
     def build(self) -> None:
         solver = self.owner
         # Every surface views the render vertices of the whole solver, so that a renderer reads them once for all
-        verts = ArrayRef(solver.render_verts)
+        verts = None if solver.render_verts is None else ArrayRef(solver.render_verts)
         shapes = []
         for entity in solver.entities:
             if any(isinstance(texture, gs.textures.DynamicTexture) for _, texture in entity.surface):
@@ -802,6 +1279,8 @@ class NedoScopedRenderContext(ScopedRenderContext[NedoSolver]):
                     f"NeDO entity '{entity.name}' declares a gs.textures.DynamicTexture on its surface, which the NeDO "
                     "solver does not draw. Give it a static texture or a color instead."
                 )
+            if isinstance(entity, NedoRigidEntity):
+                continue
             shapes.append(
                 DynamicMesh(
                     entity.surface_faces,
@@ -814,7 +1293,39 @@ class NedoScopedRenderContext(ScopedRenderContext[NedoSolver]):
                     invalidated_by={solver: (StateChange.GEOMETRY,)},
                 )
             )
+        if solver._render_vgeoms:
+            shapes.append(self._bodies_batch(solver))
         self._shapes = tuple(shapes)
+
+    @staticmethod
+    def _bodies_batch(solver: NedoSolver) -> StaticMeshBatch:
+        """The visual geoms of the NeDO bodies, one static mesh each, posed by ``solver.render_vgeoms_pos`` /
+        ``render_vgeoms_quat``.
+        """
+        geometries = []
+        meshes_of_entity: dict[int, int] = {}
+        for entity, vgeom in solver._render_vgeoms:
+            i_mesh = meshes_of_entity.get(entity.idx, 0)
+            meshes_of_entity[entity.idx] = i_mesh + 1
+            mesh = vgeom.mesh
+            geometries.append(
+                MeshGeometry(
+                    mesh.surface,
+                    mesh.uvs,
+                    mesh.trimesh.visual,
+                    SegmentationKeys(entity.idx, entity.idx, MeshKey(entity.idx, i_mesh)),
+                    verts_ref=ArrayRef(np.asarray(mesh.verts, dtype=gs.np_float)),
+                    normals_ref=ArrayRef(np.asarray(mesh.normals, dtype=gs.np_float)),
+                    faces_ref=ArrayRef(np.asarray(mesh.faces, dtype=gs.np_int)),
+                )
+            )
+        return StaticMeshBatch(
+            tuple(geometries),
+            ArrayRef(solver.render_vgeoms_pos),
+            ArrayRef(solver.render_vgeoms_quat),
+            roles=ShapeRoles.of([entity.idx for entity, _ in solver._render_vgeoms], is_looks=True, is_debug=False),
+            invalidated_by={solver: (StateChange.GEOMETRY,)},
+        )
 
     def update_shapes(self, envs_idx: torch.Tensor | None, view: str) -> tuple[Shape, ...]:
         # The render vertices of every environment are written at once
@@ -837,6 +1348,145 @@ class NedoHostingSizes(Config):
     envs: int
     colliders: int
     active_flag: int = PARTICLE_FLAG_ACTIVE
+
+
+class NedoRigidSizes(Config):
+    """The loop bounds of the body kernels, compile-time, with Newton's ``KINEMATIC`` bit: the sizes of the arrays of
+    :class:`~eden.engine.solvers.nedo.data.NedoBodies` and ``NedoRigidInfo``, the objects and step-scale groups of NeDO
+    rigid, and the environments. Built only for a scene with NeDO bodies (``NedoSolver.rigid_sizes``).
+    """
+
+    bodies: int
+    joints: int
+    joint_dofs: int
+    joint_coords: int
+    joint_rows: int
+    rigid_shapes: int
+    shape_pairs: int
+    rigid_objects: int
+    rigid_groups: int
+    envs: int
+    kinematic_flag: int = BODY_FLAG_KINEMATIC
+
+
+# Newton transforms and quaternions (x, y, z, w) in float32, for the hosting's body kernels. The contact and the
+# optimizer modules hold their own Warp-exact ones; the hosting kernels need only these few.
+
+
+@qd.func
+def func_nedo_quat_mul(a, b):
+    """The quaternion product ``a b``, (x, y, z, w)."""
+    return qd.Vector(
+        [
+            a[3] * b[0] + b[3] * a[0] + a[1] * b[2] - b[1] * a[2],
+            a[3] * b[1] + b[3] * a[1] + a[2] * b[0] - b[2] * a[0],
+            a[3] * b[2] + b[3] * a[2] + a[0] * b[1] - b[0] * a[1],
+            a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+        ],
+        dt=qd.f32,
+    )
+
+
+@qd.func
+def func_nedo_quat_rotate(q, x, sign):
+    """``x`` rotated by the unit quaternion ``q`` (x, y, z, w), or by its inverse with `sign` -1."""
+    c = qd.f32(2.0) * q[3] * q[3] - qd.f32(1.0)
+    d = qd.f32(2.0) * (q[0] * x[0] + q[1] * x[1] + q[2] * x[2])
+    e = sign * qd.f32(2.0) * q[3]
+    return qd.Vector(
+        [
+            x[0] * c + q[0] * d + (q[1] * x[2] - q[2] * x[1]) * e,
+            x[1] * c + q[1] * d + (q[2] * x[0] - q[0] * x[2]) * e,
+            x[2] * c + q[2] * d + (q[0] * x[1] - q[1] * x[0]) * e,
+        ],
+        dt=qd.f32,
+    )
+
+
+@qd.func
+def func_nedo_tf_pos(X):
+    return qd.Vector([X[0], X[1], X[2]], dt=qd.f32)
+
+
+@qd.func
+def func_nedo_tf_quat(X):
+    return qd.Vector([X[3], X[4], X[5], X[6]], dt=qd.f32)
+
+
+@qd.func
+def func_nedo_tf_multiply(A, B):
+    """The transform ``A B``: ``(rot(qA, pB) + pA, qA qB)``, a 7-vector."""
+    p = func_nedo_quat_rotate(func_nedo_tf_quat(A), func_nedo_tf_pos(B), qd.f32(1.0)) + func_nedo_tf_pos(A)
+    q = func_nedo_quat_mul(func_nedo_tf_quat(A), func_nedo_tf_quat(B))
+    return qd.Vector([p[0], p[1], p[2], q[0], q[1], q[2], q[3]], dt=qd.f32)
+
+
+@qd.kernel(fastcache=True)
+def kernel_nedo_bodies_free_fall(
+    sizes: qd.template(),
+    bodies: NedoBodies,
+    bodies_info: NedoBodiesInfo,
+    errno: qd.Tensor,
+    nedo_info: NedoInfo,
+    non_finite_code: qd.i32,
+):
+    """One step of `NedoFreeFallStepper` for the NeDO bodies: semi-implicit Euler of the centre of mass under gravity
+    and the external force, of the angular velocity under the external torque (world inverse inertia ``R I^-1 R^T``),
+    and of the orientation by ``q + dt/2 (w, 0) q``, normalized. A kinematic body or one of zero inverse mass keeps its
+    pose. ``q_prev`` takes the pose at the start of the step.
+    """
+    for i_n, i_b in qd.ndrange(sizes.bodies, sizes.envs):
+        q = bodies.q[i_n, i_b]
+        bodies.q_prev[i_n, i_b] = q
+        inv_mass = bodies_info.inv_mass_effective[i_n]
+        if (bodies_info.flags[i_n] & sizes.kinematic_flag) == 0 and inv_mass > qd.f32(0.0):
+            dt = nedo_info.dt[None]
+            gravity = qd.cast(nedo_info.gravity[i_b], qd.f32)
+            vel = bodies.vel[i_n, i_b]
+            wrench = bodies.f[i_n, i_b]
+            rot = func_nedo_tf_quat(q)
+            torque = qd.Vector([wrench[3], wrench[4], wrench[5]], dt=qd.f32)
+            torque_body = func_nedo_quat_rotate(rot, torque, qd.f32(-1.0))
+            alpha = func_nedo_quat_rotate(rot, bodies_info.inv_inertia_effective[i_n] @ torque_body, qd.f32(1.0))
+            lin = qd.Vector([vel[0], vel[1], vel[2]], dt=qd.f32) + dt * (
+                gravity + inv_mass * qd.Vector([wrench[0], wrench[1], wrench[2]], dt=qd.f32)
+            )
+            ang = qd.Vector([vel[3], vel[4], vel[5]], dt=qd.f32) + dt * alpha
+            com = bodies_info.com[i_n]
+            com_world = func_nedo_tf_pos(q) + func_nedo_quat_rotate(rot, com, qd.f32(1.0)) + dt * lin
+            spin = func_nedo_quat_mul(qd.Vector([ang[0], ang[1], ang[2], qd.f32(0.0)], dt=qd.f32), rot)
+            rot_new = rot + qd.f32(0.5) * dt * spin
+            rot_new = rot_new / qd.sqrt(rot_new.dot(rot_new))
+            pos_new = com_world - func_nedo_quat_rotate(rot_new, com, qd.f32(1.0))
+            bodies.q[i_n, i_b] = qd.Vector(
+                [pos_new[0], pos_new[1], pos_new[2], rot_new[0], rot_new[1], rot_new[2], rot_new[3]], dt=qd.f32
+            )
+            bodies.vel[i_n, i_b] = qd.Vector([lin[0], lin[1], lin[2], ang[0], ang[1], ang[2]], dt=qd.f32)
+            if not qd_isfinite(pos_new):
+                qd.atomic_or(errno[i_b], non_finite_code)
+
+
+@qd.kernel(fastcache=True)
+def kernel_nedo_render_vgeoms(
+    sizes: qd.template(),
+    n_vgeoms: qd.template(),
+    pos_out: qd.Tensor,
+    quat_out: qd.Tensor,
+    vgeoms_body: qd.Tensor,
+    vgeoms_local: qd.Tensor,
+    bodies_q: qd.Tensor,
+):
+    """Write the pose of every visual geom of the NeDO bodies in every environment, its body's pose composed with its
+    pose in the body, in Genesis' precision and wxyz. A geom of a link welded to the world holds its world pose.
+    """
+    for i_v, i_b in qd.ndrange(n_vgeoms, sizes.envs):
+        local = vgeoms_local[i_v]
+        i_n = vgeoms_body[i_v]
+        pose = local
+        if i_n >= 0:
+            pose = func_nedo_tf_multiply(bodies_q[i_n, i_b], local)
+        pos_out[i_v, i_b] = qd.cast(func_nedo_tf_pos(pose), gs.qd_float)
+        quat_out[i_v, i_b] = qd.cast(qd.Vector([pose[6], pose[3], pose[4], pose[5]], dt=qd.f32), gs.qd_float)
 
 
 @qd.kernel(fastcache=True)

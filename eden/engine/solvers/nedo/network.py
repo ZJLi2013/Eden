@@ -1,19 +1,26 @@
-"""The NeDO network in float32 quadrants: the reference implementation of ``NeDONetwork.forward`` for NeDO deformable.
+"""The NeDO network in float32 quadrants: the reference implementation of ``NeDONetwork.forward`` for both optimizers.
 
-It computes what ``NeDONetwork.forward`` of newton-neural PR 8 computes (``_src/nedo/network.py:174-195``) for the
-deformable settings (input 9, width 96, depth 1, vector 3, scale 1, ``scale_response="original"``), in float32 with no
-float atomic, for one mesh graph and ``B`` environments in one launch:
+It computes what ``NeDONetwork.forward`` of newton-neural PR 8 computes (``_src/nedo/network.py:174-195``), in float32
+with no float atomic, for one graph and ``B`` environments in one launch. The two checkpoints differ in sizes and in
+the scale response only:
+
+- NeDO deformable: one node per particle, input 9, width 96, vector 3, scale 1, ``"original"``.
+- NeDO rigid: one node per body, input ``6 + 12 history_window`` (42), width 192, vector 6 (translation, rotation),
+  scale 2 (a length and an angle per group), ``"log_reciprocal"`` in PR 8's file.
+
+Both have depth 1. The steps:
 
 1. Encoder: ``h = L2(SiLU(L1(x)))``.
 2. Block: ``m_i = (1 / deg_i) sum_{e in row i} LN1(h)[source e]`` (self loop included, CSR by target);
    ``h = h + P(m)``; ``h = h + M2(GELU(M1(LN2(h))))``. LayerNorm eps 1e-5, GELU with the exact erf.
 3. ``z = LN_out(h)``; direction ``tanh(D2(SiLU(D1(z))))``.
 4. Scale head: ``pooled_g = (sum_{i in g} z_i) / size_g`` over every node of group ``g``, kinematic nodes included;
-   ``c = S2(SiLU(S1(pooled_g)))``; ``new_log_scale = log_scale + 2 tanh(c / 2) - 1``.
+   ``c = S2(SiLU(S1(pooled_g)))``, one value per step scale; ``new_log_scale = log_scale + change(c)``, where the
+   change is ``2 tanh(c / 2) - 1`` for ``"original"`` and ``sign(c) log(1 + log(1 + |c|))`` for ``"log_reciprocal"``.
 
 Layout (one graph, ``B`` environments, the environment after the node as in the solver's arrays):
 
-- node arrays ``(N, B, C)``: ``features`` (C = 9), ``direction`` (C = 3), and the hidden buffers;
+- node arrays ``(N, B, C)``: ``features`` (C = input size), ``direction`` (C = vector size), and the hidden buffers;
 - group arrays ``(G, B, S)``: ``log_scale`` and ``new_log_scale``, group ``g`` of environment ``b`` being the copy of
   object ``g`` in that environment;
 - the graph and the groups are shared by every environment (:class:`NetworkTopology`).
@@ -25,11 +32,8 @@ environment ``b`` alone gives the bits it gives in a batch. The PR's sums (``ind
 CUDA, so the port matches it to rounding, not bit for bit.
 
 Each kernel loop is bounded by a :class:`NetworkSizes` attribute, a compile-time constant, so no loop needs a serial
-task to evaluate its bound (memory note ``quadrants-loop-bound-locals``).
-
-Room for NeDO rigid (stage 3): the sizes are parameters, and ``scale_size`` is a loop bound. The rigid network's
-``"log_reciprocal"`` response and its history window are not implemented; :mod:`eden.engine.solvers.nedo.checkpoint`
-refuses their settings.
+task to evaluate its bound (memory note ``quadrants-loop-bound-locals``). The response is the static flag
+``NetworkSizes.log_reciprocal``, so the deformable network compiles the kernel it compiled before the rigid one existed.
 
 Use::
 
@@ -37,6 +41,27 @@ Use::
     topology = NetworkTopology(source, row_ptr, group)        # host arrays of the model's graph CSR and groups
     network = NedoNetwork(checkpoint, topology, n_envs)
     network.forward(features, log_scale, direction, new_log_scale)   # quadrants arrays in the layout above
+
+Interface for the rigid optimizer (task S3.6). The rigid network is the same two classes with the rigid checkpoint:
+
+    checkpoint = load_nedo_checkpoint(fetch_nedo_weights(RIGID_WEIGHTS), model="NeDORigid")
+    topology = NetworkTopology.from_pairs(pairs, body_count, group)
+    network = NedoNetwork(checkpoint, topology, n_envs)                       # or NedoTritonNetwork on CUDA
+    network.forward(features, log_scale, direction, new_log_scale)
+
+- ``pairs`` (M, 2): the (parent, child) bodies of every joint that is enabled, is not free and has both a parent and a
+  child body (``_src/nedo/rigid.py:110-116``); a body's index is its node. ``group`` (N,): the step-scale group of each
+  body within one environment, ids 0 to G - 1 (``scale_by="world"``, the PR's default: one group, all zeros;
+  ``"articulation"``: the body's object). Kinematic bodies are nodes and count in their group's pool, as in the PR.
+- ``features`` (N, B, 42): per body, in its body frame, ``[g, g_1, u_1, g_2, u_2, g_3, u_3]``, each a 6-vector
+  (translation, rotation): ``g`` the gradient, ``g_k`` and ``u_k`` the gradient and the network's direction of the
+  iteration k back. Every gradient is divided by its part's RMS over the free bodies of its object, the directions
+  by nothing; every value is soft-clipped, and a kinematic body has zeros (``evaluate_rigid_features``,
+  ``_src/nedo/optimizer_kernels.py:204-239``). The network reads the 42 numbers as given.
+- ``log_scale`` and ``new_log_scale`` (G, B, 2): the log of the translation [m] and rotation [rad] step scales.
+- ``direction`` (N, B, 6) in (-1, 1), translation then rotation, body frame.
+- The arrays are float32 quadrants arrays of Genesis' backend; ``NedoTritonNetwork.forward`` takes torch CUDA views
+  of the same layout (its module docstring).
 """
 
 import dataclasses
@@ -52,6 +77,8 @@ from eden.engine.solvers.nedo.checkpoint import NedoCheckpoint
 LAYER_NORM_EPS = 1.0e-5
 #: Nodes per chunk of the group pool in the quadrants network.
 POOL_ROWS = 256
+#: The scale responses of ``NeDONetwork`` (``_src/nedo/network.py:26``).
+SCALE_RESPONSES = ("original", "log_reciprocal")
 
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -61,6 +88,8 @@ POOL_ROWS = 256
 
 class NetworkTopology:
     """The graph and the groups of the network on the host, shared by every environment.
+
+    Built from the CSR (the particle model's) or from undirected node pairs with :meth:`from_pairs` (the bodies').
 
     Args:
         source: (E,) source node of each directed edge, sorted by target (CSR by target), both directions of every
@@ -109,6 +138,25 @@ class NetworkTopology:
         self.group_size = sizes.astype(np.int32)
         self.inv_group_size = (np.float32(1.0) / np.maximum(sizes, 1).astype(np.float32)).astype(np.float32)
         self.pool_nodes = np.argsort(group, kind="stable").astype(np.int32)
+
+    @classmethod
+    def from_pairs(cls, pairs: np.ndarray, node_count: int, group: np.ndarray) -> "NetworkTopology":
+        """The PR's ``Graph`` (``_src/nedo/network.py:38-61``) from ``pairs`` (M, 2), undirected node pairs: both
+        directions of every pair and a self loop per node, sorted by target with a stable sort.
+        """
+        pairs = np.asarray(pairs, dtype=np.int64).reshape(-1, 2)
+        if len(pairs) and (pairs.min() < 0 or pairs.max() >= node_count):
+            raise ValueError(
+                f"NetworkTopology.from_pairs: a pair names node {int(pairs.min())} or {int(pairs.max())}, outside "
+                f"0..{node_count - 1}.\n"
+                "Fix: pass pairs of node indices, without the joints whose parent is the world (-1)."
+            )
+        loops = np.arange(node_count, dtype=np.int64)
+        source = np.concatenate((pairs[:, 0], pairs[:, 1], loops))
+        target = np.concatenate((pairs[:, 1], pairs[:, 0], loops))
+        order = np.argsort(target, kind="stable")
+        row_ptr = np.concatenate(([0], np.cumsum(np.bincount(target, minlength=node_count))))
+        return cls(source[order], row_ptr, group)
 
     def chunks(self, rows: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Cut ``pool_nodes`` into chunks of at most ``rows`` nodes of one group each.
@@ -172,6 +220,8 @@ class NetworkSizes(Config):
     hidden: int
     vectors: int
     scales: int
+    #: The scale response: ``"log_reciprocal"`` (True) or ``"original"`` (False).
+    log_reciprocal: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -278,6 +328,20 @@ def _erf(a):
         p = p * s - 3.76125336e-1
         p = p * s + 1.28379166e-1
         r = p * a + a
+    return r
+
+
+@qd.func
+def _log1p(x):
+    """``log(1 + x)`` for ``x >= 0`` to a few ulp in float32 (the correction of Goldberg's "What every computer
+    scientist should know about floating-point arithmetic", theorem 4); quadrants has no log1p.
+    """
+    u = 1.0 + x
+    r = qd.log(u)
+    if x < 1.0 and u != 1.0:
+        r = r * x / (u - 1.0)
+    elif u == 1.0:
+        r = x
     return r
 
 
@@ -389,7 +453,14 @@ def _kernel_forward(
         acc = weights.sc2_b[s]
         for k in range(sizes.width):
             acc = acc + buffers.scale_hidden[g, b, k] * weights.sc2_wt[k, s]
-        new_log_scale[g, b, s] = log_scale[g, b, s] + 2.0 * qd.tanh(0.5 * acc) - 1.0
+        if qd.static(sizes.log_reciprocal):
+            magnitude = _log1p(_log1p(qd.abs(acc)))
+            change = -magnitude
+            if acc >= 0.0:
+                change = magnitude
+            new_log_scale[g, b, s] = log_scale[g, b, s] + change
+        else:
+            new_log_scale[g, b, s] = log_scale[g, b, s] + 2.0 * qd.tanh(0.5 * acc) - 1.0
 
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -401,7 +472,8 @@ class NedoNetwork:
     """The float32 quadrants network of one checkpoint over one graph and ``n_envs`` environments.
 
     Args:
-        checkpoint: A checked deformable checkpoint (:func:`eden.engine.solvers.nedo.checkpoint.load_nedo_checkpoint`).
+        checkpoint: A checked checkpoint of either optimizer
+            (:func:`eden.engine.solvers.nedo.checkpoint.load_nedo_checkpoint`).
         topology: The graph and the groups of the model.
         n_envs: Environments B of every array; Genesis' ``max(1, n_envs)``.
         pool_rows: Nodes per chunk of the group pool.
@@ -409,11 +481,11 @@ class NedoNetwork:
 
     def __init__(self, checkpoint: NedoCheckpoint, topology: NetworkTopology, n_envs: int, pool_rows: int = POOL_ROWS):
         settings = checkpoint.settings
-        if settings["depth"] != 1 or settings["scale_response"] != "original":
+        if settings["depth"] != 1 or settings["scale_response"] not in SCALE_RESPONSES:
             raise ValueError(
-                f"NedoNetwork: depth={settings['depth']!r}, scale_response={settings['scale_response']!r}; the quadrants "
-                "network implements depth 1 with the 'original' response.\n"
-                "Fix: load the checkpoint with load_nedo_checkpoint(path), which refuses other settings."
+                f"NedoNetwork: depth={settings['depth']!r}, scale_response={settings['scale_response']!r}; the "
+                f"quadrants network implements depth 1 with the responses {SCALE_RESPONSES}.\n"
+                "Fix: load the checkpoint with load_nedo_checkpoint(path, model=...), which refuses other settings."
             )
         if n_envs < 1:
             raise ValueError(f"NedoNetwork: n_envs={n_envs!r}; pass max(1, scene.n_envs).")
@@ -432,6 +504,7 @@ class NedoNetwork:
             hidden=4 * width,
             vectors=settings["vector_size"],
             scales=settings["scale_size"],
+            log_reciprocal=settings["scale_response"] == "log_reciprocal",
         )
         host = transposed_weights(checkpoint)
         self.weights = NetworkWeights(
@@ -458,7 +531,7 @@ class NedoNetwork:
         )
 
     def forward(self, features: qd.Tensor, log_scale: qd.Tensor, direction: qd.Tensor, new_log_scale: qd.Tensor):
-        """Write ``direction`` (N, B, V) in (-1, 1) and ``new_log_scale`` (G, B, S) from ``features`` (N, B, 9) and
+        """Write ``direction`` (N, B, V) in (-1, 1) and ``new_log_scale`` (G, B, S) from ``features`` (N, B, IN) and
         ``log_scale`` (G, B, S); float32 quadrants arrays.
         """
         _kernel_forward(

@@ -1,7 +1,7 @@
 """Tests of the CUDA graph of the Triton network's launches (``network_graph.NedoTorchGraph``): replays give the eager
 bits on every new input written in place, between quadrants kernels on the same stream as the stepper runs them, with
 no host sync; a capture leaves the outputs as it found them; a dropped graph is captured again; another stream is
-refused.
+refused; the rigid network replays as the deformable one does.
 """
 
 import eden as en
@@ -13,7 +13,8 @@ import torch
 from genesis.utils.misc import qd_to_torch
 
 from eden.engine.solvers.nedo.network_graph import NedoTorchGraph
-from tests.engine.solvers.nedo.test_network import checkpoint  # noqa: F401 -- fixture
+from tests.engine.solvers.nedo.test_network import checkpoint, rigid_checkpoint  # noqa: F401 -- fixtures
+from tests.engine.solvers.nedo.test_network import grasp_topology, rigid_inputs
 from tests.engine.solvers.nedo.test_network_triton import grid_topology
 
 if not torch.cuda.is_available():
@@ -153,3 +154,24 @@ def test_refuses_to_capture_on_another_stream(case):
     with torch.cuda.stream(torch.cuda.Stream()), pytest.raises(RuntimeError, match="not the default stream"):
         graph.capture()
     assert not graph.captured
+
+
+def test_rigid_replays_give_the_eager_bits(rigid_checkpoint):  # noqa: F811
+    """The rigid network's launches (width 192, the log-reciprocal response) replay as the deformable ones do."""
+    topology = grasp_topology()
+    network = network_triton.NedoTritonNetwork(rigid_checkpoint, topology, ENVS, precision="tf32")
+    features, log_scale = (value.cuda() for value in rigid_inputs(topology, ENVS, seed=0))
+    direction = torch.empty((topology.node_count, ENVS, 6), dtype=torch.float32, device="cuda")
+    new_log_scale = torch.empty_like(log_scale)
+    graph = NedoTorchGraph(
+        lambda: network.forward(features, log_scale, direction, new_log_scale), (direction, new_log_scale)
+    )
+    graph.capture()
+    for seed in (1, 2):
+        new_features, new_scale = rigid_inputs(topology, ENVS, seed)
+        features.copy_(new_features)
+        log_scale.copy_(new_scale)
+        graph()
+        expected = network.forward(new_features.cuda(), new_scale.cuda())
+        torch.testing.assert_close(direction, expected[0], rtol=0, atol=0)
+        torch.testing.assert_close(new_log_scale, expected[1], rtol=0, atol=0)

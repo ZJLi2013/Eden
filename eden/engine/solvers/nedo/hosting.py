@@ -11,7 +11,9 @@ NeDO entity runs exactly the upstream code. It follows the MochiSolver's hosting
   simulator saves, restores and frees its arrays (see ``NedoSolver.data``). It refuses ``scene.export``,
   ``scene.save_checkpoint``, a trajectory recording and a pickle, since Genesis rebuilds a scene from any of them on
   stock Genesis, without the solver;
-* :func:`add_nedo_entity` is what ``scene.add_entity`` does for a NeDO material or spec;
+* :func:`add_nedo_entity` is what ``scene.add_entity`` does for a NeDO material or spec, ``NedoRigid`` and
+  ``NedoRigidSpec`` included; a ``gs.entities.Rigid`` spec given ``NedoRigid`` is refused, since it would make a
+  RigidSolver entity;
 * :func:`find_nedo_solver` returns the solver of a scene, or None.
 
 Why ahead of the RigidSolver: the simulator runs every active solver's ``substep_pre_coupling`` in list order, then the
@@ -169,10 +171,10 @@ def add_nedo_entity(
     if scene.is_built:
         gs.raise_exception("Entities can be added only before the scene is built.")
     if spec is None:
-        if not isinstance(material, nedo_materials.NedoMaterial):
+        if not isinstance(material, (nedo_materials.NedoMaterial, nedo_materials.NedoRigid)):
+            names = [cls.__name__ for cls in (*nedo_materials.NEDO_MATERIALS, nedo_materials.NedoRigid)]
             gs.raise_exception(
-                f"`add_nedo_entity` takes a NeDO material ({', '.join(cls.__name__ for cls in nedo_materials.NEDO_MATERIALS)}), "
-                f"got {type(material).__name__}."
+                f"`add_nedo_entity` takes a NeDO material ({', '.join(names)}), got {type(material).__name__}."
             )
         if vis_mode is not None:
             _refuse_debug_vis_mode(vis_mode, material)
@@ -181,8 +183,8 @@ def add_nedo_entity(
         gs.raise_exception("Pass either an entity spec or individual entity arguments, never both.")
     elif not isinstance(spec, nedo_specs.NEDO_SPEC_CLASSES):
         gs.raise_exception(
-            "`add_nedo_entity` takes a spec of `eden.engine.solvers.nedo.specs` (NedoClothSpec or NedoSolidSpec), got "
-            f"{type(spec).__name__}."
+            "`add_nedo_entity` takes a spec of `eden.engine.solvers.nedo.specs` (NedoClothSpec, NedoSolidSpec or "
+            f"NedoRigidSpec), got {type(spec).__name__}."
         )
     if spec.morph is None:
         gs.raise_exception("Entity construction requires a morph.")
@@ -223,9 +225,16 @@ def _bind_add_entity(scene: Scene) -> None:
     ) -> "Entity":
         args = (morph, material, surface, visualize_contact, vis_mode, name)
         if isinstance(spec, nedo_specs.NEDO_SPEC_CLASSES) or (
-            spec is None and isinstance(material, nedo_materials.NedoMaterial)
+            spec is None and isinstance(material, (nedo_materials.NedoMaterial, nedo_materials.NedoRigid))
         ):
             return add_nedo_entity(scene, *args, spec=spec)
+        if spec is not None and isinstance(getattr(spec, "material", None), nedo_materials.NedoRigid):
+            # A gs.entities.Rigid admits NedoRigid, a gs.materials.Rigid, and would hand it to the RigidSolver
+            gs.raise_exception(
+                f"{type(spec).__name__} was given the material NedoRigid, which would make a RigidSolver entity, not a "
+                "NeDO body. Pass `NedoRigidSpec(morph=..., material=NedoRigid())`, or `material=NedoRigid()` to "
+                "`scene.add_entity`."
+            )
         # A Genesis spec refuses a NeDO material as it is constructed ("No entity spec class admits material ...")
         return add_entity(*args, spec=spec)
 

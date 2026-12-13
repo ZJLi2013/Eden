@@ -1,10 +1,12 @@
-"""The NeDO step: the phases of ``SolverNeDO.step`` (newton-neural PR 8) for the particles, over every environment.
+"""The NeDO step: the phases of ``SolverNeDO.step`` (newton-neural PR 8) for the particles and the NeDO bodies, over
+every environment.
 
 :class:`NedoLearnedStepper` is the :class:`~eden.engine.solvers.nedo.solver.NedoStepper` that runs NeDO. It orders
-the modules that compute each part (spec section 1, configuration 1.1: Genesis' RigidSolver moves the bodies, NeDO the
-particles, one way):
+the modules that compute each part. A body of Genesis' RigidSolver is a collider: it moves on its own and pushes the
+particles one way (spec section 1, configuration 1.1). A body of a ``NedoRigid`` entity is a NeDO body: NeDO moves it
+with the particles in one step, and each pushes the other (spec 12.2). The particle phases:
 
-P2 detection, once per NeDO step, at the step-start positions: the body-particle contact records
+P2 detection, once per NeDO step, at the step-start positions: the collider-particle contact records
    (:class:`~eden.engine.solvers.nedo.collision.colliders.NedoBodyContacts`, Newton's ``RIGID`` slot as ``PRE_INIT``)
    at the collider poses of the step start, and with self-contact on the vertex-triangle and edge-edge pairs
    (:class:`~eden.engine.solvers.nedo.collision.self_contact.SelfContact`, ``SOFT_SELF_CONTACT`` as
@@ -29,9 +31,18 @@ P10 the velocity ``(pos - pos_prev) / dt``; an environment with a position that 
 A change of the particle flags or masses after build (``NedoSolver.set_particles_pinned``) gives every environment a
 fresh optimizer history (:meth:`NedoLearnedStepper.flags_changed`), as the PR's ``notify_model_changed`` does.
 
-Not ported: the contact force export (P8, Newton's ``CONTACT_F``), which Genesis has no request for; each body contact
-record keeps its force for two-way coupling later (spec 8.4). Attachments (P5, P7d) raise with an external rigid
-solver in Newton and have no port.
+With NeDO bodies (:class:`~eden.engine.solvers.nedo.rigid_step.NedoRigidStep`, which lists the body phases) the
+step runs, in this order: the body detection (the body-body records and the particle-body records at the step-start
+poses) before either start; the body start (the inertial target and the start of the iterate); the particle start
+above; per iteration the contact forces of the colliders and then of the NeDO bodies on the particles, the particle
+inputs, the body iteration (body-body contact, body forces, optimizer inputs, network, update and commit), then the
+particle network, update and commit; and at the end the body finish (adaptive scale, velocity, ``q_prev``, the
+finite check) before the particle end. The body update and the particle update read the same force evaluation, and
+neither reads the other's output. A scene of NeDO bodies alone builds no particle module.
+
+Not ported: the contact force export (P8, Newton's ``CONTACT_F``), which Genesis has no request for; a collider's
+contact records keep their force for its two-way coupling later (spec 8.4). Attachments (P5, P7d) raise with an
+external rigid solver in Newton and have no port.
 
 The iterate is the solver's ``nedo_state.particles.pos``: a step writes it in place, as the PR writes
 ``state_in.particle_q``. Every array a step reads before writing is STATE (the particles and the optimizer's history),
@@ -54,7 +65,9 @@ self-contact force of the next iteration). The truncation and the self-contact f
 (:func:`~.collision.self_contact.without_fast_math`) and a kernel has one setting, so the update and the commit are two
 kernels. Per step: with self-contact the P2 detection of the pairs; the start (body contact detection, truncation
 reference, initialization, pins); the truncation, and with self-contact the P6 detection, its reference and the first
-iteration's self-contact force in the same kernel; and the end (adaptive scale, velocity).
+iteration's self-contact force in the same kernel; and the end (adaptive scale, velocity). With NeDO bodies the
+body modules and the particle-body contact forces launch one kernel each, and the particle inputs run without the
+collider contact forces folded in (spec 12.2; task S3.8 folds them).
 """
 
 import dataclasses
@@ -117,6 +130,7 @@ from eden.engine.solvers.nedo.optimizer import (
     func_nedo_initialize,
     func_nedo_update_adaptive_scale,
 )
+from eden.engine.solvers.nedo.rigid_step import NedoRigidStep
 from eden.engine.solvers.nedo.solver import NedoErrorCode, NedoStepper, func_nedo_pinned_position
 
 if TYPE_CHECKING:
@@ -662,10 +676,12 @@ def _shared_view(array: qd.Tensor, shape: tuple[int, ...], name: str) -> torch.T
 
 
 class _QuadrantsNetwork:
-    """The float32 quadrants network on the optimizer's arrays."""
+    """The float32 quadrants network on the arrays of an optimizer (``NedoOptimizer`` or ``NedoRigidOptimizer``), which
+    runs it with its ``run_network``.
+    """
 
-    def __init__(self, checkpoint: NedoCheckpoint, optimizer: NedoOptimizer):
-        self.network = NedoNetwork(checkpoint, optimizer.topology, optimizer.n_envs)
+    def __init__(self, checkpoint: NedoCheckpoint, topology, n_envs: int, optimizer):
+        self.network = NedoNetwork(checkpoint, topology, n_envs)
         self._optimizer = optimizer
 
     def arrays(self) -> dict[str, Any]:
@@ -685,22 +701,25 @@ class _QuadrantsNetwork:
 
 
 class _TritonNetwork:
-    """The Triton network on zero-copy torch views of the optimizer's arrays."""
+    """The Triton network on zero-copy torch views of an optimizer's arrays: its inputs ``features`` and ``log_scale``
+    (the history's log scale in the network's layout, which the optimizer writes at every iteration) and its outputs
+    ``direction`` and ``new_log_scale``.
+    """
 
-    def __init__(self, checkpoint: NedoCheckpoint, optimizer: NedoOptimizer, precision: str):
+    def __init__(
+        self, checkpoint: NedoCheckpoint, topology, n_envs: int, precision: str, features, log_scale, direction,
+        new_log_scale,
+    ):  # fmt: skip
         from eden.engine.solvers.nedo.network_triton import NedoTritonNetwork  # needs triton, CUDA only
 
-        topology, n_envs = optimizer.topology, optimizer.n_envs
         self.network = NedoTritonNetwork(checkpoint, topology, n_envs, precision=precision, device=gs.device)
         vectors, scales = checkpoint.settings["vector_size"], checkpoint.settings["scale_size"]
         inputs = checkpoint.settings["input_size"]
-        scratch = optimizer.scratch
         nodes, groups = topology.node_count, topology.group_count
-        self._features = _shared_view(scratch.features, (nodes, n_envs, inputs), "features")
-        # The history's log scale in the network's layout, which the optimizer copies at every iteration
-        self._log_scale = _shared_view(scratch.log_scale, (groups, n_envs, scales), "log_scale")
-        self._direction = _shared_view(scratch.direction, (nodes, n_envs, vectors), "direction")
-        self._new_log_scale = _shared_view(scratch.new_log_scale, (groups, n_envs, scales), "new_log_scale")
+        self._features = _shared_view(features, (nodes, n_envs, inputs), "features")
+        self._log_scale = _shared_view(log_scale, (groups, n_envs, scales), "log_scale")
+        self._direction = _shared_view(direction, (nodes, n_envs, vectors), "direction")
+        self._new_log_scale = _shared_view(new_log_scale, (groups, n_envs, scales), "new_log_scale")
         # The views live as long as the stepper, so one capture serves every iteration (first call: capture)
         self._graph = NedoTorchGraph(self.forward, outputs=(self._direction, self._new_log_scale))
 
@@ -759,6 +778,8 @@ class NedoLearnedStepper(NedoStepper):
         self.self_contact: SelfContact | None = None
         self.truncation: Truncation | None = None
         self.scratch: NedoStepperScratch | None = None
+        self.rigid: NedoRigidStep | None = None
+        self._shape_contacts = False
         self.network_backend: str | None = None
         self.precision: str | None = None
         self._network = None
@@ -774,22 +795,43 @@ class NedoLearnedStepper(NedoStepper):
 
     def build(self, solver: "NedoSolver") -> None:
         options = solver.options
-        model = solver.model
-        n_envs = solver.n_envs_
         backend, precision = self._resolve_network(options)
-        checkpoint = self._load_checkpoint(options)
         self.network_backend, self.precision = backend, precision
         self._iterations = options.iterations
         # The solver's step duration, already rounded to float32
         self._dt = float(solver.nedo_info.dt.to_numpy())
+        if solver.n_bodies:
+            # The bodies first: the particle force pass sums the body-shape contact when the bodies have it
+            weights = self._load_checkpoint(options.rigid_checkpoint, "NeDORigid", "rigid_checkpoint")
+            self.rigid = NedoRigidStep(
+                solver,
+                weights,
+                self._rigid_network_factory(backend, precision),
+                history_at_step_start=options.rigid_history_at_step_start,
+                non_finite_code=self._non_finite_code,
+            )
+            self.rigid.register(solver)
+        if solver.n_particles:
+            self._build_particles(solver, backend, precision)
+
+    def _build_particles(self, solver: "NedoSolver", backend: str, precision: str) -> None:
+        """The modules of the particles' step, their registration and the bound launches."""
+        options = solver.options
+        model = solver.model
+        n_envs = solver.n_envs_
+        weights = self._load_checkpoint(options.checkpoint, "NeDODeformable", "checkpoint")
+        self._shape_contacts = self.rigid is not None and self.rigid.shape_contacts is not None
 
         self.forces = NedoForcePass(
-            model, n_envs, body_contact=solver.n_colliders > 0, self_contact=options.enable_self_contact
+            model,
+            n_envs,
+            body_contact=solver.n_colliders > 0 or self._shape_contacts,
+            self_contact=options.enable_self_contact,
         )
         self.optimizer = NedoOptimizer.from_model(
             model,
             n_envs,
-            checkpoint.initial_log_scale[0],
+            weights.initial_log_scale[0],
             initialization=options.initialization,
             history_at_step_start=options.history_at_step_start,
         )
@@ -814,10 +856,15 @@ class NedoLearnedStepper(NedoStepper):
         )
         self.scratch = NedoStepperScratch(sizes={"particles": solver.n_particles, "envs": n_envs}, env_first=False)
         self.sizes = StepperSizes(particles=solver.n_particles, envs=n_envs)
+        optimizer = self.optimizer
         if backend == "triton":
-            self._network = _TritonNetwork(checkpoint, self.optimizer, precision)
+            scratch = optimizer.scratch
+            self._network = _TritonNetwork(
+                weights, optimizer.topology, optimizer.n_envs, precision, scratch.features, scratch.log_scale,
+                scratch.direction, scratch.new_log_scale,
+            )  # fmt: skip
         else:
-            self._network = _QuadrantsNetwork(checkpoint, self.optimizer)
+            self._network = _QuadrantsNetwork(weights, optimizer.topology, optimizer.n_envs, optimizer)
 
         solver.register_struct("stepper", self.scratch)
         solver.register_struct("force_elements", self.forces.elements)
@@ -832,6 +879,21 @@ class NedoLearnedStepper(NedoStepper):
         for name, struct in self._network.arrays().items():
             solver.register_struct(name, struct)
         self._bind(solver, options)
+
+    @staticmethod
+    def _rigid_network_factory(backend: str, precision: str):
+        """``make_network`` of :class:`NedoRigidStep`: the network of the rigid optimizer's arrays on this backend."""
+
+        def make(weights: NedoCheckpoint, topology, optimizer) -> "_QuadrantsNetwork | _TritonNetwork":
+            if backend == "triton":
+                scratch = optimizer.scratch
+                return _TritonNetwork(
+                    weights, topology, optimizer.n_envs, precision, scratch.features, scratch.log_scale,
+                    scratch.network_direction, scratch.new_log_scale,
+                )  # fmt: skip
+            return _QuadrantsNetwork(weights, topology, optimizer.n_envs, optimizer)
+
+        return make
 
     @staticmethod
     def _resolve_network(options) -> tuple[str, str]:
@@ -858,11 +920,12 @@ class NedoLearnedStepper(NedoStepper):
         return backend, precision
 
     @staticmethod
-    def _load_checkpoint(options) -> NedoCheckpoint:
+    def _load_checkpoint(file: str, model: str, option: str) -> NedoCheckpoint:
+        """The weights of ``model`` ("NeDODeformable" or "NeDORigid") that ``NedoOptions.<option>`` names."""
         try:
-            return load_nedo_checkpoint(fetch_nedo_weights(options.checkpoint))
+            return load_nedo_checkpoint(fetch_nedo_weights(file), model=model)
         except (FileNotFoundError, ValueError) as error:
-            gs.raise_exception_from(f"NedoOptions.checkpoint cannot be used: {error}", error)
+            gs.raise_exception_from(f"NedoOptions.{option} cannot be used: {error}", error)
 
     # ------------------------------------------------------------------------------------------------------------
     # Step
@@ -879,6 +942,7 @@ class NedoLearnedStepper(NedoStepper):
         info, state = solver.nedo_info, solver.nedo_state
         particles_info, particles = info.particles, state.particles
         pos, pos_prev = particles.pos, particles.pos_prev
+        self._pos, self._pos_prev = pos, pos_prev
         forces, optimizer, truncation, scratch = self.forces, self.optimizer, self.truncation, self.scratch
         dt = info.dt
         max_displacement = _constant(truncation.max_displacement)
@@ -957,7 +1021,9 @@ class NedoLearnedStepper(NedoStepper):
         if bound:
             check_bound_launch_support()
         launch = NedoBoundLaunch if bound else _PlainLaunch
-        bodies, self_contact = self.body_contacts is not None, self.self_contact is not None
+        # With body shapes the particle contacts launch before the inputs kernel (see `step`), so it takes none
+        bodies = self.body_contacts is not None and not self._shape_contacts
+        self_contact = self.self_contact is not None
         self._launch_inputs = {
             first: launch(kernel_nedo_iteration_inputs_with_bodies, *self._body_forces, *self._inputs[first])
             if bodies
@@ -982,15 +1048,47 @@ class NedoLearnedStepper(NedoStepper):
             self._launch_commit = dict.fromkeys((True, False), launch(kernel_nedo_iteration_commit, *self._commit))
 
     def step(self, solver: "NedoSolver") -> None:
-        bodies, self_contact = self.body_contacts is not None, self.self_contact is not None
+        rigid, particles = self.rigid, self.optimizer is not None
 
-        # P2 and P4: detection at the step start, the truncation reference, the initialization and the pins, then the
-        # start of the iterate; with self-contact, P6 too: the pairs again at the start of the iterate, its reference
-        # and the self-contact force of the first iteration
+        # P2 and P3 of the bodies: their records at the step start (the particles' against the body shapes too), then
+        # the body start, which overwrites the step-start poses
+        if rigid is not None:
+            rigid.detect()
+            rigid.start()
+        if particles:
+            self._particles_start(solver)
+
+        # P7: the iterations. Both updates of an iteration start from its iterate: the bodies' update and the
+        # particles' read the same force evaluation, and neither reads the other's
+        for k in range(self._iterations):
+            if particles:
+                if self._shape_contacts:
+                    self._particle_contact_forces()
+                self._launch_inputs[k == 0]()
+            if rigid is not None:
+                rigid.iterate(k == 0)
+            if particles:
+                self._network()
+                self._launch_update()
+                with without_fast_math():
+                    self._launch_commit[k + 1 < self._iterations]()
+
+        # P9, then P10
+        if rigid is not None:
+            rigid.finalize()
+        if particles:
+            self._launch_end()
+
+    def _particles_start(self, solver: "NedoSolver") -> None:
+        """P2 and P4 of the particles: detection at the step start, the truncation reference, the initialization and
+        the pins, then the start of the iterate; with self-contact, P6 too: the pairs again at the start of the
+        iterate, its reference and the self-contact force of the first iteration.
+        """
+        self_contact = self.self_contact is not None
         if self_contact:
             with without_fast_math():
                 self._launch_detect_pairs()
-        if bodies:
+        if self.body_contacts is not None:
             kernel_nedo_step_start_with_bodies(*self._detect_bodies, *self._start, solver.pin_steps_left)
         else:
             kernel_nedo_step_start(*self._start, solver.pin_steps_left)
@@ -1000,16 +1098,16 @@ class NedoLearnedStepper(NedoStepper):
             else:
                 self._launch_truncate()
 
-        # P7: the iterations
-        for k in range(self._iterations):
-            self._launch_inputs[k == 0]()
-            self._network()
-            self._launch_update()
-            with without_fast_math():
-                self._launch_commit[k + 1 < self._iterations]()
-
-        # P9, then P10
-        self._launch_end()
+    def _particle_contact_forces(self) -> None:
+        """The particles' contact forces of a scene with body shapes, before the inputs kernel: the colliders' (which
+        the inputs kernel otherwise folds in), then the body shapes', which add to them and give the bodies their
+        reaction.
+        """
+        pos, pos_prev = self._pos, self._pos_prev
+        body_contact = self.forces.buffers.body_contact
+        if self.body_contacts is not None:
+            self.body_contacts.evaluate(pos, pos_prev, body_contact, self._dt)
+        self.rigid.particle_contact_forces(body_contact)
 
     def _detect_self_contact(self, solver: "NedoSolver", pos) -> None:
         """The self-contact detection at ``pos`` on its own launch, with the solver's error codes: the reference step of
@@ -1024,4 +1122,5 @@ class NedoLearnedStepper(NedoStepper):
         a pin or an unpin; the adaptive scale stays, as in the PR (``NedoOptimizer.notify_flags_changed``). Nothing
         else of the stepper lasts from one step to the next.
         """
-        self.optimizer.notify_flags_changed()
+        if self.optimizer is not None:
+            self.optimizer.notify_flags_changed()

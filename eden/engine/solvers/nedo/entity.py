@@ -1,4 +1,5 @@
-"""The entities of the NeDO solver: a cloth and a tetrahedral solid, each a range of the solver's particles.
+"""The entities of the NeDO solver: a cloth and a tetrahedral solid, each a range of the solver's particles, and rigid
+bodies with their joints (:class:`NedoRigidEntity`), a range of the solver's bodies.
 
 An entity turns its morph and material into the object that the host model takes (a
 :class:`~eden.engine.solvers.nedo.model.ClothMesh` or :class:`~eden.engine.solvers.nedo.model.SolidMesh`) as it is
@@ -20,11 +21,13 @@ import numpy as np
 import torch
 import trimesh
 from genesis.engine.entities.base_entity import Entity
+from genesis.engine.entities.rigid_entity.description import RigidEntityDescription
 from genesis.options.surfaces import Surface
 from genesis.utils import element as gs_element
 from genesis.utils import mesh as gs_mesh
 
 from eden.engine.solvers.nedo import morphs as nedo_morphs
+from eden.engine.solvers.nedo import rigid_model
 from eden.engine.solvers.nedo.model import ClothMesh, SolidMesh
 from eden.engine.solvers.nedo.specs import NedoClothGrid, NedoSoftGrid
 
@@ -32,7 +35,7 @@ if TYPE_CHECKING:
     from genesis.engine.scene import Scene
 
     from eden.engine.solvers.nedo.solver import NedoSolver
-    from eden.engine.solvers.nedo.specs import NedoClothSpec, NedoSolidSpec
+    from eden.engine.solvers.nedo.specs import NedoClothSpec, NedoRigidSpec, NedoSolidSpec
 
 
 class NedoEntity(Entity):
@@ -315,3 +318,203 @@ class NedoSolidEntity(NedoEntity):
         negative = np.einsum("ij,ij->i", x1 - x0, np.cross(x2 - x0, x3 - x0)) < 0.0
         tets[negative] = tets[negative][:, [0, 2, 1, 3]]
         return nedo_morphs.soft_mesh(vertices=tet_verts, tets=tets, **common)
+
+
+class NedoRigidEntity(Entity):
+    """Rigid bodies NeDO moves itself (see ``NedoRigidSpec``): each link of the entity not welded to the world is one of
+    the solver's bodies, ``body_start`` to ``body_end``, in link order.
+
+    Genesis resolves the spec into a rigid description as the entity is added
+    (``RigidEntityDescription.resolve``), and the links in the frames the morph authored
+    (:func:`~eden.engine.solvers.nedo.rigid_model.authored_links`), so a body NeDO cannot hold fails at
+    ``scene.add_entity``. The solver builds the scene's bodies from :attr:`source` at ``scene.build``.
+
+    Poses read and write the link frames (the authored origin of each link, not its centre of mass), positions in m and
+    quaternions wxyz as everywhere in Genesis; velocities are the linear velocity of the centre of mass and the angular
+    velocity, both in the world frame. Every getter returns float32 of shape ``(n_links, k)`` in a scene without parallel
+    environments and ``(n_envs, n_links, k)`` otherwise, ``n_links`` counting the bodies of the entity.
+    """
+
+    def __init__(
+        self,
+        idx: int,
+        scene: "Scene",
+        solver: "NedoSolver",
+        surface: Surface,
+        spec: "NedoRigidSpec",
+        idx_in_solver: int,
+        body_start: int,
+        rigid_options,
+    ):
+        super().__init__(idx, scene, solver, surface, spec)
+        self._idx_in_solver = idx_in_solver
+        self._body_start = body_start
+        # Coordinates of the entity's revolute and prismatic joints among the solver's, set by the solver's build
+        self._target_coords: torch.Tensor | None = None
+        self._description = RigidEntityDescription.resolve(self._spec, surface, rigid_options, False)
+        if self._description.equalities:
+            gs.raise_exception(
+                f"NeDO rigid entity '{self.name}' has equality constraints "
+                f"{[eq.name for eq in self._description.equalities]}, which NeDO bodies do not hold (Newton's joints "
+                "only). Remove them from the asset, or simulate the entity with the RigidSolver."
+            )
+        links = rigid_model.authored_links(self._description)
+        material = self.material
+        self._source = rigid_model.RigidEntitySource(
+            name=self.name,
+            entity_idx=idx_in_solver,
+            links=links,
+            kinematic=spec.kinematic,
+            ke=material.contact_ke,
+            kd=material.contact_kd,
+            margin=material.contact_margin,
+            gap=material.contact_gap,
+            joint_limit_ke=material.joint_limit_ke,
+            joint_limit_kd=material.joint_limit_kd,
+        )
+        # Build this entity alone, so that what NeDO bodies cannot hold raises now, naming it
+        try:
+            options = solver.options
+            model = rigid_model.build_rigid_model(
+                [self._source],
+                joint_linear_ke=options.rigid_joint_linear_ke,
+                joint_angular_ke=options.rigid_joint_angular_ke,
+                joint_linear_kd=options.rigid_joint_linear_kd,
+                joint_angular_kd=options.rigid_joint_angular_kd,
+                scale_by=options.rigid_scale_by,
+            )
+        except ValueError as error:
+            gs.raise_exception_from(f"NeDO rigid entity '{self.name}' cannot be simulated: {error}", error)
+        self._n_bodies = model.body_count
+        self._links_name = tuple(links[i].name for i in self._body_links(links))
+        self._n_target_dofs = int(np.count_nonzero(np.isin(model.joint_type, rigid_model.JOINTS_ONE_DOF)))
+
+    @staticmethod
+    def _body_links(links) -> list[int]:
+        """The links that are bodies: every link but those welded to the world."""
+        welded = []
+        for link in links:
+            is_fixed = all(joint.type == gs.JOINT_TYPE.FIXED for joint in link.joints)
+            welded.append(is_fixed and (link.parent == -1 or welded[link.parent]))
+        return [i for i, is_welded in enumerate(welded) if not is_welded]
+
+    def _get_morph_identifier(self) -> str:
+        return f"nedo_rigid_{type(self._morph).__name__.lower()}"
+
+    def _build(self, target_coords: np.ndarray) -> None:
+        """Mark the entity built, once the solver's arrays exist, with the coordinates of its joint targets."""
+        self._target_coords = torch.as_tensor(target_coords, dtype=gs.tc_int, device=gs.device)
+        self._is_built = True
+
+    # ------------------------------------------------------------------------------------
+    # ---------------------------------------- io ----------------------------------------
+    # ------------------------------------------------------------------------------------
+
+    @property
+    def _bodies_idx(self) -> torch.Tensor:
+        return torch.arange(self.body_start, self.body_end, dtype=gs.tc_int, device=gs.device)
+
+    @gs.assert_built
+    def get_links_pos(self, envs_idx=None) -> torch.Tensor:
+        """Position of the frame of each body in m, in the frame of each environment."""
+        return self._solver.get_bodies_pose(self._bodies_idx, envs_idx)[0]
+
+    @gs.assert_built
+    def get_links_quat(self, envs_idx=None) -> torch.Tensor:
+        """Orientation of each body, a wxyz quaternion."""
+        return self._solver.get_bodies_pose(self._bodies_idx, envs_idx)[1]
+
+    @gs.assert_built
+    def get_links_vel(self, envs_idx=None) -> torch.Tensor:
+        """Linear velocity of the centre of mass of each body in m/s, in the world frame."""
+        return self._solver.get_bodies_vel(self._bodies_idx, envs_idx)[0]
+
+    @gs.assert_built
+    def get_links_ang(self, envs_idx=None) -> torch.Tensor:
+        """Angular velocity of each body in rad/s, in the world frame."""
+        return self._solver.get_bodies_vel(self._bodies_idx, envs_idx)[1]
+
+    @gs.assert_built
+    def set_links_pose(self, pos=None, quat=None, envs_idx=None) -> None:
+        """Put the bodies at a pose, the velocities left as they are (``NedoSolver.set_bodies_pose``).
+
+        Parameters
+        ----------
+        pos : array_like, shape ([M,] n_links, 3), optional
+            Position of the frame of each body in m; None keeps it.
+        quat : array_like, shape ([M,] n_links, 4), optional
+            Orientation of each body, wxyz; None keeps it.
+        envs_idx : None | int | array_like, shape (M,), optional
+            The environments, all of them if None. Defaults to None.
+        """
+        self._solver.set_bodies_pose(pos, quat, self._bodies_idx, envs_idx)
+
+    @gs.assert_built
+    def set_links_vel(self, vel=None, ang=None, envs_idx=None) -> None:
+        """Set the linear velocity of the centre of mass (m/s) and the angular velocity (rad/s) of the bodies, world
+        frame, shapes ``([M,] n_links, 3)``; None keeps it (``NedoSolver.set_bodies_vel``).
+        """
+        self._solver.set_bodies_vel(vel, ang, self._bodies_idx, envs_idx)
+
+    @gs.assert_built
+    def get_dofs_position_target(self, envs_idx=None) -> torch.Tensor:
+        """The drive target of each revolute and prismatic joint of the entity, in link order (rad or m)."""
+        return self._solver.get_joint_targets(self._target_coords, envs_idx)
+
+    @gs.assert_built
+    def control_dofs_position(self, position, envs_idx=None) -> None:
+        """Set the drive target of each revolute and prismatic joint of the entity, in link order (rad or m), held
+        until it is set again: Newton's ``joint_target_q``, which the joint's ``target_ke`` / ``target_kd`` pull toward.
+
+        Parameters
+        ----------
+        position : array_like, shape ([M,] n_dofs)
+            The targets, ``n_dofs`` counting the revolute and prismatic joints of the entity.
+        envs_idx : None | int | array_like, shape (M,), optional
+            The environments, all of them if None. Defaults to None.
+        """
+        if self._n_target_dofs == 0:
+            gs.raise_exception(f"NeDO rigid entity '{self.name}' has no revolute or prismatic joint to drive.")
+        self._solver.set_joint_targets(position, self._target_coords, envs_idx)
+
+    # ------------------------------------------------------------------------------------
+    # ----------------------------------- properties -------------------------------------
+    # ------------------------------------------------------------------------------------
+
+    @property
+    def description(self) -> "RigidEntityDescription":
+        """The rigid description Genesis resolved from the spec."""
+        return self._description
+
+    @property
+    def source(self) -> "rigid_model.RigidEntitySource":
+        """What the solver's build hands to :func:`~eden.engine.solvers.nedo.rigid_model.build_rigid_model`."""
+        return self._source
+
+    @property
+    def links_name(self) -> tuple[str, ...]:
+        """The name of the link of each body of the entity, in body order."""
+        return self._links_name
+
+    @property
+    def n_links(self) -> int:
+        """The bodies of the entity: its links but those welded to the world."""
+        return self._n_bodies
+
+    @property
+    def n_dofs(self) -> int:
+        """The revolute and prismatic joints of the entity, which ``control_dofs_position`` drives."""
+        return self._n_target_dofs
+
+    @property
+    def idx_in_solver(self) -> int:
+        return self._idx_in_solver
+
+    @property
+    def body_start(self) -> int:
+        """First body of the entity among the solver's."""
+        return self._body_start
+
+    @property
+    def body_end(self) -> int:
+        return self._body_start + self._n_bodies
