@@ -52,7 +52,7 @@ state holds the history a fresh optimizer starts with, which is what the PR's ``
 The network. ``NedoOptions.network_backend="auto"`` runs the Triton network
 (:class:`~eden.engine.solvers.nedo.network_triton.NedoTritonNetwork`) on CUDA and the float32 quadrants network
 (:class:`~eden.engine.solvers.nedo.network.NedoNetwork`) elsewhere. ``precision="auto"`` is TF32 for Triton (the PR's
-CUDA default) and IEEE float32 for quadrants. Triton reads and writes the optimizer's arrays through zero-copy torch
+CUDA default) where the GPU has TF32 products, and IEEE float32 otherwise and for quadrants. Triton reads and writes the optimizer's arrays through zero-copy torch
 views made once at build, checked there for shape, layout and shared memory.
 
 The launches. A step reads nothing back to the host: the iteration count, the detection schedule and every launch
@@ -909,7 +909,7 @@ class NedoLearnedStepper(NedoStepper):
             )
         precision = options.precision
         if precision == "auto":
-            precision = "tf32" if backend == "triton" else "fp32"
+            precision = "tf32" if backend == "triton" and NedoLearnedStepper._triton_has_tf32() else "fp32"
         if precision == "tf32" and backend != "triton":
             gs.raise_exception(
                 "NedoOptions(precision='tf32') is a precision of the Triton network, and the network runs in "
@@ -918,6 +918,15 @@ class NedoLearnedStepper(NedoStepper):
                 "a CUDA or AMD GPU."
             )
         return backend, precision
+
+    @staticmethod
+    def _triton_has_tf32() -> bool:
+        """Whether the Triton network has TF32 products here: always on CUDA, on AMD GPUs per architecture."""
+        if gs.backend == gs.cuda:
+            return True
+        from eden.engine.solvers.nedo.network_triton import supports_tf32  # needs triton
+
+        return supports_tf32()
 
     @staticmethod
     def _load_checkpoint(file: str, model: str, option: str) -> NedoCheckpoint:

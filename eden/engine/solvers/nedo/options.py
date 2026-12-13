@@ -114,7 +114,8 @@ class NedoOptions(GravityMixin, TimeBasedMixin):
         CUDA, quadrants elsewhere, AMD GPUs included). Defaults to "auto".
     precision : str, optional
         Number format of the network products: "fp32", "tf32" (the Triton network only; the quadrants network raises
-        at build) or "auto" (TF32 with the Triton network, the PR's default, and float32 with the quadrants one).
+        at build) or "auto" (TF32 with the Triton network, the PR's default, where the GPU has TF32 products, and
+        float32 otherwise and with the quadrants network).
         Defaults to "auto".
     subcycles : int, optional
         NeDO steps per Genesis substep. The rigid colliders move linearly between the substep's start and end poses

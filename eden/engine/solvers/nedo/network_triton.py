@@ -598,6 +598,19 @@ def _shared_memory_per_block(device: torch.device | None = None) -> int:
     return _shared_memory_of(index)
 
 
+@functools.cache
+def supports_tf32() -> bool:
+    """Whether ``tl.dot`` takes ``input_precision="tf32"`` on the current GPU's Triton target: always on CUDA; on AMD
+    GPUs when Triton's backend allows it for the architecture (gfx942, not gfx950 or gfx90a).
+    """
+    target = triton.runtime.driver.active.get_current_target()
+    if target.backend != "hip":
+        return True
+    from triton.backends.amd.compiler import HIPBackend
+
+    return "tf32" in HIPBackend(target).parse_options({}).allowed_dot_input_precisions
+
+
 def max_program_rows(width: int, device: torch.device | None = None) -> int:
     """The most rows a block-kernel program of a ``width``-channel network may hold: :data:`MAX_PROGRAM_ROWS` at width
     96, and a quarter per doubling of the width, whose weight blocks and rows both grow. Measured: at width 192 a
@@ -714,6 +727,12 @@ class NedoTritonNetwork:
                 f"NedoTritonNetwork: device={str(device)!r}; the Triton network runs on CUDA and AMD GPUs only "
                 f"(torch.cuda.is_available() = {torch.cuda.is_available()}).\n"
                 "Fix: use the quadrants network, eden.engine.solvers.nedo.network.NedoNetwork, on other devices."
+            )
+        if precision == "tf32" and not supports_tf32():
+            raise ValueError(
+                f"NedoTritonNetwork: precision='tf32' on {triton.runtime.driver.active.get_current_target().arch}, "
+                "whose Triton target has no TF32 products (on AMD GPUs only gfx942 has them).\n"
+                "Fix: precision='fp32' (IEEE float32), or precision='auto' through NedoOptions, which picks it here."
             )
         if tile_rows is not None and tile_rows not in TILE_ROWS:
             raise ValueError(f"NedoTritonNetwork: tile_rows={tile_rows!r}; supported: {TILE_ROWS}.")
