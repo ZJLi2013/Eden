@@ -14,7 +14,9 @@ import genesis.utils.geom as gu
 import quadrants as qd
 from genesis.engine.solvers.rigid.data import DynInfo, DynState, RigidInfo
 
+from eden.engine.solvers.mochi.contact_utils import ipc_step_c1
 from eden.engine.solvers.mochi.data import MochiInfo, MochiState
+from eden.engine.solvers.mochi.lie import d_rotvec_d_right_increment
 from eden.engine.solvers.mochi.newton import func_is_env_active
 
 
@@ -194,25 +196,31 @@ def func_assemble_joints(
     mochi_info: MochiInfo,
     mochi_state: MochiState,
     rigid_config: qd.template(),
+    mochi_config: qd.template(),
     assem_obj: qd.template(),
     assem_res: qd.template(),
     assem_dres,
     skip_ls_done,
 ):
     """Joint-space terms of the incremental potential, per degree of freedom: joint damping and armature (relative to
-    the stage start), joint stiffness and soft range limits of scalar joints, and the drives (force, velocity and
-    position control) written as the potential of the actuator law evaluated implicitly at the iterate.
+    the stage start), joint stiffness, soft range limits, elasto-plastic dry joint friction (revolute, prismatic and
+    spherical joints), and the drives (force, velocity and position control) written as the potential of the actuator
+    law evaluated implicitly at the iterate.
     """
     n_joints = dyn_info.joints.type.shape[0]
     _B = dyn_state.links.pos.shape[1]
     limit_stiffness = mochi_info.joint_limit_stiffness[None]
     limit_damping = mochi_info.joint_limit_damping[None]
+    joint_presliding = mochi_info.joint_friction_presliding_displacement[None]
 
     qd.loop_config(serialize=qd.static(rigid_config.para_level < gs.PARA_LEVEL.PARTIAL))
     for i_j, i_slot in qd.ndrange(n_joints, n_envs[None]) if qd.static(not per_env) else qd.ndrange(n_joints, 1):
         i_b = envs[i_slot] if qd.static(not per_env) else i_b_env
         if not func_is_env_active(i_b, mochi_state, skip_ls_done):
             continue
+        if qd.static(mochi_config.has_spherical_joints):  # noqa: SIM102
+            if assem_dres:
+                mochi_state.joints_H_rot[i_j, i_b] = qd.Matrix.zero(gs.qd_float, 3, 3)
         I_j = [i_j, i_b] if qd.static(rigid_config.batch_joints_info) else i_j
         joint_type = dyn_info.joints.type[I_j]
         if joint_type == gs.JOINT_TYPE.FIXED:
@@ -254,6 +262,19 @@ def func_assemble_joints(
                     energy += 0.5 * stiffness * q_rel * q_rel
                     grad += stiffness * q_rel
                     hess += stiffness
+
+                # Elasto-plastic dry joint friction (SuperDex v1.2.0 AddSingleDofFriction).
+                coulomb = dyn_info.dofs.frictionloss[I_d]
+                if coulomb > 0.0:
+                    z = q - mochi_state.qpos_joint_anchor[q_start, i_b]
+                    f_fr, _, ddf_fr, df_x_fr = ipc_step_c1(qd.abs(z), joint_presliding)
+                    secant = coulomb * df_x_fr
+                    energy += coulomb * f_fr
+                    grad += secant * z
+                    if qd.static(mochi_config.use_fitted_friction_hessian):
+                        hess += secant
+                    else:
+                        hess += qd.max(coulomb * ddf_fr, gs.qd_float(0.0))
 
                 # Soft range limit, with the violation damped relative to its stage-start value.
                 limit = dyn_info.dofs.limit[I_d]
@@ -320,6 +341,50 @@ def func_assemble_joints(
             if assem_dres:
                 mochi_state.dofs_H_diag[i_d, i_b] += hess
 
+        # Elasto-plastic dry joint friction on 3-DOF spherical joints (SuperDex v1.2.0 AddRotationFriction, adapted to
+        # Genesis's right-increment tangent coordinates).
+        if qd.static(mochi_config.has_spherical_joints):  # noqa: SIM102
+            if joint_type == gs.JOINT_TYPE.SPHERICAL:
+                I_d0 = [dof_start, i_b] if qd.static(rigid_config.batch_dofs_info) else dof_start
+                coulomb = dyn_info.dofs.frictionloss[I_d0]
+                if coulomb > 0.0:
+                    quat = qd.Vector(
+                        [
+                            rigid_info.qpos[q_start, i_b],
+                            rigid_info.qpos[q_start + 1, i_b],
+                            rigid_info.qpos[q_start + 2, i_b],
+                            rigid_info.qpos[q_start + 3, i_b],
+                        ],
+                        dt=gs.qd_float,
+                    )
+                    anchor = qd.Vector(
+                        [
+                            mochi_state.qpos_joint_anchor[q_start, i_b],
+                            mochi_state.qpos_joint_anchor[q_start + 1, i_b],
+                            mochi_state.qpos_joint_anchor[q_start + 2, i_b],
+                            mochi_state.qpos_joint_anchor[q_start + 3, i_b],
+                        ],
+                        dt=gs.qd_float,
+                    )
+                    z = gu.qd_quat_to_rotvec(gu.qd_quat_mul(gu.qd_inv_quat(anchor), quat))
+                    z_norm = z.norm()
+                    f_fr, _, ddf_fr, df_x_fr = ipc_step_c1(z_norm, joint_presliding)
+                    secant = coulomb * df_x_fr
+                    if qd.static(assem_obj):
+                        qd.atomic_add(mochi_state.obj[i_b], coulomb * f_fr)
+                    if qd.static(assem_res):
+                        for k in qd.static(range(3)):
+                            mochi_state.res[dof_start + k, i_b] += secant * z[k]
+                    if assem_dres:
+                        H_z = secant * qd.Matrix.identity(gs.qd_float, 3)
+                        if qd.static(not mochi_config.use_fitted_friction_hessian):  # noqa: SIM102
+                            if z_norm > 0.0:
+                                u = z / z_norm
+                                stiffness_fr = qd.max(coulomb * ddf_fr, gs.qd_float(0.0))
+                                H_z += (stiffness_fr - secant) * u.outer_product(u)
+                        C = d_rotvec_d_right_increment(z)
+                        mochi_state.joints_H_rot[i_j, i_b] = C.transpose() @ H_z @ C
+
 
 @qd.kernel
 def kernel_assemble_joints(
@@ -329,6 +394,7 @@ def kernel_assemble_joints(
     mochi_info: MochiInfo,
     mochi_state: MochiState,
     rigid_config: qd.template(),
+    mochi_config: qd.template(),
     assem_obj: qd.template(),
     assem_res: qd.template(),
     assem_dres: qd.i32,
@@ -345,6 +411,7 @@ def kernel_assemble_joints(
         mochi_info,
         mochi_state,
         rigid_config,
+        mochi_config,
         assem_obj,
         assem_res,
         assem_dres,

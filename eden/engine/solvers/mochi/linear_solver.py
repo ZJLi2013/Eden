@@ -104,9 +104,10 @@ def func_condense_dense(
     eq_state: MochiEqualitiesState,
     rigid_config: qd.template(),
     has_equalities: qd.template(),
+    has_spherical_joints: qd.template(),
 ):
-    """Assemble the dense Hessian of every environment solved directly from the projected blocks, the joint diagonal
-    and the equality constraint couplings.
+    """Assemble the dense Hessian of every environment solved directly from the projected blocks, the joint diagonal,
+    spherical joint rotational blocks, and the equality constraint couplings.
     """
     n_dofs = mochi_state.res.shape[0]
     n_links = mochi_state.H_diag.shape[0]
@@ -126,6 +127,19 @@ def func_condense_dense(
         i_b = envs[i_slot] if qd.static(not per_env) else i_b_env
         if mochi_state.is_active[i_b] and island_state.uses_dense[i_b]:
             mochi_state.H_dense[i_b, i_d, i_d] = mochi_state.dofs_H_diag[i_d, i_b]
+
+    if qd.static(has_spherical_joints):
+        n_joints = dyn_info.joints.type.shape[0]
+        qd.loop_config(serialize=qd.static(rigid_config.para_level < gs.PARA_LEVEL.PARTIAL))
+        for i_j, i_slot in qd.ndrange(n_joints, n_envs[None]) if qd.static(not per_env) else qd.ndrange(n_joints, 1):
+            i_b = envs[i_slot] if qd.static(not per_env) else i_b_env
+            if mochi_state.is_active[i_b] and island_state.uses_dense[i_b]:
+                I_j = [i_j, i_b] if qd.static(rigid_config.batch_joints_info) else i_j
+                if dyn_info.joints.type[I_j] == gs.JOINT_TYPE.SPHERICAL:
+                    dof_start = dyn_info.joints.dof_start[I_j]
+                    H_rot = mochi_state.joints_H_rot[i_j, i_b]
+                    for r, c in qd.static(qd.ndrange(3, 3)):
+                        qd.atomic_add(mochi_state.H_dense[i_b, dof_start + r, dof_start + c], H_rot[r, c])
 
     qd.loop_config(serialize=qd.static(rigid_config.para_level < gs.PARA_LEVEL.PARTIAL))
     for i_l, i_slot in qd.ndrange(n_links, n_envs[None]) if qd.static(not per_env) else qd.ndrange(n_links, 1):
@@ -217,6 +231,7 @@ def kernel_condense_dense(
     eq_state: MochiEqualitiesState,
     rigid_config: qd.template(),
     has_equalities: qd.template(),
+    has_spherical_joints: qd.template(),
 ):
     func_condense_dense(
         0,
@@ -233,6 +248,7 @@ def kernel_condense_dense(
         eq_state,
         rigid_config,
         has_equalities,
+        has_spherical_joints,
     )
 
 
@@ -277,6 +293,22 @@ def func_matvec(
                 x = mochi_state.pcg_z[i_d, i_b] + mochi_state.pcg_beta[i_b] * x
                 src[i_d, i_b] = x
             dst[i_d, i_b] = mochi_state.dofs_H_diag[i_d, i_b] * x
+
+    if qd.static(mochi_config.has_spherical_joints):
+        n_joints = dyn_info.joints.type.shape[0]
+        qd.loop_config(serialize=qd.static(rigid_config.para_level < gs.PARA_LEVEL.PARTIAL))
+        for i_j, i_slot in qd.ndrange(n_joints, n_envs[None]) if qd.static(not per_env) else qd.ndrange(n_joints, 1):
+            i_b = envs[i_slot] if qd.static(not per_env) else i_b_env
+            if mochi_state.pcg_is_active[i_b]:
+                I_j = [i_j, i_b] if qd.static(rigid_config.batch_joints_info) else i_j
+                if dyn_info.joints.type[I_j] == gs.JOINT_TYPE.SPHERICAL:
+                    dof_start = dyn_info.joints.dof_start[I_j]
+                    v = qd.Vector(
+                        [src[dof_start, i_b], src[dof_start + 1, i_b], src[dof_start + 2, i_b]], dt=gs.qd_float
+                    )
+                    Hv = mochi_state.joints_H_rot[i_j, i_b] @ v
+                    for r in qd.static(range(3)):
+                        qd.atomic_add(dst[dof_start + r, i_b], Hv[r])
 
     # One segmented pass covers the link blocks, the contact pair couplings and the equality couplings: they are
     # independent atomic accumulations into dst, and each offloaded loop costs a fixed launch on the device.
@@ -434,6 +466,18 @@ def func_pcg_init(
             mochi_state.dx[i_d, i_b] = 0.0
             mochi_state.pcg_r[i_d, i_b] = mochi_state.res[i_d, i_b]
             mochi_state.pcg_diag[i_d, i_b] = mochi_state.dofs_H_diag[i_d, i_b]
+    if qd.static(mochi_config.has_spherical_joints):
+        n_joints = dyn_info.joints.type.shape[0]
+        qd.loop_config(serialize=qd.static(rigid_config.para_level < gs.PARA_LEVEL.PARTIAL))
+        for i_j, i_slot in qd.ndrange(n_joints, n_envs[None]) if qd.static(not per_env) else qd.ndrange(n_joints, 1):
+            i_b = envs[i_slot] if qd.static(not per_env) else i_b_env
+            if mochi_state.pcg_is_active[i_b]:
+                I_j = [i_j, i_b] if qd.static(rigid_config.batch_joints_info) else i_j
+                if dyn_info.joints.type[I_j] == gs.JOINT_TYPE.SPHERICAL:
+                    dof_start = dyn_info.joints.dof_start[I_j]
+                    H_rot = mochi_state.joints_H_rot[i_j, i_b]
+                    for r in qd.static(range(3)):
+                        qd.atomic_add(mochi_state.pcg_diag[dof_start + r, i_b], H_rot[r, r])
     qd.loop_config(serialize=qd.static(rigid_config.para_level < gs.PARA_LEVEL.PARTIAL))
     for i_l, i_slot in qd.ndrange(n_links, n_envs[None]) if qd.static(not per_env) else qd.ndrange(n_links, 1):
         i_b = envs[i_slot] if qd.static(not per_env) else i_b_env

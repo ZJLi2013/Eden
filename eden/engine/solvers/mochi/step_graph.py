@@ -28,7 +28,11 @@ from genesis.engine.solvers.rigid.data import DynInfo, DynState, RigidInfo
 from genesis.utils.sdf import SDFInfo
 
 from eden.engine.solvers.mochi.articulated import func_update_conv_weights
-from eden.engine.solvers.mochi.contact import func_broadphase_pairs, func_conservative_bounds
+from eden.engine.solvers.mochi.contact import (
+    func_broadphase_pairs,
+    func_conservative_bounds,
+    func_update_friction_anchors,
+)
 from eden.engine.solvers.mochi.data import (
     MochiContactState,
     MochiHitReadback,
@@ -70,6 +74,7 @@ from eden.engine.solvers.mochi.soft import (
     func_soft_step_start,
     func_soft_store_ls_ref,
     func_soft_update_conv_weights,
+    func_soft_update_friction_anchors,
 )
 from eden.engine.solvers.mochi.step_monolith import func_assemble
 
@@ -555,6 +560,7 @@ def kernel_step_graph(
                     eq_state,
                     rigid_config,
                     mochi_config.has_equalities,
+                    mochi_config.has_spherical_joints,
                 )
                 if qd.static(mochi_config.has_soft):
                     func_soft_condense_dense(
@@ -677,7 +683,41 @@ def kernel_step_graph(
                 )
         func_newton_end(newton_counter, round_counter, mochi_state, rigid_config, n_trials_loop)
 
-    # ---- epilogue: finite-difference velocities, history, final kinematics with the joint-space velocities ----
+    # ---- epilogue: advance elasto-plastic friction anchors, finite-difference velocities, history, final kinematics ----
+    if qd.static(mochi_config.has_elasto_plastic_friction):
+        func_update_friction_anchors(
+            0,
+            False,
+            mochi_state.all_envs,
+            mochi_state.n_envs_all,
+            dyn_state,
+            dyn_info,
+            sdf_info,
+            mochi_info,
+            mochi_state,
+            contact_state,
+            rigid_config,
+            mochi_config,
+            errno,
+        )
+        if qd.static(mochi_config.has_soft):
+            func_soft_update_friction_anchors(
+                0,
+                False,
+                mochi_state.all_envs,
+                mochi_state.n_envs_all,
+                dyn_state,
+                dyn_info,
+                sdf_info,
+                mochi_info,
+                mochi_state,
+                soft_info,
+                soft_state,
+                rigid_config,
+                mochi_config,
+                max_samples_per_soft_entity,
+                errno,
+            )
     func_post_stage(
         0,
         False,

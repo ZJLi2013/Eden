@@ -147,6 +147,11 @@ class MochiConfig(Config):
     tet_tree_levels: int
     # bodies at rest are put to sleep (the sleep bookkeeping and the work skipping are compiled only then)
     use_sleeping: bool
+    # any body prefers elasto-plastic contact friction (anchor tables and updates are compiled only then)
+    has_elasto_plastic_friction: bool
+    max_friction_anchors_per_sample: int
+    # any spherical joint present (3x3 rotational joint friction Hessian blocks are compiled only then)
+    has_spherical_joints: bool
 
 
 # =========================================== collision geometry ===========================================
@@ -219,6 +224,8 @@ class MochiGeomsInfo:
     penalty_threshold: qd.Tensor
     friction: qd.Tensor
     friction_falloff_vel: qd.Tensor
+    prefer_elasto_plastic_friction: qd.Tensor
+    presliding_displacement: qd.Tensor
     viscous_friction: qd.Tensor
     normal_viscous_damping: qd.Tensor
     max_alignment_normals: qd.Tensor
@@ -234,6 +241,8 @@ def get_mochi_geoms_info(solver):
         penalty_threshold=V(dtype=gs.qd_float, shape=(n_geoms_,)),
         friction=V(dtype=gs.qd_float, shape=(n_geoms_,)),
         friction_falloff_vel=V(dtype=gs.qd_float, shape=(n_geoms_,)),
+        prefer_elasto_plastic_friction=V(dtype=gs.qd_bool, shape=(n_geoms_,)),
+        presliding_displacement=V(dtype=gs.qd_float, shape=(n_geoms_,)),
         viscous_friction=V(dtype=gs.qd_float, shape=(n_geoms_,)),
         normal_viscous_damping=V(dtype=gs.qd_float, shape=(n_geoms_,)),
         max_alignment_normals=V(dtype=gs.qd_float, shape=(n_geoms_,)),
@@ -294,6 +303,7 @@ class MochiInfo:
     dt: qd.Tensor
     joint_limit_stiffness: qd.Tensor
     joint_limit_damping: qd.Tensor
+    joint_friction_presliding_displacement: qd.Tensor
     equality_stiffness: qd.Tensor
     equality_damping: qd.Tensor
     gravity: qd.Tensor = field(kind=DataKind.INFO)
@@ -326,6 +336,7 @@ def get_mochi_info(solver):
         dt=_scalar(gs.qd_float, solver._substep_dt),
         joint_limit_stiffness=_scalar(gs.qd_float, options.joint_limit_stiffness),
         joint_limit_damping=_scalar(gs.qd_float, options.joint_limit_damping),
+        joint_friction_presliding_displacement=_scalar(gs.qd_float, options.joint_friction_presliding_displacement),
         equality_stiffness=_scalar(gs.qd_float, options.equality_stiffness),
         equality_damping=_scalar(gs.qd_float, options.equality_damping),
         gravity=V(dtype=gs.qd_vec3, shape=(solver.n_envs_,)),
@@ -464,6 +475,12 @@ class MochiState:
     geoms_quat_stage_start: qd.Tensor
     # Reference iterate of the line search (the last accepted iterate).
     qpos_ls_ref: qd.Tensor
+    # Elasto-plastic dry joint friction anchors in qpos layout (fixed during a step, advanced by radial return at
+    # step end) and per-environment validity flag (False on init, after external geometry edits, or after divergence).
+    qpos_joint_anchor: qd.Tensor = field(kind=DataKind.STATE)
+    joint_anchors_valid: qd.Tensor = field(kind=DataKind.STATE)
+    # 3x3 rotational joint friction Hessian blocks for spherical joints (compiled only when spherical joints exist).
+    joints_H_rot: qd.Tensor
     # Number of valid previous steps (multistep schemes fall back to backward Euler while it is short) and the stage
     # time step of the current solve.
     n_hist: qd.Tensor = field(kind=DataKind.STATE)
@@ -548,12 +565,13 @@ class MochiState:
 
 def get_mochi_state(solver, max_pairs, has_dense):
     _B = solver.n_envs_
-    n_qs_, n_links_, n_geoms_ = solver.n_qs_, solver.n_links_, solver.n_geoms_
+    n_qs_, n_links_, n_geoms_, n_joints_ = solver.n_qs_, solver.n_links_, solver.n_geoms_, solver.n_joints_
     # Rigid degrees of freedom of the kinematic tree, then 3 per vertex of the deformable bodies.
     n_dofs_rigid_, n_dofs_ = solver.n_dofs_, solver.n_dofs_total_
     H_dense_shape = (_B, n_dofs_, n_dofs_) if has_dense else ()
     uses_merit = solver._options.linesearch_type in ("armijo", "wolfe_weak", "wolfe_strong")
     use_actor_pcg_norm = solver._options.pcg_stopping_norm == "residual_per_actor_weighted"
+    has_spherical = solver._has_spherical_joints
     return MochiState(
         qpos_prev=V(dtype=gs.qd_float, shape=(N_HISTORY, n_qs_, _B)),
         dofs_vel_prev=V(dtype=gs.qd_float, shape=(N_HISTORY, n_dofs_rigid_, _B)),
@@ -575,6 +593,9 @@ def get_mochi_state(solver, max_pairs, has_dense):
         geoms_pos_stage_start=V(dtype=gs.qd_vec3, shape=(n_geoms_, _B)),
         geoms_quat_stage_start=V(dtype=gs.qd_vec4, shape=(n_geoms_, _B)),
         qpos_ls_ref=V(dtype=gs.qd_float, shape=(n_qs_, _B)),
+        qpos_joint_anchor=V(dtype=gs.qd_float, shape=(n_qs_, _B)),
+        joint_anchors_valid=V(dtype=gs.qd_bool, shape=(_B,)),
+        joints_H_rot=V(dtype=gs.qd_mat3, shape=(n_joints_, _B) if has_spherical else (1, 1)),
         n_hist=V(dtype=gs.qd_int, shape=(_B,)),
         dt_stage=V(dtype=gs.qd_float, shape=(_B,)),
         links_res=V(dtype=gs.qd_vec6, shape=(n_links_, _B)),
@@ -663,11 +684,22 @@ class MochiContactState:
     links_step_aabb_min: qd.Tensor
     links_step_aabb_max: qd.Tensor
     links_step_pad: qd.Tensor
+    # Elasto-plastic contact friction anchors for rigid samples on rigid colliders (allocated only when any body
+    # prefers elasto-plastic friction): active anchors are read-only during the Newton solve and updated
+    # deterministically via the next_* scratch buffers at the end of the step.
+    anchor_geom: qd.Tensor = field(kind=DataKind.STATE)
+    anchor_point: qd.Tensor = field(kind=DataKind.STATE)
+    next_anchor_count: qd.Tensor
+    next_anchor_geom: qd.Tensor
+    next_anchor_point: qd.Tensor
 
 
 def get_mochi_contact_state(solver, max_pairs):
     _B = solver.n_envs_
     n_links_ = solver.n_links_
+    n_samples_ = solver.n_samples_
+    has_ep = solver._has_elasto_plastic_friction
+    max_anchors = solver._options.max_friction_anchors_per_sample
     return MochiContactState(
         n_pairs=V(dtype=gs.qd_int, shape=(_B,)),
         pair_link_a=V(dtype=gs.qd_int, shape=(max_pairs, _B)),
@@ -683,6 +715,11 @@ def get_mochi_contact_state(solver, max_pairs):
         links_step_aabb_min=V(dtype=gs.qd_vec3, shape=(n_links_, _B)),
         links_step_aabb_max=V(dtype=gs.qd_vec3, shape=(n_links_, _B)),
         links_step_pad=V(dtype=gs.qd_float, shape=(n_links_, _B)),
+        anchor_geom=V(dtype=gs.qd_int, shape=_state_shape(has_ep, n_samples_, max_anchors, _B)),
+        anchor_point=V(dtype=gs.qd_vec3, shape=_state_shape(has_ep, n_samples_, max_anchors, _B)),
+        next_anchor_count=V(dtype=gs.qd_int, shape=(n_samples_, _B) if has_ep else (1, 1)),
+        next_anchor_geom=V(dtype=gs.qd_int, shape=(n_samples_, max_anchors, _B) if has_ep else (1, 1, 1)),
+        next_anchor_point=V(dtype=gs.qd_vec3, shape=(n_samples_, max_anchors, _B) if has_ep else (1, 1, 1)),
     )
 
 
@@ -876,6 +913,8 @@ class MochiSoftInfo:
     entities_penalty_threshold: qd.Tensor = field(kind=DataKind.INFO)
     entities_friction: qd.Tensor = field(kind=DataKind.INFO)
     entities_friction_falloff_vel: qd.Tensor = field(kind=DataKind.INFO)
+    entities_prefer_elasto_plastic_friction: qd.Tensor = field(kind=DataKind.INFO)
+    entities_presliding_displacement: qd.Tensor = field(kind=DataKind.INFO)
     entities_viscous_friction: qd.Tensor = field(kind=DataKind.INFO)
     entities_normal_viscous_damping: qd.Tensor = field(kind=DataKind.INFO)
     entities_max_alignment_normals: qd.Tensor = field(kind=DataKind.INFO)
@@ -1007,6 +1046,8 @@ def get_mochi_soft_info(solver):
         entities_penalty_threshold=V(dtype=gs.qd_float, shape=(n_se_,)),
         entities_friction=V(dtype=gs.qd_float, shape=(n_se_,)),
         entities_friction_falloff_vel=V(dtype=gs.qd_float, shape=(n_se_,)),
+        entities_prefer_elasto_plastic_friction=V(dtype=gs.qd_bool, shape=(n_se_,)),
+        entities_presliding_displacement=V(dtype=gs.qd_float, shape=(n_se_,)),
         entities_viscous_friction=V(dtype=gs.qd_float, shape=(n_se_,)),
         entities_normal_viscous_damping=V(dtype=gs.qd_float, shape=(n_se_,)),
         entities_max_alignment_normals=V(dtype=gs.qd_float, shape=(n_se_,)),
@@ -1154,14 +1195,24 @@ class MochiSoftState:
     att_c_start: qd.Tensor
     # Whether every deformable entity sleeps (allocated only when sleeping is enabled, see MochiIslandState).
     entities_is_asleep: qd.Tensor = field(kind=DataKind.STATE)
+    # Elasto-plastic contact friction anchors for deformable samples on rigid colliders (allocated only when both
+    # deformable bodies and elasto-plastic friction are present).
+    anchor_geom: qd.Tensor = field(kind=DataKind.STATE)
+    anchor_point: qd.Tensor = field(kind=DataKind.STATE)
+    next_anchor_count: qd.Tensor
+    next_anchor_geom: qd.Tensor
+    next_anchor_point: qd.Tensor
 
 
 def get_mochi_soft_state(solver, max_soft_pairs, max_soft_hits, max_sc_hits, max_pc_hits):
     _B = solver.n_envs_
     n_sv_, n_el_, n_se_ = solver.n_soft_verts_, solver.n_soft_elems_, solver.n_soft_entities_
+    n_ss_ = solver.n_soft_samples_
     n_sh_ = solver.n_shell_elems_
     n_re_, n_rs_ = solver.n_rod_elems_, solver.n_rod_stencils_
     has_rods = solver.n_rod_elems > 0
+    has_ep_soft = solver.has_soft and solver._has_elasto_plastic_friction
+    max_anchors = solver._options.max_friction_anchors_per_sample
     return MochiSoftState(
         verts_pos=V(dtype=gs.qd_vec3, shape=(n_sv_, _B)),
         verts_vel=V(dtype=gs.qd_vec3, shape=(n_sv_, _B)),
@@ -1237,4 +1288,9 @@ def get_mochi_soft_state(solver, max_soft_pairs, max_soft_hits, max_sc_hits, max
         pc_hash_next=V(dtype=gs.qd_int, shape=(8 * n_sv_, _B)),
         tet_tree_min=V(dtype=gs.qd_vec3, shape=(solver.n_tet_nodes_, _B)),
         tet_tree_max=V(dtype=gs.qd_vec3, shape=(solver.n_tet_nodes_, _B)),
+        anchor_geom=V(dtype=gs.qd_int, shape=_state_shape(has_ep_soft, n_ss_, max_anchors, _B)),
+        anchor_point=V(dtype=gs.qd_vec3, shape=_state_shape(has_ep_soft, n_ss_, max_anchors, _B)),
+        next_anchor_count=V(dtype=gs.qd_int, shape=(n_ss_, _B) if has_ep_soft else (1, 1)),
+        next_anchor_geom=V(dtype=gs.qd_int, shape=(n_ss_, max_anchors, _B) if has_ep_soft else (1, 1, 1)),
+        next_anchor_point=V(dtype=gs.qd_vec3, shape=(n_ss_, max_anchors, _B) if has_ep_soft else (1, 1, 1)),
     )

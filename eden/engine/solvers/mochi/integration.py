@@ -90,6 +90,13 @@ def func_step_start(
         i_b = envs[i_slot] if qd.static(not per_env) else i_b_env
         mochi_state.qpos_prev[1, i_q, i_b] = mochi_state.qpos_prev[0, i_q, i_b]
         mochi_state.qpos_prev[0, i_q, i_b] = rigid_info.qpos[i_q, i_b]
+        if not mochi_state.joint_anchors_valid[i_b]:
+            mochi_state.qpos_joint_anchor[i_q, i_b] = rigid_info.qpos[i_q, i_b]
+
+    qd.loop_config(serialize=qd.static(rigid_config.para_level < gs.PARA_LEVEL.ALL))
+    for i_slot in range(n_envs[None]) if qd.static(not per_env) else range(1):
+        i_b = envs[i_slot] if qd.static(not per_env) else i_b_env
+        mochi_state.joint_anchors_valid[i_b] = True
 
     qd.loop_config(serialize=qd.static(rigid_config.para_level < gs.PARA_LEVEL.PARTIAL))
     for i_d, i_slot in qd.ndrange(n_dofs, n_envs[None]) if qd.static(not per_env) else qd.ndrange(n_dofs, 1):
@@ -318,12 +325,46 @@ def func_post_stage(
                 sinc = qd.sin(angle) / angle
             for k in qd.static(range(3)):
                 dyn_state.dofs.vel[dof_start + rot_offset + k, i_b] = rotvec[k] * sinc / h
+            # Advance spherical joint dry friction anchor by radial return (or settle to current pose if zero friction).
+            if joint_type == gs.JOINT_TYPE.SPHERICAL:
+                I_d = [dof_start, i_b] if qd.static(rigid_config.batch_dofs_info) else dof_start
+                if dyn_info.dofs.frictionloss[I_d] > 0.0:
+                    anchor_q = func_read_quat(mochi_state.qpos_joint_anchor, q_start, i_b)
+                    z = gu.qd_quat_to_rotvec(gu.qd_quat_mul(gu.qd_inv_quat(anchor_q), quat))
+                    z_norm = z.norm()
+                    delta = mochi_info.joint_friction_presliding_displacement[None]
+                    if z_norm > delta:
+                        a_new = gu.qd_transform_quat_by_quat(gu.qd_rotvec_to_quat((-delta / z_norm) * z), quat)
+                        a_new = a_new / qd.max(a_new.norm(), EPS)
+                        for k in qd.static(range(4)):
+                            mochi_state.qpos_joint_anchor[q_start + k, i_b] = a_new[k]
+                else:
+                    for k in qd.static(range(4)):
+                        mochi_state.qpos_joint_anchor[q_start + k, i_b] = quat[k]
         else:
             for i_q_ in range(q_end - q_start):
                 # Exact angle rate for revolute joints: the joint armature compares the exact angle difference with
                 # this stage-start velocity, so a sine-based rate would decay by sinc(h * rate) at every step.
                 dq = rigid_info.qpos[q_start + i_q_, i_b] - mochi_state.qpos_stage_start[q_start + i_q_, i_b]
                 dyn_state.dofs.vel[dof_start + i_q_, i_b] = dq / h
+            # Advance scalar (revolute / prismatic) joint dry friction anchor by radial return.
+            if joint_type == gs.JOINT_TYPE.REVOLUTE or joint_type == gs.JOINT_TYPE.PRISMATIC:
+                I_d = [dof_start, i_b] if qd.static(rigid_config.batch_dofs_info) else dof_start
+                q_val = rigid_info.qpos[q_start, i_b]
+                if dyn_info.dofs.frictionloss[I_d] > 0.0:
+                    anchor_val = mochi_state.qpos_joint_anchor[q_start, i_b]
+                    z = q_val - anchor_val
+                    delta = mochi_info.joint_friction_presliding_displacement[None]
+                    if qd.abs(z) > delta:
+                        mochi_state.qpos_joint_anchor[q_start, i_b] = q_val - (delta if z > 0.0 else -delta)
+                else:
+                    mochi_state.qpos_joint_anchor[q_start, i_b] = q_val
+
+    qd.loop_config(serialize=qd.static(rigid_config.para_level < gs.PARA_LEVEL.ALL))
+    for i_slot in range(n_envs[None]) if qd.static(not per_env) else range(1):
+        i_b = envs[i_slot] if qd.static(not per_env) else i_b_env
+        if mochi_state.status[i_b] == SOLVE_STATUS.DIVERGED:
+            mochi_state.joint_anchors_valid[i_b] = False
 
     qd.loop_config(serialize=qd.static(rigid_config.para_level < gs.PARA_LEVEL.PARTIAL))
     for i_l, i_slot in qd.ndrange(n_links, n_envs[None]) if qd.static(not per_env) else qd.ndrange(n_links, 1):
@@ -416,3 +457,15 @@ def kernel_reset_history(
         mochi_state.links_vel[i_l, i_b] = vel
         mochi_state.links_ang[i_l, i_b] = ang
         mochi_state.links_vsym[i_l, i_b] = S
+
+
+@qd.kernel
+def kernel_clear_joint_anchors(
+    envs_idx: qd.types.ndarray(),
+    mochi_state: MochiState,
+    rigid_config: qd.template(),
+):
+    """Invalidate joint friction anchors of the given environments so the next step starts with zero preload."""
+    qd.loop_config(serialize=qd.static(rigid_config.para_level < gs.PARA_LEVEL.ALL))
+    for i_b_ in range(envs_idx.shape[0]):
+        mochi_state.joint_anchors_valid[envs_idx[i_b_]] = False

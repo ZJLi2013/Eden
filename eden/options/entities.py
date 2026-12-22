@@ -164,12 +164,9 @@ RIGID_CONSTRAINT_FIELD_NAMES = (
     "default_geoms_friction_rolling",
 )
 
-# Rigid-entity fields the MochiSolver has no counterpart for. It never reads a DOF force range or
-# friction loss and has no constraint solver, so accepting these would silently do nothing.
-MOCHI_RIGID_UNSUPPORTED_FIELD_NAMES = (
-    "default_dofs_frictionloss",
-    "default_dofs_force_limits",
-) + RIGID_CONSTRAINT_FIELD_NAMES
+# Rigid-entity fields the MochiSolver has no counterpart for. It never reads a DOF force range and
+# has no constraint solver, so accepting these would silently do nothing.
+MOCHI_RIGID_UNSUPPORTED_FIELD_NAMES = ("default_dofs_force_limits",) + RIGID_CONSTRAINT_FIELD_NAMES
 
 # What a ``GroupedEntityOptions`` variant may hold besides its morph. A variant "holds" a value when it
 # differs from the field's ``BaseEntityOptions`` default, whether passed in or its catalog class's default: not

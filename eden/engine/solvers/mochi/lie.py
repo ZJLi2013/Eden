@@ -261,3 +261,20 @@ def vsym_from_omega(omega, dt_stage, eps):
     u2 = u2 / u2.norm()
     u3 = u1.cross(u2)
     return x * (u2.outer_product(u2) + u3.outer_product(u3))
+
+
+@qd.func
+def d_rotvec_d_right_increment(r):
+    """Inverse right Jacobian of SO(3), ``dr / dtheta`` for right increments ``exp(r) exp(theta) = exp(r + dr)``
+    (SuperDex v1.2.0 ``DRotVectorDRotIncrement`` adapted to right-increment joint coordinates):
+    ``(1 - b |r|^2) I + 1/2 skew(r) + b r r^T``, with ``b = (1 - (|r|/2) cot(|r|/2)) / |r|^2``.
+    """
+    angle_sq = r.norm_sqr()
+    series_thresh = gs.qd_float(0.04) if qd.static(gs.qd_float == qd.f32) else gs.qd_float(1e-3)
+    b = gs.qd_float(0.0)
+    if angle_sq < series_thresh:
+        b = (1.0 / 12.0) + angle_sq * ((1.0 / 720.0) + angle_sq * (1.0 / 30240.0))
+    else:
+        half_angle = 0.5 * qd.sqrt(angle_sq)
+        b = (1.0 - half_angle / qd.tan(half_angle)) / angle_sq
+    return (1.0 - b * angle_sq) * qd.Matrix.identity(gs.qd_float, 3) + 0.5 * skew(r) + b * r.outer_product(r)

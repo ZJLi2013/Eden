@@ -29,6 +29,7 @@ from eden.engine.solvers.mochi.contact import (
     func_conservative_bounds,
     func_contact_eval,
     func_pairs_to_blocks,
+    func_update_friction_anchors,
     func_zero_assembly,
 )
 from eden.engine.solvers.mochi.data import (
@@ -90,6 +91,7 @@ from eden.engine.solvers.mochi.soft import (
     func_soft_step_start,
     func_soft_store_ls_ref,
     func_soft_update_conv_weights,
+    func_soft_update_friction_anchors,
     func_soft_zero_assembly,
     func_tet_tree_refit,
 )
@@ -326,6 +328,7 @@ def func_assemble(
         mochi_info,
         mochi_state,
         rigid_config,
+        mochi_config,
         assem_obj,
         assem_res,
         assem_dres,
@@ -513,6 +516,7 @@ def func_linear_solve_env(
                 eq_state,
                 rigid_config,
                 mochi_config.has_equalities,
+                mochi_config.has_spherical_joints,
             )
             if qd.static(mochi_config.has_soft):
                 func_soft_condense_dense(
@@ -1042,7 +1046,41 @@ def kernel_step_monolith(
                 else:
                     i_ls += 1
 
-        # Stage end: finite-difference velocities, history, final kinematics with the joint-space velocities.
+        # Stage end: advance elasto-plastic friction anchors, finite-difference velocities, history, final kinematics.
+        if qd.static(mochi_config.has_elasto_plastic_friction):
+            func_update_friction_anchors(
+                i_b,
+                True,
+                mochi_state.all_envs,
+                mochi_state.n_envs_all,
+                dyn_state,
+                dyn_info,
+                sdf_info,
+                mochi_info,
+                mochi_state,
+                contact_state,
+                rigid_config,
+                mochi_config,
+                errno,
+            )
+            if qd.static(mochi_config.has_soft):
+                func_soft_update_friction_anchors(
+                    i_b,
+                    True,
+                    mochi_state.all_envs,
+                    mochi_state.n_envs_all,
+                    dyn_state,
+                    dyn_info,
+                    sdf_info,
+                    mochi_info,
+                    mochi_state,
+                    soft_info,
+                    soft_state,
+                    rigid_config,
+                    mochi_config,
+                    max_samples_per_soft_entity,
+                    errno,
+                )
         func_post_stage(
             i_b,
             True,

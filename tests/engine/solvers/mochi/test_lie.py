@@ -1,11 +1,17 @@
 """Unit tests for the 3x3 Lie-algebra and symmetric-projection helpers in ``eden.engine.solvers.mochi.lie``."""
 
 import genesis as gs
+import genesis.utils.geom as gu
 import numpy as np
 import pytest
 import quadrants as qd
 
-from eden.engine.solvers.mochi.lie import is_spd3, project_sym_above3, project_sym_psd3
+from eden.engine.solvers.mochi.lie import (
+    d_rotvec_d_right_increment,
+    is_spd3,
+    project_sym_above3,
+    project_sym_psd3,
+)
 from tests.support.asserts import assert_allclose
 
 
@@ -72,3 +78,40 @@ def test_is_spd3_and_project_sym_above3():
     assert proj_diag[0, 0] > F[0, 0]
     assert proj_diag[1, 1] > F[1, 1]
     assert_allclose(proj_diag[2, 2], 6.0, tol=1e-13)
+
+
+@qd.kernel
+def _kernel_eval_d_rotvec_right(
+    r_in: qd.types.ndarray(dtype=qd.f64, ndim=1),
+    out_J: qd.types.ndarray(dtype=qd.f64, ndim=2),
+):
+    r = qd.Vector([r_in[0], r_in[1], r_in[2]], dt=gs.qd_float)
+    J = d_rotvec_d_right_increment(r)
+    for i, j in qd.static(qd.ndrange(3, 3)):
+        out_J[i, j] = J[i, j]
+
+
+@pytest.mark.precision("64")
+def test_d_rotvec_d_right_increment_matches_finite_differences():
+    """Verify inverse right Jacobian of SO(3) against central FD of log(exp(r) * exp(theta))."""
+    eps = 1e-7
+    for r in (
+        np.array([0.0, 0.0, 0.0]),
+        np.array([1e-5, -2e-5, 3e-5]),
+        np.array([0.01, -0.02, 0.015]),
+        np.array([0.4, -0.3, 0.2]),
+        np.array([1.2, -0.8, 0.9]),
+    ):
+        J = np.zeros((3, 3), dtype=np.float64)
+        _kernel_eval_d_rotvec_right(np.ascontiguousarray(r, dtype=np.float64), J)
+        q_r = gu.rotvec_to_quat(r)
+        J_fd = np.zeros((3, 3), dtype=np.float64)
+        for axis in range(3):
+            delta = np.zeros(3)
+            delta[axis] = eps
+            r_p = gu.quat_to_rotvec(gu.transform_quat_by_quat(gu.rotvec_to_quat(delta), q_r))
+            r_m = gu.quat_to_rotvec(gu.transform_quat_by_quat(gu.rotvec_to_quat(-delta), q_r))
+            J_fd[:, axis] = (r_p - r_m) / (2.0 * eps)
+        assert_allclose(J, J_fd, atol=1e-7, rtol=1e-7)
+        # Right Jacobian inverse always satisfies J^T r = r.
+        assert_allclose(J.T @ r, r, atol=1e-13, rtol=0.0)

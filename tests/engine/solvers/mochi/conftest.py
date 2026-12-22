@@ -126,6 +126,9 @@ def make_config(**overrides):
         "has_soft_colliders": False,
         "tet_tree_levels": 0,
         "use_sleeping": False,
+        "has_elasto_plastic_friction": False,
+        "max_friction_anchors_per_sample": 4,
+        "has_spherical_joints": False,
     }
     config.update(overrides)
     return MochiConfig(**config)
@@ -135,9 +138,12 @@ def make_config(**overrides):
 def kernel_plane_collision_response(
     points: qd.types.ndarray(),
     points_stage_start: qd.types.ndarray(),
+    anchor_offsets: qd.types.ndarray(),
     normal: qd.types.ndarray(),
     colliding_normal: qd.types.ndarray(),
     params: qd.types.ndarray(),
+    use_elasto_plastic: int,
+    presliding_disp: float,
     dt_stage: float,
     eps: float,
     energy: qd.types.ndarray(),
@@ -154,6 +160,9 @@ def kernel_plane_collision_response(
         p = qd.Vector([points[i_p, 0], points[i_p, 1], points[i_p, 2]], dt=gs.qd_float)
         p_start = qd.Vector(
             [points_stage_start[i_p, 0], points_stage_start[i_p, 1], points_stage_start[i_p, 2]], dt=gs.qd_float
+        )
+        anchor_offset = qd.Vector(
+            [anchor_offsets[i_p, 0], anchor_offsets[i_p, 1], anchor_offsets[i_p, 2]], dt=gs.qd_float
         )
         d = p.dot(n)
         p_rel = p - p_start
@@ -174,6 +183,9 @@ def kernel_plane_collision_response(
             params[6],
             params[7],
             align_smooth,
+            use_elasto_plastic != 0,
+            presliding_disp,
+            anchor_offset,
             dt_stage,
             eps,
             mochi_config,
@@ -185,19 +197,38 @@ def kernel_plane_collision_response(
                 dforce[i_p, k, l] = D[k, l]
 
 
-def plane_collision_response(points, points_stage_start, normal, colliding_normal, params, dt_stage, mochi_config):
+def plane_collision_response(
+    points,
+    points_stage_start,
+    normal,
+    colliding_normal,
+    params,
+    dt_stage,
+    mochi_config,
+    *,
+    use_elasto_plastic=False,
+    presliding_disp=1e-4,
+    anchor_offsets=None,
+):
     """Energy, force and force derivative (per unit area) of every point against the plane through the origin."""
     points = np.asarray(points, dtype=gs.np_float).reshape((-1, 3))
     n_points = points.shape[0]
+    if anchor_offsets is None:
+        anchor_offsets = np.zeros((n_points, 3), dtype=gs.np_float)
+    else:
+        anchor_offsets = np.asarray(anchor_offsets, dtype=gs.np_float).reshape((-1, 3))
     energy = np.zeros((n_points,), dtype=gs.np_float)
     force = np.zeros((n_points, 3), dtype=gs.np_float)
     dforce = np.zeros((n_points, 3, 3), dtype=gs.np_float)
     kernel_plane_collision_response(
         points,
         np.asarray(points_stage_start, dtype=gs.np_float).reshape((-1, 3)),
+        anchor_offsets,
         np.asarray(normal, dtype=gs.np_float),
         np.asarray(colliding_normal, dtype=gs.np_float),
         np.asarray(params, dtype=gs.np_float),
+        int(bool(use_elasto_plastic)),
+        float(presliding_disp),
         float(dt_stage),
         float(gs.EPS),
         energy,

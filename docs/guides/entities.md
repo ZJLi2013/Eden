@@ -995,8 +995,9 @@ vertex-based solid, shell or rod. Solver settings (`MochiOptions`, precision, pe
     `SceneOptions` rejects a mix at validation, because the solver refuses to run beside another one. Run with
     `en.init(precision="64")` unless every `penalty_coefficient` is lowered from the 1e9 Pa/m default (which
     ill-conditions the Newton system in fp32). `requires_grad` is refused. On a `MochiRigidEntity`,
-    `default_dofs_frictionloss`, `default_dofs_force_limits`, the constraint-solver parameters and support
-    surfaces are rejected at validation (the solver reads none of them), `set_mass` raises (set the material's
+    `default_dofs_force_limits`, the constraint-solver parameters and support
+    surfaces are rejected at validation (the solver reads none of them; `default_dofs_frictionloss` is supported on
+    revolute, prismatic, and spherical joints as elasto-plastic dry joint friction), `set_mass` raises (set the material's
     `rho`), and per-env DOF info is `MochiOptions.batch_dofs_info`, not the `EnvOptions` field of the same name.
     `MochiSoftEntity.set_quat` raises: bake the orientation into `default_root_quat`. `set_pos` / `set_quat` whose
     move carries a fixed link with collision geoms (the entity's own or an attached entity's) place every geom of the
@@ -1086,8 +1087,11 @@ consequences shape a manipulation scene:
   `MochiRigidEntity` (whose non-adjacent self-contact is enabled by default via `self_contact=True`).
 - **Every collision triangle is three samples**, so a finely tessellated primitive is expensive
   (`eden.tasks.mochi.common.yam_mochi_file` drops the YAM's fingertip spheres for this reason).
-- **Friction below `friction_falloff_vel` grows with the slip** (0.01 m/s by default), so a part under a steady
-  load (a bent cable, a sponge in the jaws) creeps. Lower it, for example to `1e-4`, to hold it.
+- **Friction below `friction_falloff_vel` grows with the slip** (0.01 m/s by default), so under velocity-regularized
+  friction a part under a steady load (a bent cable, a sponge in the jaws) creeps unless `friction_falloff_vel` is
+  lowered (e.g. `1e-4`). Set `prefer_elasto_plastic_friction=True` (with `presliding_displacement`, default `1e-4` m)
+  on rigid or soft bodies contacting rigid/articulated colliders for stateful stick-slip anchors that hold static
+  equilibrium with zero drift.
 - **Friction combines by the geometric mean** of the two bodies' coefficients, unlike the rigid solver's `max`.
 
 Worked scripts for every feature above are in `examples/recipes/mochi/`; the Mochi tasks are on

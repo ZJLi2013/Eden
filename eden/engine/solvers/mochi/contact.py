@@ -16,9 +16,19 @@ from genesis.engine.solvers.rigid.data import DynInfo, DynState
 from genesis.utils.sdf import SDFInfo
 
 from eden.engine.solvers.mochi.colliders import query_collider, query_collider_lower_bound
-from eden.engine.solvers.mochi.contact_utils import collision_response, func_mat3_to_sym6, func_sym6_to_mat3
+from eden.engine.solvers.mochi.contact_utils import (
+    anchor_radial_return,
+    collision_response,
+    compute_alignment_gate,
+    compute_dissipation_normal,
+    func_commit_sample_anchors,
+    func_lookup_anchor,
+    func_mat3_to_sym6,
+    func_sym6_to_mat3,
+)
 from eden.engine.solvers.mochi.data import (
     COLLIDER_TYPE,
+    SOLVE_STATUS,
     MochiContactState,
     MochiHitReadback,
     MochiInfo,
@@ -140,6 +150,8 @@ def kernel_init_mochi_fields(
         mochi_info.geoms.normal_viscous_damping[i_g] = geoms_contact_params[i_g, 6]
         mochi_info.geoms.max_alignment_normals[i_g] = geoms_contact_params[i_g, 7]
         mochi_info.geoms.alignment_smoothing_fraction[i_g] = geoms_contact_params[i_g, 8]
+        mochi_info.geoms.prefer_elasto_plastic_friction[i_g] = geoms_contact_params[i_g, 9] != 0.0
+        mochi_info.geoms.presliding_displacement[i_g] = geoms_contact_params[i_g, 10]
 
     qd.loop_config(serialize=qd.static(rigid_config.para_level < gs.PARA_LEVEL.PARTIAL))
     for i_s in range(n_samples):
@@ -533,6 +545,30 @@ def func_contact_eval_sample(
         c_ndamp = qd.sqrt(mochi_info.geoms.normal_viscous_damping[i_ga] * mochi_info.geoms.normal_viscous_damping[i_gb])
         max_align = mochi_info.geoms.max_alignment_normals[i_gb]
         align_smooth = mochi_info.geoms.alignment_smoothing_fraction[i_gb]
+        use_elasto_plastic = False
+        presliding = gs.qd_float(1e-4)
+        anchor_offset = qd.Vector.zero(gs.qd_float, 3)
+        if qd.static(mochi_config.has_elasto_plastic_friction):
+            use_elasto_plastic = (
+                mu > 0.0
+                and mochi_info.geoms.prefer_elasto_plastic_friction[i_ga]
+                and mochi_info.geoms.prefer_elasto_plastic_friction[i_gb]
+            )
+            if use_elasto_plastic:
+                presliding = qd.sqrt(
+                    mochi_info.geoms.presliding_displacement[i_ga] * mochi_info.geoms.presliding_displacement[i_gb]
+                )
+                if is_static_b:
+                    presliding = mochi_info.geoms.presliding_displacement[i_ga]
+                _, anchor_offset = func_lookup_anchor(
+                    contact_state.anchor_geom,
+                    contact_state.anchor_point,
+                    i_s,
+                    i_gb,
+                    i_b,
+                    pos_geom_start,
+                    mochi_config.max_friction_anchors_per_sample,
+                )
 
         energy, force_geom, dforce_geom, _, e_diss, f_diss_geom = collision_response(
             d,
@@ -549,6 +585,9 @@ def func_contact_eval_sample(
             c_ndamp,
             max_align,
             align_smooth,
+            use_elasto_plastic,
+            presliding,
+            anchor_offset,
             mochi_state.dt_stage[i_b],
             EPS,
             mochi_config,
@@ -1247,3 +1286,244 @@ def kernel_gather_contact_records(
                 out_distance,
                 out_weight,
             )
+
+
+@qd.func
+def func_update_friction_anchors(
+    i_b_env,
+    per_env: qd.template(),
+    envs: qd.Tensor,
+    n_envs: qd.Tensor,
+    dyn_state: DynState,
+    dyn_info: DynInfo,
+    sdf_info: SDFInfo,
+    mochi_info: MochiInfo,
+    mochi_state: MochiState,
+    contact_state: MochiContactState,
+    rigid_config: qd.template(),
+    mochi_config: qd.template(),
+    errno: qd.Tensor,
+):
+    """Advance elasto-plastic contact friction anchors of rigid samples against rigid colliders at the end of a step
+    (SuperDex v1.2.0 ``AdvanceAnchorOffsets`` + ``UpdateFrictionAnchors``). Sleeping links keep their anchors; diverged
+    environments release all anchors.
+    """
+    if qd.static(not mochi_config.has_elasto_plastic_friction):
+        return
+    max_pairs = contact_state.pair_link_a.shape[0]
+    n_samples = contact_state.anchor_geom.shape[0]
+    max_anchors = qd.static(mochi_config.max_friction_anchors_per_sample)
+    EPS = mochi_info.EPS[None]
+
+    qd.loop_config(serialize=qd.static(rigid_config.para_level < gs.PARA_LEVEL.PARTIAL))
+    for i_s, i_slot in qd.ndrange(n_samples, n_envs[None]) if qd.static(not per_env) else qd.ndrange(n_samples, 1):
+        i_b = envs[i_slot] if qd.static(not per_env) else i_b_env
+        contact_state.next_anchor_count[i_s, i_b] = 0
+
+    qd.loop_config(serialize=qd.static(rigid_config.para_level < gs.PARA_LEVEL.PARTIAL))
+    for i_p, i_slot in qd.ndrange(max_pairs, n_envs[None]) if qd.static(not per_env) else qd.ndrange(max_pairs, 1):
+        i_b = envs[i_slot] if qd.static(not per_env) else i_b_env
+        if mochi_state.status[i_b] == SOLVE_STATUS.DIVERGED:
+            continue
+        if i_p >= contact_state.n_pairs[i_b]:
+            continue
+        i_la = contact_state.pair_link_a[i_p, i_b]
+        i_lb = contact_state.pair_link_b[i_p, i_b]
+        i_gb = contact_state.pair_geom_b[i_p, i_b]
+        if not mochi_info.geoms.prefer_elasto_plastic_friction[i_gb]:
+            continue
+        if mochi_info.geoms.friction[i_gb] <= 0.0:
+            continue
+        if qd.static(mochi_config.use_sleeping):  # noqa: SIM102
+            if mochi_state.links_is_asleep[i_la, i_b]:
+                continue
+        pos_a = dyn_state.links.pos[i_la, i_b]
+        quat_a = dyn_state.links.quat[i_la, i_b]
+        pos_g = dyn_state.geoms.pos[i_gb, i_b]
+        quat_g = dyn_state.geoms.quat[i_gb, i_b]
+        thr = mochi_info.geoms.penalty_threshold[i_gb]
+        aabb_pad = qd.max(thr, 0.0)
+        is_static_b = not mochi_info.links.is_dynamic[i_lb]
+        max_align = mochi_info.geoms.max_alignment_normals[i_gb]
+        align_smooth = mochi_info.geoms.alignment_smoothing_fraction[i_gb]
+        contype_b = dyn_info.geoms.contype[i_gb]
+        conaffinity_b = dyn_info.geoms.conaffinity[i_gb]
+
+        i_node = mochi_info.links.tree_start[i_la]
+        i_node_end = mochi_info.links.tree_end[i_la]
+        while i_node < i_node_end:
+            center = gu.qd_transform_by_trans_quat(mochi_info.samples.tree_center[i_node], pos_a, quat_a)
+            center_geom = gu.qd_inv_transform_by_trans_quat(center, pos_g, quat_g)
+            lower = query_collider_lower_bound(
+                i_gb,
+                center_geom,
+                mochi_info.samples.tree_radius[i_node],
+                dyn_info.geoms,
+                mochi_info.geoms,
+                sdf_info,
+                mochi_config,
+            )
+            if lower >= thr:
+                i_node = mochi_info.samples.tree_escape[i_node]
+            else:
+                if mochi_info.samples.tree_is_leaf[i_node] != 0:
+                    i_s_start = mochi_info.samples.tree_first[i_node]
+                    for i_s in range(i_s_start, i_s_start + mochi_info.samples.tree_count[i_node]):
+                        i_ga = mochi_info.samples.geom_idx[i_s]
+                        if not mochi_info.geoms.prefer_elasto_plastic_friction[i_ga]:
+                            continue
+                        if mochi_info.geoms.friction[i_ga] <= 0.0:
+                            continue
+                        contype_a = dyn_info.geoms.contype[i_ga]
+                        conaffinity_a = dyn_info.geoms.conaffinity[i_ga]
+                        if (contype_a & conaffinity_b) == 0 and (contype_b & conaffinity_a) == 0:
+                            continue
+                        pos = gu.qd_transform_by_trans_quat(mochi_info.samples.pos[i_s], pos_a, quat_a)
+                        if mochi_info.geoms.collider_type[i_gb] != COLLIDER_TYPE.PLANE:
+                            if (pos < dyn_state.geoms.aabb_min[i_gb, i_b] - aabb_pad).any():
+                                continue
+                            if (pos > dyn_state.geoms.aabb_max[i_gb, i_b] + aabb_pad).any():
+                                continue
+                        pos_geom = gu.qd_inv_transform_by_trans_quat(pos, pos_g, quat_g)
+                        is_valid, d, grad = query_collider(
+                            i_gb, pos_geom, dyn_info.geoms, mochi_info.geoms, sdf_info, mochi_config
+                        )
+                        if not is_valid or d >= thr:
+                            continue
+                        normal_world = gu.qd_transform_by_quat(mochi_info.samples.normal[i_s], quat_a)
+                        normal_geom = gu.qd_inv_transform_by_quat(normal_world, quat_g)
+                        _, mask, _ = compute_alignment_gate(grad, normal_geom, max_align, align_smooth)
+                        if mask <= 0.0:
+                            continue
+                        has_normal, normal = compute_dissipation_normal(grad, normal_geom, EPS, mochi_config)
+                        if not has_normal:
+                            continue
+                        pos_start = gu.qd_transform_by_trans_quat(
+                            mochi_info.samples.pos[i_s],
+                            mochi_state.links_pos_stage_start[i_la, i_b],
+                            mochi_state.links_quat_stage_start[i_la, i_b],
+                        )
+                        pos_geom_start = gu.qd_inv_transform_by_trans_quat(
+                            pos_start,
+                            mochi_state.geoms_pos_stage_start[i_gb, i_b],
+                            mochi_state.geoms_quat_stage_start[i_gb, i_b],
+                        )
+                        has_anchor, old_offset = func_lookup_anchor(
+                            contact_state.anchor_geom,
+                            contact_state.anchor_point,
+                            i_s,
+                            i_gb,
+                            i_b,
+                            pos_geom_start,
+                            max_anchors,
+                        )
+                        presliding = qd.sqrt(
+                            mochi_info.geoms.presliding_displacement[i_ga]
+                            * mochi_info.geoms.presliding_displacement[i_gb]
+                        )
+                        if is_static_b:
+                            presliding = mochi_info.geoms.presliding_displacement[i_ga]
+                        d_start = d - grad.dot(pos_geom - pos_geom_start)
+                        new_point = pos_geom
+                        if has_anchor or qd.static(mochi_config.implicit_normal_force_for_dissipation) or d_start < thr:
+                            new_point = anchor_radial_return(pos_geom, pos_geom_start, old_offset, normal, presliding)
+                        slot = qd.atomic_add(contact_state.next_anchor_count[i_s, i_b], 1)
+                        if slot < max_anchors:
+                            contact_state.next_anchor_geom[i_s, slot, i_b] = i_gb
+                            contact_state.next_anchor_point[i_s, slot, i_b] = new_point
+                        else:
+                            qd.atomic_or(errno[i_b], MochiErrorCode.OVERFLOW_MOCHI_FRICTION_ANCHORS)
+                i_node = i_node + 1
+
+    qd.loop_config(serialize=qd.static(rigid_config.para_level < gs.PARA_LEVEL.PARTIAL))
+    for i_s, i_slot in qd.ndrange(n_samples, n_envs[None]) if qd.static(not per_env) else qd.ndrange(n_samples, 1):
+        i_b = envs[i_slot] if qd.static(not per_env) else i_b_env
+        is_diverged = mochi_state.status[i_b] == SOLVE_STATUS.DIVERGED
+        i_la = mochi_info.samples.link_idx[i_s]
+        if is_diverged:
+            func_commit_sample_anchors(
+                contact_state.anchor_geom,
+                contact_state.anchor_point,
+                contact_state.next_anchor_count,
+                contact_state.next_anchor_geom,
+                contact_state.next_anchor_point,
+                i_s,
+                i_b,
+                True,
+                max_anchors,
+            )
+        elif mochi_info.links.is_dynamic[i_la]:
+            is_asleep = False
+            if qd.static(mochi_config.use_sleeping):
+                is_asleep = mochi_state.links_is_asleep[i_la, i_b]
+            if not is_asleep:
+                func_commit_sample_anchors(
+                    contact_state.anchor_geom,
+                    contact_state.anchor_point,
+                    contact_state.next_anchor_count,
+                    contact_state.next_anchor_geom,
+                    contact_state.next_anchor_point,
+                    i_s,
+                    i_b,
+                    False,
+                    max_anchors,
+                )
+
+
+@qd.kernel
+def kernel_update_friction_anchors(
+    dyn_state: DynState,
+    dyn_info: DynInfo,
+    sdf_info: SDFInfo,
+    mochi_info: MochiInfo,
+    mochi_state: MochiState,
+    contact_state: MochiContactState,
+    rigid_config: qd.template(),
+    mochi_config: qd.template(),
+    errno: qd.Tensor,
+):
+    func_update_friction_anchors(
+        0,
+        False,
+        mochi_state.all_envs,
+        mochi_state.n_envs_all,
+        dyn_state,
+        dyn_info,
+        sdf_info,
+        mochi_info,
+        mochi_state,
+        contact_state,
+        rigid_config,
+        mochi_config,
+        errno,
+    )
+
+
+@qd.kernel
+def kernel_clear_contact_anchors(
+    envs_idx: qd.types.ndarray(),
+    contact_state: MochiContactState,
+    soft_state: MochiSoftState,
+    rigid_config: qd.template(),
+    mochi_config: qd.template(),
+):
+    """Clear elasto-plastic contact friction anchors of the given environments (after external pose resets)."""
+    if qd.static(not mochi_config.has_elasto_plastic_friction):
+        return
+    max_anchors = qd.static(mochi_config.max_friction_anchors_per_sample)
+    zero_pt = qd.Vector.zero(gs.qd_float, 3)
+    n_samples = contact_state.anchor_geom.shape[0]
+    qd.loop_config(serialize=qd.static(rigid_config.para_level < gs.PARA_LEVEL.PARTIAL))
+    for i_s, i_b_ in qd.ndrange(n_samples, envs_idx.shape[0]):
+        i_b = envs_idx[i_b_]
+        for k in qd.static(range(max_anchors)):
+            contact_state.anchor_geom[i_s, k, i_b] = -1
+            contact_state.anchor_point[i_s, k, i_b] = zero_pt
+    if qd.static(mochi_config.has_soft):
+        n_soft_samples = soft_state.anchor_geom.shape[0]
+        qd.loop_config(serialize=qd.static(rigid_config.para_level < gs.PARA_LEVEL.PARTIAL))
+        for i_s, i_b_ in qd.ndrange(n_soft_samples, envs_idx.shape[0]):
+            i_b = envs_idx[i_b_]
+            for k in qd.static(range(max_anchors)):
+                soft_state.anchor_geom[i_s, k, i_b] = -1
+                soft_state.anchor_point[i_s, k, i_b] = zero_pt

@@ -357,10 +357,11 @@ set. `env.mochi_solver` returns it, and raises if no entity of the scene takes a
 - **Rasterizer or Nyx only.** The solver refuses a scene whose renderer is the ray tracer or the batch renderer. Use
   the rasterizer, or render through a Nyx camera (`examples/recipes/mochi/_nyx.py` is the bridge). See
   [Sensors and rendering](sensors-and-rendering.md).
-- **Options refused at validation.** A `MochiRigidMaterialOptions` entity rejects `default_dofs_frictionloss`,
-  `default_dofs_force_limits` and the constraint-solver (sol params) fields, since the solver clamps no drive force,
-  models no joint friction loss and has no constraint solver. Support-surface fields, `visualize_contact=True`,
-  `GroupedEntityOptions` and `TerrainOptions` are refused with a Mochi material too.
+- **Options refused at validation.** A `MochiRigidMaterialOptions` entity rejects `default_dofs_force_limits` and the
+  constraint-solver (sol params) fields, since the solver clamps no drive force and has no constraint solver.
+  (`default_dofs_frictionloss` is supported on revolute, prismatic, and spherical joints via elasto-plastic dry joint
+  friction; nonzero friction on free joints or non-isotropic spherical friction is rejected.) Support-surface fields,
+  `visualize_contact=True`, `GroupedEntityOptions` and `TerrainOptions` are refused with a Mochi material too.
 - **Per-env DOF properties** are `MochiOptions.batch_dofs_info` (default `False`), not `EnvOptions.batch_dofs_info`,
   which configures the rigid solver only.
 
@@ -376,9 +377,11 @@ set. `env.mochi_solver` returns it, and raises if no entity of the scene takes a
 All four share the contact fields of `MochiMaterialOptions`: `friction` (default `0.5`, combined per pair as the
 geometric mean), `penalty_coefficient` (`1e9` Pa/m), `penalty_smoothing_half_distance` (`5e-3` m),
 `penalty_threshold` (`1e-3` m; negative values delay activation to penetration), `friction_falloff_vel`,
-`viscous_friction`, `normal_viscous_damping` (the restitution knob), `max_alignment_normals`,
-`alignment_smoothing_fraction` (default `0.1`, smoothstep transition width around `max_alignment_normals`),
-`has_gravity` and `contact_layer`. `MochiRigidMaterialOptions` enables non-adjacent articulated self-contact by
+`prefer_elasto_plastic_friction` (default `False`; enables stateful per-contact stick-slip anchor friction against
+rigid/articulated colliders to eliminate static creep), `presliding_displacement` (`1e-4` m; elastic presliding
+radius when elasto-plastic contact friction is active), `viscous_friction`, `normal_viscous_damping` (the restitution
+knob), `max_alignment_normals`, `alignment_smoothing_fraction` (default `0.1`, smoothstep transition width around
+`max_alignment_normals`), `has_gravity` and `contact_layer`. `MochiRigidMaterialOptions` enables non-adjacent articulated self-contact by
 default (`self_contact=True`, excluding adjacent, fixed-joint/shapeless-bridged, equality-joined and MJCF-excluded link
 pairs); `MochiShellMaterialOptions` adds `membrane_collapse_barrier_scale` (`1e-3`) and
 `membrane_strain_stiffening_scale` (`0.0`); `MochiRodMaterialOptions` adds `axial_collapse_barrier_scale` (`1e-3`).
@@ -400,7 +403,9 @@ disable the relative check), the line search (`linesearch_type`: `"residual_norm
 `"wolfe_strong"`, or `"none"`; `linesearch_wolfe1`, `linesearch_wolfe2`, `n_linesearch_iterations`), the linear solver
 (`linear_solver`: `"auto"`, `"ldlt"` or `"pcg"`; `pcg_stopping_norm`: `"preconditioned_residual"` or
 `"residual_per_actor_weighted"`), the time integrator
-(`integrator`: `"backward_euler"` or `"bdf2"`), friction regularization, contact quadrature
+(`integrator`: `"backward_euler"` or `"bdf2"`), friction regularization (`max_friction_anchors_per_sample`, default 4,
+for elasto-plastic contact anchors; `joint_friction_presliding_displacement`, default `1e-4` m/rad, for elasto-plastic
+dry joint friction via `default_dofs_frictionloss` / `set_dofs_frictionloss`), contact quadrature
 (`boundary_element_type`), soft joint limits (`joint_limit_stiffness`, default `1e4`), body sleeping
 (`use_sleeping`), divergence handling (`explosion_control`, default `True`) and the step kernel (`step_kernel`). The
 [API reference](../api/options/envs.md) documents every field. With `explosion_control`, a substep whose residual

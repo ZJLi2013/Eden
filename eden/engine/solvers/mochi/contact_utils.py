@@ -86,6 +86,109 @@ def penalty_force_norm(d, mask, k, thr, h):
 
 
 @qd.func
+def compute_alignment_gate(grad, n_colliding, max_align, align_smooth):
+    """Smooth normal-alignment gate weight in [0, 1] and upper cutoff for dissipation fading."""
+    align = grad.dot(n_colliding)
+    mask = gs.qd_float(1.0) if align <= max_align else gs.qd_float(0.0)
+    cutoff = max_align
+    if align_smooth > 0.0 and max_align > -1.0:
+        width = align_smooth * (max_align + 1.0)
+        x = qd.min(qd.max((max_align - align) / width + 0.5, 0.0), 1.0)
+        mask = x * x * (3.0 - 2.0 * x)
+        cutoff = max_align + 0.5 * width
+    return align, mask, cutoff
+
+
+@qd.func
+def compute_dissipation_normal(grad, n_colliding, eps, mochi_config: qd.template()):
+    """Unit normal defining the friction tangent plane and normal damping direction, plus whether one is defined."""
+    primary, fallback = grad, -n_colliding
+    if qd.static(not mochi_config.friction_with_collider_normal):
+        primary, fallback = -n_colliding, grad
+    norm_thresh = 100.0 * eps
+    length = primary.norm()
+    if length < norm_thresh:
+        primary = fallback
+        length = primary.norm()
+    has_normal = length >= norm_thresh
+    normal = qd.Vector.zero(gs.qd_float, 3)
+    if has_normal:
+        normal = primary / length
+    return has_normal, normal
+
+
+@qd.func
+def anchor_radial_return(pos_geom, pos_geom_start, old_anchor_offset, normal, presliding_disp):
+    """Advance an elasto-plastic contact friction anchor by radial return on its tangential displacement from the
+    anchor, projecting the returned offset onto the contact tangent plane through ``pos_geom`` so normal motion
+    cannot accumulate and leak into tangential slip on curved colliders.
+    """
+    w = (pos_geom - pos_geom_start) + old_anchor_offset
+    slip_t = w - w.dot(normal) * normal
+    slip_t_norm = slip_t.norm()
+    scale = presliding_disp / qd.max(slip_t_norm, presliding_disp)
+    new_offset = scale * slip_t
+    return pos_geom - new_offset
+
+
+@qd.func
+def func_lookup_anchor(
+    anchor_geom: qd.Tensor,
+    anchor_point: qd.Tensor,
+    i_s,
+    i_gb,
+    i_b,
+    pos_geom_start,
+    max_anchors: qd.template(),
+):
+    """Look up whether sample ``i_s`` holds an anchor on rigid collider ``i_gb`` and its stage-start offset
+    ``pos_geom_start - anchor_point`` (zero when absent).
+    """
+    found = False
+    offset = qd.Vector.zero(gs.qd_float, 3)
+    for k in qd.static(range(max_anchors)):
+        if anchor_geom[i_s, k, i_b] == i_gb:
+            found = True
+            offset = pos_geom_start - anchor_point[i_s, k, i_b]
+    return found, offset
+
+
+@qd.func
+def func_commit_sample_anchors(
+    anchor_geom: qd.Tensor,
+    anchor_point: qd.Tensor,
+    next_count: qd.Tensor,
+    next_geom: qd.Tensor,
+    next_point: qd.Tensor,
+    i_s,
+    i_b,
+    clear_only,
+    max_anchors: qd.template(),
+):
+    """Copy a sample's next-step anchors into its active anchor slots, sorted ascending by collider geom index so the
+    layout is bit-exact deterministic across threads and backends, and clear unused slots to ``-1``.
+    """
+    count = 0 if clear_only else qd.min(next_count[i_s, i_b], max_anchors)
+    zero_pt = qd.Vector.zero(gs.qd_float, 3)
+    for k in qd.static(range(max_anchors)):
+        if k < count:
+            anchor_geom[i_s, k, i_b] = next_geom[i_s, k, i_b]
+            anchor_point[i_s, k, i_b] = next_point[i_s, k, i_b]
+        else:
+            anchor_geom[i_s, k, i_b] = -1
+            anchor_point[i_s, k, i_b] = zero_pt
+    for i in qd.static(range(max_anchors)):
+        for j in qd.static(range(i + 1, max_anchors)):
+            if j < count and anchor_geom[i_s, j, i_b] < anchor_geom[i_s, i, i_b]:
+                tmp_g = anchor_geom[i_s, i, i_b]
+                anchor_geom[i_s, i, i_b] = anchor_geom[i_s, j, i_b]
+                anchor_geom[i_s, j, i_b] = tmp_g
+                tmp_p = anchor_point[i_s, i, i_b]
+                anchor_point[i_s, i, i_b] = anchor_point[i_s, j, i_b]
+                anchor_point[i_s, j, i_b] = tmp_p
+
+
+@qd.func
 def collision_response(
     d,
     grad,
@@ -101,31 +204,27 @@ def collision_response(
     c_ndamp,
     max_align,
     align_smooth,
+    use_elasto_plastic,
+    presliding_disp,
+    anchor_offset,
     dt_stage,
     eps,
     mochi_config: qd.template(),
 ):
     """Contact response of one sample at signed distance d with distance gradient grad (collider frame), outward
     colliding normal n_colliding (collider frame), stage displacement p_rel and stage-start signed distance
-    d_stage_start.
+    d_stage_start. When ``use_elasto_plastic`` is true, Coulomb friction acts on the tangential displacement from the
+    contact's anchor (``p_rel + anchor_offset``) with width ``presliding_disp`` instead of velocity regularization.
 
     Returns the energy per unit area, the force per unit area on the sample and its derivative with respect to the
-    sample position (a symmetric negative semi-definite matrix), and the normal force magnitude driving dissipation.
-    The derivative drops the curvature of the distance field and the dependency of the dissipation on the normal
-    force, which is what keeps it negative semi-definite without projection.
+    sample position (a symmetric negative semi-definite matrix), the normal force magnitude driving dissipation, and
+    the dissipative energy and force contributions for merit-based line search work.
     """
     # Contacts whose distance gradient and colliding normal point the same way would pull the bodies together (a
     # sample embedded past the far side of a thin collider), so they are disabled over a smoothstep band centered at
     # max_align of width align_smooth * (max_align + 1) (abrupt when align_smooth == 0 or max_align == -1), and
     # dissipation fades linearly to zero at the top of that band.
-    align = grad.dot(n_colliding)
-    mask = gs.qd_float(1.0) if align <= max_align else gs.qd_float(0.0)
-    cutoff = max_align
-    if align_smooth > 0.0 and max_align > -1.0:
-        width = align_smooth * (max_align + 1.0)
-        x = qd.min(qd.max((max_align - align) / width + 0.5, 0.0), 1.0)
-        mask = x * x * (3.0 - 2.0 * x)
-        cutoff = max_align + 0.5 * width
+    align, mask, cutoff = compute_alignment_gate(grad, n_colliding, max_align, align_smooth)
     fade = gs.qd_float(1.0)
     if qd.static(mochi_config.fade_friction):  # noqa: SIM102
         if max_align > -1.0:
@@ -150,18 +249,8 @@ def collision_response(
     e_diss = gs.qd_float(0.0)
     f_diss = qd.Vector.zero(gs.qd_float, 3)
     if has_dissipation and f_n > 0.0:
-        # A collapsed sample or a flat distance field can leave the preferred normal undefined.
-        primary, fallback = grad, -n_colliding
-        if qd.static(not mochi_config.friction_with_collider_normal):
-            primary, fallback = -n_colliding, grad
-        norm_thresh = 100.0 * eps
-        length = primary.norm()
-        if length < norm_thresh:
-            primary = fallback
-            length = primary.norm()
-        if length >= norm_thresh:
-            normal = primary / length
-        else:
+        has_normal, normal = compute_dissipation_normal(grad, n_colliding, eps, mochi_config)
+        if not has_normal:
             # Without a contact plane even pure normal motion would count as slip.
             f_n = gs.qd_float(0.0)
 
@@ -178,22 +267,29 @@ def collision_response(
         energy_factor = gs.qd_float(0.0)
 
         if mu > 0.0:
+            slip_t = p_rel_t
             falloff = falloff_vel * dt_stage
+            if qd.static(mochi_config.has_elasto_plastic_friction):  # noqa: SIM102
+                if use_elasto_plastic:
+                    anchor_offset_t = anchor_offset - anchor_offset.dot(normal) * normal
+                    slip_t = p_rel_t + anchor_offset_t
+                    falloff = presliding_disp
+            slip_t_norm = slip_t.norm()
             smoother = gs.qd_float(0.0)
             ddsmoother = gs.qd_float(0.0)
             dsmoother_x = gs.qd_float(0.0)
             if qd.static(mochi_config.friction_model == FRICTION_MODEL.CINF):
-                smoother, _, ddsmoother, dsmoother_x = cinf_regularized(p_rel_t_norm, falloff, eps)
+                smoother, _, ddsmoother, dsmoother_x = cinf_regularized(slip_t_norm, falloff, eps)
             else:
-                smoother, _, ddsmoother, dsmoother_x = ipc_step_c1(p_rel_t_norm, falloff)
+                smoother, _, ddsmoother, dsmoother_x = ipc_step_c1(slip_t_norm, falloff)
             energy_factor += mu * smoother
             tmp = mu * f_n * dsmoother_x
-            f_diss -= tmp * p_rel_t
+            f_diss -= tmp * slip_t
             eig_p = -tmp
             if qd.static(not mochi_config.use_fitted_friction_hessian):  # noqa: SIM102
-                if p_rel_t_norm > 1e-11:
+                if slip_t_norm > 1e-11:
                     eig_t = -mu * f_n * ddsmoother
-                    tangent = p_rel_t / p_rel_t_norm
+                    tangent = slip_t / slip_t_norm
                     eig_delta_t = eig_t - eig_p
 
         if c_visc > 0.0:

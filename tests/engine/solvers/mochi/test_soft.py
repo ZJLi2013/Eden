@@ -260,6 +260,7 @@ def test_soft_hessian_finite_difference(show_viewer):
         solver.eq_state,
         solver.rigid_config,
         solver.mochi_config.has_equalities,
+        solver.mochi_config.has_spherical_joints,
     )
     kernel_soft_condense_dense(
         solver.dyn_state,
@@ -394,6 +395,7 @@ def test_soft_soft_hessian_finite_difference(show_viewer):
         solver.eq_state,
         solver.rigid_config,
         solver.mochi_config.has_equalities,
+        solver.mochi_config.has_spherical_joints,
     )
     kernel_soft_condense_dense(
         solver.dyn_state,

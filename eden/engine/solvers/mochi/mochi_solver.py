@@ -26,6 +26,7 @@ from genesis.engine.solvers.rigid.abd.accessor import (
     kernel_control_dofs_velocity,
     kernel_set_dofs_armature,
     kernel_set_dofs_damping,
+    kernel_set_dofs_frictionloss,
     kernel_set_dofs_kp,
     kernel_set_dofs_kv,
     kernel_set_dofs_limit,
@@ -67,6 +68,7 @@ from eden.engine.solvers.mochi.contact import (
     TRIANGLE_QUADRATURES,
     build_geom_samples,
     kernel_broadphase_pairs,
+    kernel_clear_contact_anchors,
     kernel_conservative_bounds,
     kernel_contact_eval,
     kernel_count_contact_records,
@@ -74,6 +76,7 @@ from eden.engine.solvers.mochi.contact import (
     kernel_init_mochi_fields,
     kernel_pairs_to_blocks,
     kernel_set_links_pair_enabled,
+    kernel_update_friction_anchors,
     kernel_zero_assembly,
 )
 from eden.engine.solvers.mochi.data import (
@@ -107,6 +110,7 @@ from eden.engine.solvers.mochi.equalities import (
 )
 from eden.engine.solvers.mochi.error_codes import MochiErrorCode
 from eden.engine.solvers.mochi.integration import (
+    kernel_clear_joint_anchors,
     kernel_post_stage,
     kernel_reset_history,
     kernel_step_start,
@@ -195,6 +199,7 @@ from eden.engine.solvers.mochi.soft import (
     kernel_soft_step_start,
     kernel_soft_store_ls_ref,
     kernel_soft_update_conv_weights,
+    kernel_soft_update_friction_anchors,
     kernel_soft_zero_assembly,
     kernel_tet_tree_refit,
 )
@@ -361,6 +366,7 @@ class MochiSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
         # Environments whose kinematic state was changed from outside the solver; their multistep history is rebuilt
         # at the start of the next step. Allocated at build, once the batch size is known.
         self._external_state_dirty_mask = None
+        self._external_geometry_dirty_mask = None
         self._external_state_subscriber = Subscriber(
             frozenset({StateChange.GEOMETRY, StateChange.DYNAMICS}), callback=self._on_external_state_change
         )
@@ -548,12 +554,20 @@ class MochiSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
         super().build(n_envs)
         self._init_default_armature()
         self._external_state_dirty_mask = np.zeros((self.n_envs_,), dtype=bool)
+        self._external_geometry_dirty_mask = np.zeros((self.n_envs_,), dtype=bool)
         # Which of the two linear arms have environments to solve; refreshed at every substep by _select_linear_arms.
         self._has_dense_envs = False
         self._has_pcg_envs = False
 
         if not self.is_active:
             return
+
+        self._has_elasto_plastic_friction = any(
+            entity.material.prefer_elasto_plastic_friction for entity in (*self._entities, *self._soft_entities)
+        )
+        self._has_spherical_joints = any(joint.type == gs.JOINT_TYPE.SPHERICAL for joint in self.joints)
+        if self.n_dofs > 0:
+            self._validate_dofs_frictionloss(qd_to_numpy(self.dyn_info.dofs.frictionloss))
 
         self.n_soft_entities_ = max(1, self.n_soft_entities)
         self.n_soft_verts_ = max(1, self.n_soft_verts)
@@ -591,6 +605,11 @@ class MochiSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
                     "'max_soft_hits_per_sample', 'max_deformable_collider_hits_per_query' or "
                     "'max_point_cloud_hits_per_query' (see `get_contact_capacity_usage()`). With "
                     "record_contacts=True the rigid contact record (2 slots per sample, not configurable) can fill too."
+                ),
+                MochiErrorCode.OVERFLOW_MOCHI_FRICTION_ANCHORS: lambda: (
+                    f"Exceeding max number of simultaneous rigid collider friction anchors per sample "
+                    f"({self._options.max_friction_anchors_per_sample}). Please increase "
+                    "MochiOptions.max_friction_anchors_per_sample."
                 ),
                 MochiErrorCode.MOCHI_DIVERGED: lambda: (
                     "MochiSolver diverged: the residual of the implicit solve blew up. Reduce the time step or the "
@@ -874,11 +893,13 @@ class MochiSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
                     geom.entity.material.normal_viscous_damping,
                     geom.entity.material.max_alignment_normals,
                     geom.entity.material.alignment_smoothing_fraction,
+                    float(geom.entity.material.prefer_elasto_plastic_friction),
+                    geom.entity.material.presliding_displacement,
                 )
                 for geom in geoms
             ],
             dtype=gs.np_float,
-        ).reshape((-1, 9))
+        ).reshape((-1, 11))
 
         # Contact samples of every collision geom that is not an unbounded plane, gathered per link.
         samples_pos, samples_normal, samples_weight, samples_link_idx, samples_geom_idx = [], [], [], [], []
@@ -1012,6 +1033,9 @@ class MochiSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
             has_soft_colliders=self._has_soft_colliders,
             tet_tree_levels=self.n_tet_levels,
             use_sleeping=options.use_sleeping,
+            has_elasto_plastic_friction=self._has_elasto_plastic_friction,
+            max_friction_anchors_per_sample=options.max_friction_anchors_per_sample,
+            has_spherical_joints=self._has_spherical_joints,
             has_equalities=len(self._equalities) > 0,
             has_attachments=self.n_attachments > 0,
         )
@@ -1019,7 +1043,12 @@ class MochiSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
         self._build_gravity(self.mochi_info.gravity)
         self.mochi_state = get_mochi_state(self, self._max_pairs, has_dense)
         self.mochi_state.all_envs.from_numpy(np.arange(self.n_envs_, dtype=gs.np_int))
+        self.mochi_state.joint_anchors_valid.fill(False)
+        self.mochi_state.qpos_joint_anchor.fill(0.0)
         self.contact_state = get_mochi_contact_state(self, self._max_pairs)
+        if self._has_elasto_plastic_friction:
+            self.contact_state.anchor_geom.fill(-1)
+            self.contact_state.anchor_point.fill(0.0)
         self.eq_info = get_mochi_equalities_info(self._equalities)
         self.eq_state = get_mochi_equalities_state(self, len(self._equalities))
 
@@ -1167,6 +1196,8 @@ class MochiSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
                         *self._shell_material_params(entity),
                         *self._rod_material_params(entity),
                         *self._self_contact_params(entity),
+                        float(entity.material.prefer_elasto_plastic_friction),
+                        entity.material.presliding_displacement,
                     ]
                     for entity, grid, sdf_start in zip(entities, sdf_grids, sdf_starts)
                 ],
@@ -1288,6 +1319,9 @@ class MochiSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
             self.soft_state,
             self.rigid_config,
         )
+        if self.has_soft and self._has_elasto_plastic_friction:
+            self.soft_state.anchor_geom.fill(-1)
+            self.soft_state.anchor_point.fill(0.0)
         # A sample only queries the colliders it can hit: the tetrahedra of other entities, and, for point-cloud
         # entities only, the spheres of other point-cloud entities or of its own body under self-contact (mochi's
         # rule: point-cloud colliders only collide with each other, never with rigid bodies or solids).
@@ -1963,7 +1997,10 @@ class MochiSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
             )
 
     def _on_external_state_change(self, change, envs_idx=None):
-        self._mark_external_state_dirty(self._sim.sanitize_envs_idx(envs_idx))
+        envs = self._sim.sanitize_envs_idx(envs_idx)
+        self._mark_external_state_dirty(envs)
+        if change == StateChange.GEOMETRY:
+            self._external_geometry_dirty_mask[tensor_to_array(envs)] = True
 
     def _mark_external_state_dirty(self, envs_idx):
         """Record the environments whose state was set from outside the solver, from an already sanitized index."""
@@ -1989,6 +2026,18 @@ class MochiSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
             )
             self._wake_nodes(self._nodes_idx, self._nodes_idx, envs_idx)
             self._external_state_dirty_mask[:] = False
+        if self._external_geometry_dirty_mask.any():
+            geom_envs_idx = (
+                self._envs_idx
+                if self._external_geometry_dirty_mask.all()
+                else self._sim.sanitize_envs_idx(np.nonzero(self._external_geometry_dirty_mask)[0])
+            )
+            kernel_clear_joint_anchors(geom_envs_idx, self.mochi_state, self.rigid_config)
+            if self._has_elasto_plastic_friction:
+                kernel_clear_contact_anchors(
+                    geom_envs_idx, self.contact_state, self.soft_state, self.rigid_config, self.mochi_config
+                )
+            self._external_geometry_dirty_mask[:] = False
 
     def _wake_nodes(self, idx, idx_node, envs_idx):
         """Wake the island nodes of the items `idx` (mapped to nodes by `idx_node`) in the given environments."""
@@ -2195,6 +2244,32 @@ class MochiSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
         self._finish_stage()
 
     def _finish_stage(self, *, soft_post_stage: bool = True):
+        if self._has_elasto_plastic_friction:
+            kernel_update_friction_anchors(
+                self.dyn_state,
+                self.dyn_info,
+                self.sdf_info,
+                self.mochi_info,
+                self.mochi_state,
+                self.contact_state,
+                self.rigid_config,
+                self.mochi_config,
+                self._errno,
+            )
+            if self.has_soft:
+                kernel_soft_update_friction_anchors(
+                    self.dyn_state,
+                    self.dyn_info,
+                    self.sdf_info,
+                    self.mochi_info,
+                    self.mochi_state,
+                    self.soft_info,
+                    self.soft_state,
+                    self.rigid_config,
+                    self.mochi_config,
+                    self._max_samples_per_soft_entity,
+                    self._errno,
+                )
         kernel_post_stage(
             self.dyn_state,
             self.dyn_info,
@@ -2356,6 +2431,7 @@ class MochiSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
             self.mochi_info,
             self.mochi_state,
             self.rigid_config,
+            self.mochi_config,
             assem_obj,
             assem_res,
             assem_dres,
@@ -2523,6 +2599,7 @@ class MochiSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
                 self.eq_state,
                 self.rigid_config,
                 self.mochi_config.has_equalities,
+                self.mochi_config.has_spherical_joints,
             )
             if self.has_soft:
                 kernel_soft_condense_dense(
@@ -2780,6 +2857,11 @@ class MochiSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
             if getattr(self, name, None) is not None:
                 yield from iter_data(self, name, DataKind.SCRATCH)
 
+    def save_checkpoint(self, *, boundary_only: bool = False) -> SolverCheckpoint:
+        if self.is_active:
+            self._sync_external_state()
+        return super().save_checkpoint(boundary_only=boundary_only)
+
     def set_state(self, state: SolverCheckpoint, envs_idx=None) -> None:
         """Restore the state `get_state` returned, in the given environments (all of them if None).
 
@@ -2812,6 +2894,7 @@ class MochiSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
             if grid.maps is not None:
                 grid.maps.pending = None
         self._external_state_dirty_mask[tensor_to_array(envs_idx)] = False
+        self._external_geometry_dirty_mask[tensor_to_array(envs_idx)] = False
         self._is_contacts_recorded = False
 
     def set_qpos(self, qpos, qs_idx=None, envs_idx=None):
@@ -3099,6 +3182,8 @@ class MochiSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
             kernel_set_dofs_armature(dofs_idx, envs_idx_, *tensor_list, self.dyn_info, self.rigid_config)
         elif name == "damping":
             kernel_set_dofs_damping(dofs_idx, envs_idx_, *tensor_list, self.dyn_info, self.rigid_config)
+        elif name == "frictionloss":
+            kernel_set_dofs_frictionloss(dofs_idx, envs_idx_, *tensor_list, self.dyn_info, self.rigid_config)
         elif name == "limit":
             kernel_set_dofs_limit(dofs_idx, envs_idx_, *tensor_list, self.dyn_info, self.rigid_config)
         else:
@@ -3234,11 +3319,56 @@ class MochiSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
             "range, so a new range would silently have no effect."
         )
 
+    def _validate_dofs_frictionloss(self, values: np.ndarray) -> None:
+        """Validate per-DOF dry frictionloss values: finite, non-negative, zero on FREE joints, isotropic on SPHERICAL."""
+        arr = np.asarray(values, dtype=np.float64)
+        if not np.all(np.isfinite(arr)):
+            gs.raise_exception("Joint `frictionloss` must be finite (got NaN or Inf).")
+        if np.any(arr < 0.0):
+            gs.raise_exception(f"Joint `frictionloss` must be non-negative (got minimum {float(arr.min()):.6g}).")
+        # Normalize shape to (n_dofs, n_cols) so both batched (n_dofs, n_envs) and unbatched (n_dofs,) work uniformly.
+        mat = arr[:, None] if arr.ndim == 1 else arr
+        for joint in self.joints:
+            if joint.type == gs.JOINT_TYPE.FREE:
+                block = mat[joint.dof_start : joint.dof_end]
+                if np.any(block != 0.0):
+                    gs.raise_exception(
+                        f"Nonzero joint `frictionloss` is not supported on FREE joint '{joint.name}' "
+                        f"(DOFs {joint.dof_start}..{joint.dof_end - 1}); set frictionloss to 0.0 on free joints."
+                    )
+            elif joint.type == gs.JOINT_TYPE.SPHERICAL:
+                block = mat[joint.dof_start : joint.dof_end]
+                if block.shape[0] == 3 and not np.allclose(block, block[0:1], rtol=0.0, atol=1e-12):
+                    gs.raise_exception(
+                        f"SPHERICAL joint '{joint.name}' requires equal `frictionloss` across all 3 rotational DOFs "
+                        f"(DOFs {joint.dof_start}..{joint.dof_end - 1}); Mochi models spherical joint dry friction "
+                        f"isotropically."
+                    )
+
     def set_dofs_frictionloss(self, frictionloss, dofs_idx=None, envs_idx=None):
-        gs.raise_exception(
-            "`set_dofs_frictionloss` is not supported by the MochiSolver: joint friction loss is not modeled, so a "
-            "new value would silently have no effect. Use joint damping instead."
+        tensor, dofs_idx_s, envs_idx_s = self._sanitize_io_variables(
+            frictionloss,
+            dofs_idx,
+            self.n_dofs,
+            "dofs_idx",
+            envs_idx,
+            is_batched=self._options.batch_dofs_info,
+            skip_allocation=True,
         )
+        if self.n_envs == 0 and self._options.batch_dofs_info:
+            tensor = tensor[None]
+        merged = qd_to_numpy(self.dyn_info.dofs.frictionloss, copy=True)
+        dofs_np = tensor_to_array(dofs_idx_s).reshape((-1,))
+        vals_np = tensor_to_array(tensor)
+        valid_d = dofs_np >= 0
+        if self._options.batch_dofs_info:
+            envs_np = tensor_to_array(envs_idx_s).reshape((-1,))
+            valid_e = envs_np >= 0
+            merged[np.ix_(dofs_np[valid_d], envs_np[valid_e])] = vals_np[np.ix_(valid_e, valid_d)].T
+        else:
+            merged[dofs_np[valid_d]] = vals_np.reshape((-1,))[valid_d]
+        self._validate_dofs_frictionloss(merged)
+        self._set_dofs_info([frictionloss], dofs_idx, "frictionloss", envs_idx)
 
     def set_dofs_act_gain(self, act_gain, dofs_idx=None, envs_idx=None):
         gs.raise_exception("`set_dofs_act_gain` is not supported by the MochiSolver: use `set_dofs_kp`.")
@@ -3300,7 +3430,13 @@ class MochiSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
                 continue
             values = np.asarray(value)
             for item in values.flat:
-                mochi_materials.Rigid.model_validate({name: item})
+                mochi_materials.Rigid.model_validate({name: item.item() if hasattr(item, "item") else item})
+            if name == "prefer_elasto_plastic_friction" and np.any(values) and not self._has_elasto_plastic_friction:
+                gs.raise_exception(
+                    "Cannot enable `prefer_elasto_plastic_friction=True` after build when no entity enabled it at "
+                    "build time (anchor buffers are allocated at build). Set `prefer_elasto_plastic_friction=True` on "
+                    "at least one material before `scene.build()`."
+                )
             updates[name] = np.broadcast_to(values, geoms_idx.shape)
         for name, value in updates.items():
             field = getattr(self.mochi_info.geoms, name)
@@ -3559,6 +3695,7 @@ class MochiSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
         envs_idx, pos = self._soft_values_of_entity(entity, pos, envs_idx)
         kernel_soft_set_vertices_positions(envs_idx, entity.v_start, pos, self.soft_state, self.rigid_config)
         self._mark_external_state_dirty(envs_idx)
+        self._external_geometry_dirty_mask[tensor_to_array(envs_idx)] = True
         # Setting the configuration of a deformable body clears the error of its environments, as `set_qpos` does.
         self.clear_errno(envs_idx)
         self._is_contacts_recorded = False
@@ -3624,21 +3761,23 @@ class MochiSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
             "normal_viscous_damping",
             "max_alignment_normals",
             "alignment_smoothing_fraction",
+            "prefer_elasto_plastic_friction",
+            "presliding_displacement",
         )
-        updates = {}
-        values = []
-        for key in keys:
-            value = params.get(key)
-            if value is None:
-                value = getattr(material, key)
-            else:
-                updates[key] = value
-            values.append(float(value))
+        updates = {key: params[key] for key in keys if params.get(key) is not None}
+        updated_material = material
         if updates:
-            # Materials are frozen in Genesis 1.5.1 (#3859): validate an updated copy and rebind the entity's spec.
+            # Materials are frozen in Genesis 1.5.1 (#3859): validate an updated copy before mutating state.
             updated_material = type(material).model_validate({**material.model_dump(), **updates})
+            if updated_material.prefer_elasto_plastic_friction and not self._has_elasto_plastic_friction:
+                gs.raise_exception(
+                    "Cannot enable `prefer_elasto_plastic_friction=True` after build when no entity enabled it at "
+                    "build time (anchor buffers are allocated at build). Set `prefer_elasto_plastic_friction=True` on "
+                    "at least one material before `scene.build()`."
+                )
             entity._spec = entity._spec._held_copy(update={"material": updated_material})
             entity._desc.spec = entity._spec
+        values = [float(getattr(updated_material, key)) for key in keys]
         kernel_soft_set_entity_contact_params(
             entity.idx_in_solver, self._pc_hash_cell, np.array(values, dtype=gs.np_float), self.soft_info
         )

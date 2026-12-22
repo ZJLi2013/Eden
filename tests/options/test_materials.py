@@ -233,7 +233,6 @@ def test_mochi_soft_material_rejects_dof_fields():
 @pytest.mark.parametrize(
     "kwargs",
     [
-        {"default_dofs_frictionloss": {"joint1": 0.1}},
         {"default_dofs_force_limits": {"joint1": 10.0}},
         {"default_geoms_sol_params": {".*": (0.02, 1.0, 0.9, 0.95, 0.001, 0.5, 2.0)}},
     ],
@@ -241,6 +240,15 @@ def test_mochi_soft_material_rejects_dof_fields():
 def test_mochi_rigid_rejects_fields_the_solver_never_reads(kwargs):
     with pytest.raises(ValueError, match="MochiSolver"):
         EntityOptions(file="panda.xml", material=MochiRigidMaterialOptions(), **kwargs)
+
+
+def test_mochi_rigid_accepts_default_dofs_frictionloss():
+    opts = EntityOptions(
+        file="panda.xml",
+        material=MochiRigidMaterialOptions(),
+        default_dofs_frictionloss={"joint1": 0.1},
+    )
+    assert opts.default_dofs_frictionloss == {"joint1": 0.1}
 
 
 def test_mochi_rigid_rejects_support_surface():

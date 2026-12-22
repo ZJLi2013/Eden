@@ -12,4 +12,5 @@ class MochiErrorCode(ERROR_CODE):
 
     OVERFLOW_MOCHI_CONTACT_PAIRS = auto()
     OVERFLOW_MOCHI_CONTACTS = auto()
+    OVERFLOW_MOCHI_FRICTION_ANCHORS = auto()
     MOCHI_DIVERGED = auto()

@@ -619,7 +619,12 @@ class MochiMaterialOptions(MaterialOptions):
     """Signed distance (m) at which contact pressure starts to build; positive values form a contact skin above
     the surface. Taken from the collider side of a pair."""
     friction_falloff_vel: float = 1e-2
-    """Sliding speed (m/s) below which Coulomb friction is regularized."""
+    """Sliding speed (m/s) below which velocity-regularized Coulomb friction is regularized."""
+    prefer_elasto_plastic_friction: bool = False
+    """Prefer elasto-plastic Coulomb friction (zero resting creep) against rigid colliders; active when both bodies
+    of a contact pair prefer it."""
+    presliding_displacement: float = 1e-4
+    """Presliding displacement (m) of elasto-plastic Coulomb friction."""
     viscous_friction: float = 0.0
     """Tangential viscous friction coefficient (s/m)."""
     normal_viscous_damping: float = 0.0
@@ -653,8 +658,8 @@ class MochiRigidMaterialOptions(MochiMaterialOptions):
     ``coup_*`` / ``gravity_compensation`` / ``needs_coup`` fields do not exist here (Genesis rejects
     them on ``Mochi.Rigid``; gravity is switched per body with ``has_gravity``). Entities carrying
     this material build as :class:`~eden.entities.mochi.MochiRigidEntity`, which keeps the whole
-    rigid-entity API (DOFs, PD control, IK, ``attach_to``) minus force ranges, friction loss and
-    constraint-solver parameters, which the solver never reads. Inherits shared contact
+    rigid-entity API (DOFs, PD control, dry joint friction loss, IK, ``attach_to``) minus force ranges
+    and constraint-solver parameters, which the solver never reads. Inherits shared contact
     parameters (``friction``, ``penalty_coefficient``, ``has_gravity``, ``contact_layer``, etc.)
     from :class:`MochiMaterialOptions`.
 

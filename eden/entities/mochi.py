@@ -82,7 +82,7 @@ class MochiRigidEntity(RigidEntity):
     """A rigid or articulated body simulated by the MochiSolver.
 
     Everything :class:`RigidEntity` offers works unchanged except what the solver never reads:
-    drive-force ranges, joint friction loss and constraint-solver parameters (rejected at options
+    drive-force ranges and constraint-solver parameters (rejected at options
     validation), link mass/inertia edits after build (``set_mass`` raises), support surfaces and
     AABB queries. Contact behaviour is a material property (``friction``, ``penalty_coefficient``,
     ...) and can be re-tuned per link with :meth:`set_contact_params`.
@@ -171,7 +171,8 @@ class MochiRigidEntity(RigidEntity):
             Defaults to None (every link).
         **params
             Any of ``penalty_coefficient``, ``friction``, ``penalty_smoothing_half_distance``,
-            ``penalty_threshold``, ``friction_falloff_vel``, ``viscous_friction``,
+            ``penalty_threshold``, ``friction_falloff_vel``, ``prefer_elasto_plastic_friction``,
+            ``presliding_displacement``, ``viscous_friction``,
             ``normal_viscous_damping``, ``max_alignment_normals``, ``alignment_smoothing_fraction``.
         """
         links_idx_local = None

@@ -180,8 +180,10 @@ def test_arm_pd_control_limits_and_contact(show_viewer):
     # Fields the MochiSolver never reads are refused instead of silently accepted.
     with pytest.raises(gs.GenesisException, match="set_dofs_force_range"):
         franka.set_dofs_force_range(-np.ones(9), np.ones(9))
-    with pytest.raises(gs.GenesisException, match="set_dofs_frictionloss"):
-        franka.set_dofs_frictionloss(np.ones(9))
+    # Elasto-plastic dry joint friction loss is supported and reads back cleanly.
+    franka.set_dofs_frictionloss(np.full(9, 0.25))
+    assert_allclose(franka.get_dofs_frictionloss(), np.full(9, 0.25), atol=0.0, rtol=1e-12)
+    franka.set_dofs_frictionloss(np.zeros(9))
     franka.control_dofs_position(q_target)
     for _ in range(200):
         scene.step()
@@ -599,3 +601,244 @@ def test_armature_convergence_weights_scale_by_link_fraction(pendulum_urdf_path,
     assert len(crossings) >= 1
     # First zero crossing occurs at T / 4.
     assert_allclose((crossings[0] + 1) * dt, 0.25 * period, rtol=0.03, atol=dt)
+
+
+def _prismatic_urdf(tmp_path):
+    path = tmp_path / "prismatic.urdf"
+    path.write_text(
+        """<robot name="slider">
+  <link name="base"/>
+  <link name="mass">
+    <inertial>
+      <origin xyz="0 0 0"/>
+      <mass value="2.0"/>
+      <inertia ixx="0.01" ixy="0" ixz="0" iyy="0.01" iyz="0" izz="0.01"/>
+    </inertial>
+    <collision><geometry><box size="0.1 0.1 0.1"/></geometry></collision>
+  </link>
+  <joint name="slide" type="prismatic">
+    <parent link="base"/>
+    <child link="mass"/>
+    <axis xyz="1 0 0"/>
+    <limit lower="-5.0" upper="5.0" effort="100.0" velocity="10.0"/>
+  </joint>
+</robot>
+"""
+    )
+    return str(path)
+
+
+def _spherical_mjcf(tmp_path):
+    path = tmp_path / "ball_joint.xml"
+    path.write_text(
+        """<mujoco model="ball">
+  <worldbody>
+    <body name="pendulum" pos="0 0 1">
+      <joint name="ball" type="ball"/>
+      <inertial pos="0 0 -0.5" mass="1.0" diaginertia="0.05 0.05 0.05"/>
+      <geom type="sphere" pos="0 0 -0.5" size="0.05"/>
+    </body>
+  </worldbody>
+</mujoco>
+"""
+    )
+    return str(path)
+
+
+@pytest.mark.precision("64")
+def test_joint_dry_friction_stiction_breakaway_and_radial_return(pendulum_urdf_path, tmp_path, show_viewer):
+    """Elasto-plastic dry joint friction on revolute and prismatic joints: holds sub-threshold loads without creep,
+    breaks away cleanly above frictionloss, advances the anchor by radial return, matches across
+    pipeline/monolith/graph, and preserves preload across SolverCheckpoint restore.
+    """
+    dt = 0.005
+    tau_f = 4.0
+    presliding = 1e-4
+
+    # 1) Revolute joint (zero gravity so only applied torque and dry friction act; I = m L^2 = 1.0 kg m^2).
+    def run_revolute(step_kernel):
+        scene = _mochi_scene(
+            show_viewer,
+            dt,
+            gravity=(0.0, 0.0, 0.0),
+            integrator="bdf2",
+            linesearch_type="wolfe_strong",
+            n_linesearch_iterations=8,
+            newton_rel_tol=0.0,
+            n_newton_iterations=8,
+            joint_friction_presliding_displacement=presliding,
+            step_kernel=step_kernel,
+            use_sleeping=False,
+        )
+        pend = scene.add_entity(
+            gs.morphs.URDF(file=pendulum_urdf_path, pos=(0.0, 0.0, 2.0), fixed=True, default_armature=0.0),
+            material=mochi_materials.Rigid(),
+        )
+        scene.build()
+        pend.set_dofs_frictionloss([tau_f])
+
+        # Phase A: sub-threshold torque (0.5 * tau_f) -> holds at exact analytical presliding equilibrium with zero creep.
+        pend.control_dofs_force([0.5 * tau_f])
+        for _ in range(80):
+            scene.step()
+        q_a_mid = float(tensor_to_array(pend.get_dofs_position())[0])
+        for _ in range(60):
+            scene.step()
+        q_a_end = float(tensor_to_array(pend.get_dofs_position())[0])
+
+        # Phase B: super-threshold torque (2.0 * tau_f) -> breaks away at a = (2 tau_f - tau_f) / I.
+        pend.control_dofs_force([2.0 * tau_f])
+        for _ in range(10):
+            scene.step()
+        v_b0 = float(tensor_to_array(pend.get_dofs_velocity())[0])
+        for _ in range(40):
+            scene.step()
+        v_b1 = float(tensor_to_array(pend.get_dofs_velocity())[0])
+        q_b_end = float(tensor_to_array(pend.get_dofs_position())[0])
+
+        # Phase C: release torque, wait for dry friction to stop the pendulum, then hold against reverse sub-threshold.
+        pend.control_dofs_force([0.0])
+        for _ in range(120):
+            scene.step()
+        q_c_rest = float(tensor_to_array(pend.get_dofs_position())[0])
+        pend.control_dofs_force([-0.5 * tau_f])
+        for _ in range(60):
+            scene.step()
+        q_c_hold = float(tensor_to_array(pend.get_dofs_position())[0])
+        scene.destroy()
+        return q_a_mid, q_a_end, (v_b1 - v_b0) / (40 * dt), q_b_end, q_c_rest, q_c_hold
+
+    res = {sk: run_revolute(sk) for sk in ("pipeline", "monolith", "graph")}
+    q_a_mid, q_a_end, accel_b, q_b_end, q_c_rest, q_c_hold = res["pipeline"]
+    q_eq = presliding * (1.0 - np.sqrt(0.5))
+    assert_allclose(q_a_end, q_eq, atol=1e-7, rtol=0.0)
+    assert abs(q_a_end - q_a_mid) < 1e-8
+    assert_allclose(accel_b, tau_f / 1.0, rtol=0.02, atol=0.05)
+    assert q_b_end > 0.1
+    # After stopping at q_c_rest, reverse sub-threshold torque moves at most ~2 * presliding and holds.
+    assert abs(q_c_hold - q_c_rest) < 2.5 * presliding
+    assert_allclose(res["monolith"], res["pipeline"], atol=1e-11, rtol=0.0)
+    assert_allclose(res["graph"], res["pipeline"], atol=1e-11, rtol=0.0)
+
+    # 2) Prismatic joint + SolverCheckpoint continuity under active joint friction preload.
+    scene = _mochi_scene(
+        show_viewer,
+        dt,
+        gravity=(0.0, 0.0, 0.0),
+        integrator="bdf2",
+        linesearch_type="wolfe_strong",
+        n_linesearch_iterations=8,
+        newton_rel_tol=0.0,
+        n_newton_iterations=8,
+        joint_friction_presliding_displacement=presliding,
+    )
+    slider = scene.add_entity(
+        gs.morphs.URDF(file=_prismatic_urdf(tmp_path), fixed=True, default_armature=0.0),
+        material=mochi_materials.Rigid(),
+    )
+    scene.build(n_envs=2)
+    slider.set_dofs_frictionloss([6.0])
+    slider.control_dofs_force([[10.0], [3.0]])
+    for _ in range(20):
+        scene.step()
+    ckpt = scene.mochi_solver.get_state()
+    for _ in range(20):
+        scene.step()
+    q_expected = tensor_to_array(slider.get_dofs_position()).copy()
+    # Env 0 (10 N > 6 N) slid substantially; env 1 (3 N < 6 N) stuck within presliding.
+    assert q_expected[0, 0] > 0.03
+    assert 0.0 < q_expected[1, 0] < presliding
+    scene.mochi_solver.set_state(ckpt)
+    for _ in range(20):
+        scene.step()
+    assert_allclose(tensor_to_array(slider.get_dofs_position()), q_expected, atol=0.0, rtol=0.0)
+    scene.destroy()
+
+
+@pytest.mark.precision("64")
+def test_spherical_joint_dry_friction_and_validation(tmp_path, show_viewer):
+    """Elasto-plastic dry friction on a 3-DOF spherical joint holds sub-threshold 3D torque, breaks away above
+    frictionloss, matches between ldlt and pcg (3x3 rotational Hessian block), and rejects invalid frictionloss.
+    """
+    dt = 0.005
+    tau_f = 2.0
+    presliding = 1e-4
+    mjcf_path = _spherical_mjcf(tmp_path)
+
+    def run_ball(linear_solver, step_kernel):
+        scene = _mochi_scene(
+            show_viewer,
+            dt,
+            gravity=(0.0, 0.0, 0.0),
+            linesearch_type="wolfe_strong",
+            n_linesearch_iterations=8,
+            newton_rel_tol=0.0,
+            n_newton_iterations=8,
+            linear_solver=linear_solver,
+            linear_tolerance_strategy="constant",
+            pcg_rel_tol=1e-10,
+            pcg_abs_tol=1e-12,
+            joint_friction_presliding_displacement=presliding,
+            step_kernel=step_kernel,
+        )
+        ball = scene.add_entity(gs.morphs.MJCF(file=mjcf_path), material=mochi_materials.Rigid())
+        scene.build()
+        ball.set_dofs_frictionloss([tau_f, tau_f, tau_f])
+        # Sub-threshold off-axis torque: |tau| = 1.0 < 2.0 -> holds within presliding.
+        ball.control_dofs_force([0.6, 0.8, 0.0])
+        for _ in range(40):
+            scene.step()
+        q_hold = tensor_to_array(ball.get_qpos()).copy()
+        # Super-threshold off-axis torque: |tau| = 4.0 > 2.0 -> rotates freely.
+        ball.control_dofs_force([2.4, 3.2, 0.0])
+        for _ in range(40):
+            scene.step()
+        q_slide = tensor_to_array(ball.get_qpos()).copy()
+        vel_slide = tensor_to_array(ball.get_dofs_velocity()).copy()
+        scene.destroy()
+        return q_hold, q_slide, vel_slide
+
+    q_hold_ldlt, q_slide_ldlt, vel_ldlt = run_ball("ldlt", "pipeline")
+    q_hold_pcg, q_slide_pcg, vel_pcg = run_ball("pcg", "pipeline")
+    _q_hold_mono, q_slide_mono, _ = run_ball("ldlt", "monolith")
+    _q_hold_graph, q_slide_graph, _ = run_ball("ldlt", "graph")
+
+    # Sub-threshold angle from identity <= presliding.
+    angle_hold = 2.0 * np.arccos(np.clip(abs(q_hold_ldlt[0]), 0.0, 1.0))
+    assert 0.0 < angle_hold < presliding
+    # Super-threshold rotated substantially and built angular velocity along (0.6, 0.8, 0).
+    angle_slide = 2.0 * np.arccos(np.clip(abs(q_slide_ldlt[0]), 0.0, 1.0))
+    assert angle_slide > 0.05
+    assert np.linalg.norm(vel_ldlt) > 0.5
+    assert_allclose(q_hold_pcg, q_hold_ldlt, atol=1e-9, rtol=0.0)
+    assert_allclose(q_slide_pcg, q_slide_ldlt, atol=1e-7, rtol=0.0)
+    assert_allclose(vel_pcg, vel_ldlt, atol=1e-7, rtol=0.0)
+    assert_allclose(q_slide_mono, q_slide_ldlt, atol=1e-12, rtol=0.0)
+    assert_allclose(q_slide_graph, q_slide_ldlt, atol=1e-12, rtol=0.0)
+
+    # Validation: reject nonzero frictionloss on FREE joints, negative/NaN values, and non-isotropic spherical friction,
+    # and handle duplicate DOF/env indices cleanly under batch_dofs_info=True without indexing -1 into another joint.
+    scene = _mochi_scene(show_viewer, dt, batch_dofs_info=True)
+    slider = scene.add_entity(
+        gs.morphs.URDF(file=_prismatic_urdf(tmp_path), fixed=True, default_armature=0.0),
+        material=mochi_materials.Rigid(),
+    )
+    ball = scene.add_entity(gs.morphs.MJCF(file=mjcf_path), material=mochi_materials.Rigid())
+    free_box = scene.add_entity(gs.morphs.Box(size=(0.1, 0.1, 0.1)), material=mochi_materials.Rigid())
+    scene.build(n_envs=2)
+    # Duplicate DOF and env indices: last value wins, and dropped -1 slots must not index into free_box's last DOF.
+    scene.mochi_solver.set_dofs_frictionloss(
+        [[1.0, 2.0], [3.0, 4.0]],
+        dofs_idx=[slider.dof_start, slider.dof_start],
+        envs_idx=[0, 0],
+    )
+    assert_allclose(slider.get_dofs_frictionloss(), [[4.0], [0.0]], atol=0.0, rtol=1e-12)
+    with pytest.raises(gs.GenesisException, match="FREE"):
+        free_box.set_dofs_frictionloss(np.ones((2, 6)))
+    with pytest.raises(gs.GenesisException, match="non-negative"):
+        ball.set_dofs_frictionloss([[-0.1, -0.1, -0.1], [0.0, 0.0, 0.0]])
+    with pytest.raises(gs.GenesisException, match="finite"):
+        ball.set_dofs_frictionloss([[np.nan, np.nan, np.nan], [0.0, 0.0, 0.0]])
+    with pytest.raises(gs.GenesisException, match="SPHERICAL"):
+        ball.set_dofs_frictionloss([[1.0, 2.0, 1.0], [0.0, 0.0, 0.0]])
+    scene.destroy()
