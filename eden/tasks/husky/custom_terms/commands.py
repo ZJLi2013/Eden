@@ -689,6 +689,8 @@ class ConstantSkateCommand(CommandTerm):
         self.phase_length_buf.zero_()
         self.phase.zero_()
 
+    _resample_accepts_empty_mask = True
+
     def _resample_command(self, envs_idx: torch.Tensor) -> None:
         """No-op: the command is held, not sampled."""
 

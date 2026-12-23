@@ -451,6 +451,87 @@ def _add_shared_policy_cli_args(parser, *, command: Literal["inference", "deploy
     add_if_absent("--motion_file", default=None, help=motion_help)
 
 
+def _has_nested_key(mappings: list[dict[str, Any]], path: tuple[str, ...]) -> bool:
+    """Whether any nested dict in ``mappings`` explicitly specifies ``path``."""
+    for mapping in mappings:
+        cur: Any = mapping
+        for part in path:
+            if not isinstance(cur, dict) or part not in cur:
+                break
+            cur = cur[part]
+        else:
+            return True
+    return False
+
+
+def _apply_fast_training_flags(
+    config,
+    *,
+    cuda_available: bool | None = None,
+    bf16_supported: bool | None = None,
+    rsl_rl_major: int | None = None,
+    explicit_overrides: list[dict[str, Any]] | None = None,
+) -> list[str]:
+    """Enable CUDA fast-path training settings on ``config`` by default for ``eden train``.
+
+    Leaves ``env_options.cuda_graph_options`` untouched (verified tasks enable it per-task;
+    unverified/Mochi/camera tasks intentionally keep it ``None``), disables per-step NaN host
+    syncs on CUDA (``rsl_rl >= 5``), and enables CUDA-graphed PPO + bf16 mixed precision (on
+    bf16-capable GPUs with ``rsl_rl >= 6``) for stock ``PPO``. Any field explicitly specified
+    in ``explicit_overrides`` (``--config`` / ``--override``) is left untouched. Returns
+    human-readable descriptions of the fields that were changed.
+    """
+    if cuda_available is None:
+        import torch
+
+        cuda_available = torch.cuda.is_available()
+    if not cuda_available:
+        return []
+    if bf16_supported is None:
+        import torch
+
+        bf16_supported = bool(torch.cuda.is_bf16_supported())
+    if rsl_rl_major is None:
+        from eden.options.learning.rsl_rl.translate import detect_rsl_rl_major_version
+
+        try:
+            rsl_rl_major = detect_rsl_rl_major_version()
+        except ImportError:
+            rsl_rl_major = 0
+
+    overrides = explicit_overrides or []
+    enabled: list[str] = []
+    runner = config.runner_options
+    if runner is None:
+        return enabled
+    if (
+        rsl_rl_major >= 5
+        and hasattr(runner, "check_for_nan")
+        and runner.check_for_nan
+        and not _has_nested_key(overrides, ("runner_options", "check_for_nan"))
+    ):
+        runner.check_for_nan = False
+        enabled.append("runner_options.check_for_nan=False")
+    alg = getattr(runner, "algorithm", None)
+    if rsl_rl_major >= 6 and alg is not None and getattr(alg, "class_name", None) == "PPO":
+        if (
+            hasattr(alg, "use_cuda_graph")
+            and not alg.use_cuda_graph
+            and not _has_nested_key(overrides, ("runner_options", "algorithm", "use_cuda_graph"))
+        ):
+            alg.use_cuda_graph = True
+            enabled.append("algorithm.use_cuda_graph=True")
+        if (
+            bf16_supported
+            and hasattr(alg, "use_mixed_precision")
+            and not alg.use_mixed_precision
+            and not _has_nested_key(overrides, ("runner_options", "algorithm", "use_mixed_precision"))
+        ):
+            alg.use_mixed_precision = True
+            enabled.append("algorithm.use_mixed_precision=True")
+    return enabled
+
+
 def train_task(extra_args: list[str]) -> None:
     """``eden train --task <name> [task-mod flags]`` — train a registered task.
 
@@ -538,6 +619,16 @@ def train_task(extra_args: list[str]) -> None:
         )
     if args.num_envs is not None:
         config.env_options.num_envs = args.num_envs
+    if not args.cpu:
+        from eden.tasks.parser import overrides_from_args, read_config_arg
+
+        explicit_overrides: list[dict[str, Any]] = []
+        if args.config is not None:
+            explicit_overrides.append(read_config_arg(args.config))
+        explicit_overrides.extend(overrides_from_args(args))
+        fast_changes = _apply_fast_training_flags(config, explicit_overrides=explicit_overrides)
+        if fast_changes:
+            en.logger.info(f"⚡ CUDA fast path: {', '.join(fast_changes)}")
     if hasattr(config.runner_options, "logger"):
         config.runner_options.logger = args.logger
     # Group runs in wandb (its natural home for ablation arms; the run_name folded into the

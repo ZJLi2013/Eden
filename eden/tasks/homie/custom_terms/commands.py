@@ -65,6 +65,8 @@ class HomieCommand(CommandTerm):
         """``[vx, vy, wz, base_height]``, shape ``(num_envs, 4)``."""
         return self.command_b
 
+    _resample_accepts_empty_mask = True
+
     def _resample_command(self, envs_idx: torch.Tensor) -> None:
         n, device = self.num_envs, self.device
         regime = torch.rand(n, device=device)

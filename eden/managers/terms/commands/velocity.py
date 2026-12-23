@@ -235,6 +235,8 @@ class ConstantVelocityCommand(CommandTerm):
     def _resample_command(self, envs_idx: torch.Tensor) -> None:
         """No-op: the command is held, not sampled."""
 
+    _resample_accepts_empty_mask = True
+
     def _update_command(self) -> None:
         """No-op: the held command is written by :meth:`set_command`."""
 

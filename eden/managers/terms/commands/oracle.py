@@ -53,6 +53,7 @@ class UniformT3Command(CommandTerm):
     marker_entity_name: str = ""
     marker_radius: float = 0.03
     marker_color: tuple[float, float, float, float] = (0.1, 0.9, 0.1, 0.85)
+    _resample_accepts_empty_mask = True
 
     def __init__(self, env: EnvBase, options: CommandTermOptions):
         super().__init__(env, options)
@@ -122,6 +123,7 @@ class UniformSE3Command(CommandTerm):
     roll_range: tuple[float, float] = (-np.pi, np.pi)
     pitch_range: tuple[float, float] = (-np.pi, np.pi)
     yaw_range: tuple[float, float] = (-np.pi, np.pi)
+    _resample_accepts_empty_mask = True
 
     def __init__(self, env: EnvBase, options: CommandTermOptions):
         super().__init__(env, options)
