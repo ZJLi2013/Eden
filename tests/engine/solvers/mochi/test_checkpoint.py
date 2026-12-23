@@ -51,6 +51,7 @@ def _scene(tmp_path, step_kernel="auto", use_sleeping=True):
             integrator="bdf2",
             use_sleeping=use_sleeping,
             sleep_min_steps=4,
+            sleep_min_time=0.05,
             step_kernel=step_kernel,
         ),
         show_viewer=False,
@@ -258,3 +259,50 @@ def test_a_reset_undoes_a_pin_made_after_its_state_was_taken(tmp_path):
     for _ in range(N_STEPS):
         scene.step()
     assert (cube.get_state().pos[:, 0, 2] < held - 0.01).all()
+
+
+@pytest.mark.precision("64")
+@pytest.mark.parametrize("step_kernel", ["monolith", "pipeline", "graph"])
+def test_checkpoint_restore_with_over_eight_islands_and_sleeping(step_kernel):
+    """State capture and restore with >= 9 islands and active sleep windows resumes bit-for-bit across all kernels."""
+    n_boxes = 10  # 10 separate dynamic box islands + 1 static ground plane = 11 islands (> 8).
+    size = 0.1
+    scene = create_mochi_scene(
+        sim_options=gs.options.SimOptions(dt=0.01),
+        mochi_options=MochiOptions(
+            n_newton_iterations=8,
+            integrator="bdf2",
+            use_sleeping=True,
+            sleep_min_steps=4,
+            sleep_min_time=0.03,
+            step_kernel=step_kernel,
+        ),
+        show_viewer=False,
+    )
+    scene.add_entity(gs.morphs.Plane(), material=mochi_materials.Rigid(normal_viscous_damping=1.0))
+    for i in range(n_boxes):
+        # Stagger heights slightly so some boxes are already sleeping and others are still settling at capture time.
+        z0 = 0.5 * size + (0.0 if i < 5 else 0.05 * (i - 4))
+        scene.add_entity(
+            gs.morphs.Box(size=(size, size, size), pos=(0.5 * i, 0.0, z0)),
+            material=mochi_materials.Rigid(normal_viscous_damping=1.0),
+        )
+    scene.build(n_envs=2)
+    solver = scene.mochi_solver
+    for _ in range(35):
+        scene.step()
+    assert int(solver.island_state.n_islands.to_numpy()[0]) >= 10
+    asleep_at_save = solver.island_state.nodes_is_asleep.to_numpy()[1 : 1 + n_boxes]
+    assert asleep_at_save[:5].all(), "Early settled boxes should already be asleep at capture time."
+    assert not asleep_at_save[5:].all(), "Higher dropped boxes should still be awake at capture time."
+
+    state = scene.get_state()
+    for _ in range(15):
+        scene.step()
+    expected = _state_arrays(scene)
+
+    scene.reset(state)
+    _poison(solver)
+    for _ in range(15):
+        scene.step()
+    _assert_same_state(_state_arrays(scene), expected)

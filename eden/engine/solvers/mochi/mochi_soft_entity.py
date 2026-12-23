@@ -19,6 +19,7 @@ from genesis.engine.entities.base_entity import Entity, EntityDescription
 from genesis.utils.misc import tensor_to_array
 
 from eden.engine.solvers.mochi import materials as mochi_materials
+from eden.engine.solvers.mochi.mesh_utils import reorder_for_locality
 from eden.engine.solvers.mochi.mochi_entity import filter_entity_contacts
 from eden.engine.solvers.mochi.morphs import Rod
 from eden.engine.solvers.mochi.states import MochiSoftEntityState
@@ -243,6 +244,8 @@ class MochiSoftEntity(Entity):
                 gs.raise_exception("Shells are surface meshes: a tetrahedral mesh file cannot be used for a shell.")
             load_files = load_tet_files if morph.is_format(TET_NODE_FORMAT) else load_vtk_tet_files
             verts, elems = load_files(morph.file)
+            if self.material.reorder_for_locality:
+                verts, elems, _ = reorder_for_locality(verts, elems)
             # The morph rotation is applied by `instantiate` (about the vertex centroid, like every other morph).
             verts = verts * np.asarray(morph.scale, dtype=np.float64) + np.asarray(morph.pos, dtype=np.float64)
             self.instantiate(verts, elems)
@@ -268,20 +271,17 @@ class MochiSoftEntity(Entity):
         surface_verts, surface_faces, verts_maps = mu.merge_submeshes(
             [mesh.verts for mesh in meshes], [mesh.faces for mesh in meshes]
         )
-        self._vgeoms = gs.List()
-        vvert_start, vface_start = self._vvert_start, self._vface_start
-        for mesh, verts_idx in zip(meshes, verts_maps):
-            self._vgeoms.append(
-                MochiVisGeom(
-                    entity=self, vvert_start=vvert_start, vface_start=vface_start, vmesh=mesh, sim_verts_idx=verts_idx
-                )
-            )
-            vvert_start += len(mesh.verts)
-            vface_start += len(mesh.faces)
 
         if self._is_shell:
             # The welded surface triangles are the shell elements.
-            self.instantiate(surface_verts + morph.pos, surface_faces)
+            verts, elems = surface_verts + morph.pos, surface_faces
+            if self.material.reorder_for_locality:
+                verts, elems, old_from_new = reorder_for_locality(verts, elems)
+                new_from_old = np.empty(len(old_from_new), dtype=gs.np_int)
+                new_from_old[old_from_new] = np.arange(len(old_from_new), dtype=gs.np_int)
+                verts_maps = [new_from_old[verts_idx] for verts_idx in verts_maps]
+            self._build_vgeoms(meshes, verts_maps)
+            self.instantiate(verts, elems)
             return
 
         # File meshes are tetrahedralized untranslated so that the result and its cache are shared across placements;
@@ -293,7 +293,25 @@ class MochiSoftEntity(Entity):
         verts, elems = eu.mesh_to_elements(surface_trimesh, tet_cfg=mu.generate_tetgen_config_from_morph(morph))
         if is_mesh_morph:
             verts = verts + morph.pos
+        if self.material.reorder_for_locality:
+            verts, elems, old_from_new = reorder_for_locality(verts, elems)
+            new_from_old = np.empty(len(old_from_new), dtype=gs.np_int)
+            new_from_old[old_from_new] = np.arange(len(old_from_new), dtype=gs.np_int)
+            verts_maps = [new_from_old[verts_idx] for verts_idx in verts_maps]
+        self._build_vgeoms(meshes, verts_maps)
         self.instantiate(verts, elems)
+
+    def _build_vgeoms(self, meshes, verts_maps):
+        self._vgeoms = gs.List()
+        vvert_start, vface_start = self._vvert_start, self._vface_start
+        for mesh, verts_idx in zip(meshes, verts_maps):
+            self._vgeoms.append(
+                MochiVisGeom(
+                    entity=self, vvert_start=vvert_start, vface_start=vface_start, vmesh=mesh, sim_verts_idx=verts_idx
+                )
+            )
+            vvert_start += len(mesh.verts)
+            vface_start += len(mesh.faces)
 
     def _sample_rod(self):
         """Rod nodes and segments from the polyline of the morph, the reference material axes (an arbitrary

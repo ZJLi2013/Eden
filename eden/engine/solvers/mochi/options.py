@@ -4,11 +4,11 @@ Upstream Genesis declares a solver's options as a field of its ``SceneOptions``;
 its options class lives here and :func:`eden.engine.solvers.mochi.hosting.install_mochi_solver` hands it to the solver.
 """
 
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 import genesis as gs
 from genesis.options.solvers import GravityMixin, KinematicVisOptions, TimeBasedMixin
-from genesis.typing import NonNegativeFloat, NonNegativeInt, PositiveFloat, PositiveInt, UnitInterval
+from genesis.typing import NonNegativeFloat, NonNegativeInt, PositiveFloat, PositiveInt
 from pydantic import Field, StrictBool
 
 from eden.engine.solvers.aero.options import AeroOptions
@@ -154,24 +154,23 @@ class MochiOptions(GravityMixin, TimeBasedMixin):
         Whether individual contact points can be read back through `entity.get_contacts()`; their buffers are
         allocated at the first readback. Defaults to True.
     use_sleeping : bool, optional
-        Whether bodies at rest are put to sleep: a sleeping body keeps its pose exactly and costs neither contact nor
-        element work until an awake body comes near it or a setter changes its state, its controls, the gravity or the
-        contact settings. Its velocity reads zero from the step after it falls asleep. It pays off for scenes with many
-        settled objects. The cost is physical: slow motion stops for good, such as creep on a slope or the slow settling
-        of a soft body, and the trajectory differs from a run without sleeping. Bodies under an active controller and
-        rods never sleep. Defaults to False.
-    sleep_threshold : float, optional
-        A step counts as at rest for a body when the solve reduced its residual by less than this factor from the
-        warm start, which an unforced body at equilibrium does not improve on. Higher values sleep sooner. Only steps
-        whose solve meets the Newton tolerances count: in single precision, a soft body at rest can stall just above
-        the default `newton_abs_tol` and then never sleeps. A looser tolerance such as 5e-3 lets it sleep, at the cost
-        of accuracy. Defaults to 0.5.
+        Whether bodies at rest are put to sleep: a sleeping body keeps its pose exactly, clears its multistep
+        integration history, and costs neither contact nor element work until an awake body comes near it or a setter
+        changes its state, its controls, the gravity or the contact settings. Its velocity reads zero immediately upon
+        falling asleep. Uses the steady-state rest window heuristic (velocity + net displacement with rounding-noise
+        tolerance): slow creep stays awake instead of being frozen, and articulated robots (including shapeless mass
+        links) and rods can sleep once settled. Defaults to False.
     sleep_min_steps : int, optional
-        Consecutive steps at rest after which every body of an island at rest goes to sleep. Fewer steps sleep sooner
-        but can freeze a body at the turning point of a slow swing. Defaults to 20.
+        Minimum consecutive rest steps (>= 2) in a rest window before an island can sleep. The first rest step
+        records the rest pose; subsequent steps accumulate duration and check net displacement against it.
+        Defaults to 20.
+    sleep_min_time : float, optional
+        Minimum simulated duration in seconds accumulated after the first rest step of a rest window before an island
+        can sleep. Both `sleep_min_steps` and `sleep_min_time` must be satisfied. Defaults to 0.2.
     sleep_max_speed : float, optional
-        Speed in m/s above which a body never counts as at rest, whatever its residual: it keeps a body coasting
-        without forces (whose motion the BDF2 warm start predicts exactly) awake. Defaults to 1e-2.
+        Speed in m/s at or below which an actor's geometry (or mass for shapeless dynamic links, plus twist speed for
+        rods) counts as at rest at the end of a step. Each velocity component within
+        `sleep_rounding_noise_steps * eps * abs(coordinate) / dt` is ignored before measuring speed. Defaults to 2e-5.
     step_kernel : str, optional
         How a step is executed: "monolith" runs the whole step of every environment in one kernel (one thread per
         environment, one launch per step, no host round trips), "pipeline" runs each stage as its own kernel with the
@@ -259,9 +258,20 @@ class MochiOptions(GravityMixin, TimeBasedMixin):
     broadphase_margin: NonNegativeFloat = 0.01
     record_contacts: StrictBool = True
     use_sleeping: StrictBool = False
-    sleep_threshold: UnitInterval = 0.5
-    sleep_min_steps: PositiveInt = 20
-    sleep_max_speed: NonNegativeFloat = 1e-2
+    sleep_min_steps: Annotated[int, Field(ge=2)] = 20
+    sleep_min_time: NonNegativeFloat = 0.2
+    sleep_max_speed: NonNegativeFloat = 2e-5
+    sleep_max_displacement: NonNegativeFloat = 1e-6
+    """Maximum net displacement in meters from the recorded rest pose before the rest window restarts.
+    Each displacement component within `sleep_rounding_noise_steps * eps * abs(coordinate)` is ignored
+    before measuring distance. Defaults to 1e-6.
+    """
+
+    sleep_rounding_noise_steps: NonNegativeFloat = 8.0
+    """Number of machine-epsilon rounding steps tolerated per world coordinate per step (speed)
+    or per rest window (displacement). Defaults to 8.0.
+    """
+
     step_kernel: Literal["auto", "monolith", "pipeline", "graph"] = "auto"
     graph_pcg_unroll: PositiveInt = 1
     joint_limit_stiffness: PositiveFloat = 1e4

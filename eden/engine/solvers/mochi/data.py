@@ -193,6 +193,9 @@ class MochiLinksInfo:
     sample_end: qd.Tensor
     samples_aabb_min: qd.Tensor
     samples_aabb_max: qd.Tensor
+    # Link-frame bounds of the full collision geometry, independent of contact sampling.
+    sleep_aabb_min: qd.Tensor
+    sleep_aabb_max: qd.Tensor
     # Node range of the link's contact-sample hierarchy (depth-first order, see sample_tree.py).
     tree_start: qd.Tensor
     tree_end: qd.Tensor
@@ -210,6 +213,8 @@ def get_mochi_links_info(solver):
         tree_start=V(dtype=gs.qd_int, shape=(n_links_,)),
         tree_end=V(dtype=gs.qd_int, shape=(n_links_,)),
         sample_end=V(dtype=gs.qd_int, shape=(n_links_,)),
+        sleep_aabb_min=V(dtype=gs.qd_vec3, shape=(n_links_ if solver._options.use_sleeping else 1,)),
+        sleep_aabb_max=V(dtype=gs.qd_vec3, shape=(n_links_ if solver._options.use_sleeping else 1,)),
         samples_aabb_min=V(dtype=gs.qd_vec3, shape=(n_links_,)),
         samples_aabb_max=V(dtype=gs.qd_vec3, shape=(n_links_,)),
     )
@@ -319,9 +324,12 @@ class MochiInfo:
     pcg_abs_tol: qd.Tensor
     n_newton_iterations: qd.Tensor
     # Sleeping of bodies at rest (see MochiOptions.use_sleeping).
-    sleep_threshold: qd.Tensor
     sleep_min_steps: qd.Tensor
+    sleep_min_time: qd.Tensor
     sleep_max_speed: qd.Tensor
+    sleep_max_displacement: qd.Tensor
+    sleep_rounding_noise_steps: qd.Tensor
+    sleep_real_eps: qd.Tensor
     EPS: qd.Tensor
 
 
@@ -351,9 +359,12 @@ def get_mochi_info(solver):
         pcg_rel_tol=_scalar(gs.qd_float, options.pcg_rel_tol),
         pcg_abs_tol=_scalar(gs.qd_float, options.pcg_abs_tol),
         n_newton_iterations=_scalar(gs.qd_int, options.n_newton_iterations),
-        sleep_threshold=_scalar(gs.qd_float, options.sleep_threshold),
         sleep_min_steps=_scalar(gs.qd_int, options.sleep_min_steps),
+        sleep_min_time=_scalar(gs.qd_float, options.sleep_min_time),
         sleep_max_speed=_scalar(gs.qd_float, options.sleep_max_speed),
+        sleep_max_displacement=_scalar(gs.qd_float, options.sleep_max_displacement),
+        sleep_rounding_noise_steps=_scalar(gs.qd_float, options.sleep_rounding_noise_steps),
+        sleep_real_eps=_scalar(gs.qd_float, float(np.finfo(gs.np_float).eps)),
         EPS=_scalar(gs.qd_float, gs.EPS),
     )
 
@@ -399,12 +410,17 @@ class MochiIslandState:
     nodes_res_norm0_w: qd.Tensor
     # Per-actor scaling factors for PCG_STOPPING_NORM.RESIDUAL_PER_ACTOR_WEIGHTED (previous iteration's scales).
     nodes_pcg_scale: qd.Tensor
-    # Sleeping (allocated only when enabled): consecutive steps at rest of every node, whether it sleeps, whether it
-    # moved too fast or is actuated this step, and whether an island holds an awake node (scratch of the island-wise
-    # decisions, indexed by island).
+    # Sleeping (allocated only when enabled): consecutive steps and simulated duration at rest of every node, whether
+    # a rest pose has been recorded for the current rest window, whether it sleeps, and per-step scratch flags for the
+    # velocity/displacement checks, rest-pose snapshot, parking, and island-wise decisions.
     nodes_rest_steps: qd.Tensor = field(kind=DataKind.STATE)
+    nodes_rest_time: qd.Tensor = field(kind=DataKind.STATE)
+    nodes_has_rest_pose: qd.Tensor = field(kind=DataKind.STATE)
     nodes_is_asleep: qd.Tensor = field(kind=DataKind.STATE)
     nodes_is_restless: qd.Tensor
+    nodes_exceeded_disp: qd.Tensor
+    nodes_record_rest_pose: qd.Tensor
+    nodes_just_slept: qd.Tensor
     islands_is_awake: qd.Tensor
 
 
@@ -430,8 +446,13 @@ def get_mochi_island_state(solver, links_node, dofs_node):
         nodes_res_norm0_w=V(dtype=gs.qd_float, shape=(n_nodes_, _B)),
         nodes_pcg_scale=V(dtype=gs.qd_float, shape=(n_nodes_, _B) if use_actor_pcg_norm else (1, 1)),
         nodes_rest_steps=V(dtype=gs.qd_int, shape=_state_shape(use_sleeping, n_nodes_, _B)),
+        nodes_rest_time=V(dtype=gs.qd_float, shape=_state_shape(use_sleeping, n_nodes_, _B)),
+        nodes_has_rest_pose=V(dtype=gs.qd_bool, shape=_state_shape(use_sleeping, n_nodes_, _B)),
         nodes_is_asleep=V(dtype=gs.qd_bool, shape=_state_shape(use_sleeping, n_nodes_, _B)),
         nodes_is_restless=V(dtype=gs.qd_bool, shape=(n_nodes_, _B) if use_sleeping else (1, 1)),
+        nodes_exceeded_disp=V(dtype=gs.qd_bool, shape=(n_nodes_, _B) if use_sleeping else (1, 1)),
+        nodes_record_rest_pose=V(dtype=gs.qd_bool, shape=(n_nodes_, _B) if use_sleeping else (1, 1)),
+        nodes_just_slept=V(dtype=gs.qd_bool, shape=(n_nodes_, _B) if use_sleeping else (1, 1)),
         islands_is_awake=V(dtype=gs.qd_bool, shape=(n_nodes_, _B) if use_sleeping else (1, 1)),
     )
     if len(links_node) > 0:
@@ -558,9 +579,12 @@ class MochiState:
     pcg_zTz: qd.Tensor
     pcg_zTz0: qd.Tensor
     pcg_is_active: qd.Tensor
-    # Whether the node of every link sleeps (allocated only when sleeping is enabled, see MochiIslandState). A step
-    # copies it from the nodes before reading it, but a contact query between two steps reads it as it stands.
+    # Whether the node of every link sleeps and the link world pose recorded at the start of its rest window
+    # (allocated only when sleeping is enabled, see MochiIslandState). A step copies links_is_asleep from the nodes
+    # before reading it, but a contact query between two steps reads it as it stands.
     links_is_asleep: qd.Tensor = field(kind=DataKind.STATE)
+    links_rest_pos: qd.Tensor = field(kind=DataKind.STATE)
+    links_rest_quat: qd.Tensor = field(kind=DataKind.STATE)
 
 
 def get_mochi_state(solver, max_pairs, has_dense):
@@ -660,6 +684,8 @@ def get_mochi_state(solver, max_pairs, has_dense):
         pcg_zTz0=V(dtype=gs.qd_float, shape=(_B,)),
         pcg_is_active=V(dtype=gs.qd_bool, shape=(_B,)),
         links_is_asleep=V(dtype=gs.qd_bool, shape=_state_shape(solver._options.use_sleeping, n_links_, _B)),
+        links_rest_pos=V(dtype=gs.qd_vec3, shape=_state_shape(solver._options.use_sleeping, n_links_, _B)),
+        links_rest_quat=V(dtype=gs.qd_vec4, shape=_state_shape(solver._options.use_sleeping, n_links_, _B)),
     )
 
 
@@ -1193,8 +1219,11 @@ class MochiSoftState:
 
     # Attachment violation at the stage start, the reference of the penalty damping.
     att_c_start: qd.Tensor
-    # Whether every deformable entity sleeps (allocated only when sleeping is enabled, see MochiIslandState).
+    # Whether every deformable entity sleeps and the rest-window pose snapshot (allocated only when sleeping is
+    # enabled, see MochiIslandState).
     entities_is_asleep: qd.Tensor = field(kind=DataKind.STATE)
+    verts_rest_pose: qd.Tensor = field(kind=DataKind.STATE)
+    rod_elems_rest_axis: qd.Tensor = field(kind=DataKind.STATE)
     # Elasto-plastic contact friction anchors for deformable samples on rigid colliders (allocated only when both
     # deformable bodies and elasto-plastic friction are present).
     anchor_geom: qd.Tensor = field(kind=DataKind.STATE)
@@ -1221,6 +1250,10 @@ def get_mochi_soft_state(solver, max_soft_pairs, max_soft_hits, max_sc_hits, max
         verts_pos_stage_start=V(dtype=gs.qd_vec3, shape=(n_sv_, _B)),
         att_c_start=V(dtype=gs.qd_vec3, shape=(solver.n_attachments_, _B)),
         entities_is_asleep=V(dtype=gs.qd_bool, shape=_state_shape(solver._options.use_sleeping, n_se_, _B)),
+        verts_rest_pose=V(dtype=gs.qd_vec3, shape=_state_shape(solver._options.use_sleeping, n_sv_, _B)),
+        rod_elems_rest_axis=V(
+            dtype=gs.qd_vec3, shape=_state_shape(solver._options.use_sleeping and has_rods, n_re_, _B)
+        ),
         verts_vel_stage_start=V(dtype=gs.qd_vec3, shape=(n_sv_, _B)),
         verts_pos_ls_ref=V(dtype=gs.qd_vec3, shape=(n_sv_, _B)),
         verts_is_fixed=V(dtype=gs.qd_bool, shape=(n_sv_, _B)),

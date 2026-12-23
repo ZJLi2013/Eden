@@ -1,5 +1,6 @@
-from typing import TYPE_CHECKING, Annotated, ClassVar, Literal
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal
 
+import genesis as gs
 import numpy as np
 from genesis.constants import STRUCTURE
 from genesis.typing import NonNegativeFloat, PositiveFloat, ValidFloat
@@ -81,6 +82,14 @@ class Rod(Base["MochiSoftEntity"]):
     collider_type: RodColliderType = "auto"
     self_contact: StrictBool = False
     self_contact_exclusion_ratio: Annotated[ValidFloat, Field(gt=1.0)] = 1.5
+
+    def model_post_init(self, context: Any) -> None:
+        super().model_post_init(context)
+        if self.boundary_subsampling_density < 1.0:
+            gs.raise_exception(
+                "`boundary_subsampling_density` < 1.0 is not supported on Mochi Rod materials: rods place contact "
+                "samples along their centerline segments rather than a triangular surface mesh."
+            )
 
     def resolve(self, radius):
         """Stiffnesses and inertia per unit length of a circular cross-section of the given radius; overrides win."""

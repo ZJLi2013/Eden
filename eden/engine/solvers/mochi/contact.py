@@ -39,6 +39,7 @@ from eden.engine.solvers.mochi.data import (
 )
 from eden.engine.solvers.mochi.error_codes import MochiErrorCode
 from eden.engine.solvers.mochi.lie import skew
+from eden.engine.solvers.mochi.mesh_utils import subsample_surface_faces
 from eden.engine.solvers.mochi.newton import func_is_env_active
 
 # Barycentric coordinates and reference weights (integrating to 1/2, the reference triangle area) of the triangle
@@ -72,9 +73,11 @@ CONSERVATIVE_SPEED_SCALE = 2.0
 CONSERVATIVE_MAX_ACCEL = 400.0
 
 
-def build_geom_samples(geom, quadrature):
+def build_geom_samples(geom, quadrature, subsampling_density=1.0, subsampling_strategy="uniform"):
     """Quadrature points of the collision triangles of a geom, expressed in the link frame, with their area weights
-    and outward normals. Returns (positions, normals, weights).
+    and outward normals. When ``subsampling_density < 1.0``, a deterministic subset of faces is selected and its
+    quadrature weights account for the sampling strategy and preserve total area.
+    Returns (positions, normals, weights).
     """
     bary, ref_weights = TRIANGLE_QUADRATURES[quadrature]
     verts = gu.transform_by_trans_quat(geom.init_verts, geom.init_pos, geom.init_quat)
@@ -85,6 +88,11 @@ def build_geom_samples(geom, quadrature):
     cross = np.cross(edge_1, edge_2)
     areas_2 = np.linalg.norm(cross, axis=-1)
     normals = cross / np.maximum(areas_2, gs.EPS)[:, None]
+    active_idx, area_scale = subsample_surface_faces(areas_2, subsampling_density, subsampling_strategy)
+    if active_idx is not None:
+        tri = tri[active_idx]
+        normals = normals[active_idx]
+        areas_2 = areas_2[active_idx] * area_scale
     # The quadrature weights of the reference triangle integrate to 1/2; the physical weight scales by |det J| = 2 A.
     positions = np.einsum("qk,fkd->fqd", bary, tri).reshape((-1, 3))
     normals = np.repeat(normals, len(bary), axis=0)

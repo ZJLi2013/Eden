@@ -1034,7 +1034,10 @@ A **rod** (`RodOptions`) is the one morph unique to this solver: the centerline 
 legacy ASCII `.vtk`, which only a `MochiElasticMaterialOptions` entity may do. A tetgen box meshes into a handful
 of tetrahedra, too few to deform, so `eden.utils.procedural_meshes` writes regular meshes to the cache:
 `box_tet_lattice_file(size, cells)` (a 5-tet-per-cell lattice) and `grid_sheet_file(size, cells)` (a flat sheet
-for a shell).
+for a shell). Set `reorder_for_locality=True` on `MochiElasticMaterialOptions` or `MochiShellMaterialOptions` to apply
+Reverse Cuthill-McKee node/element reordering at creation time for better memory locality, and
+`boundary_subsampling_density` / `boundary_subsampling_strategy` on any non-rod Mochi material for area-preserving
+contact sample subsampling.
 
 **Pinning and driving vertices.** `set_vertices_fixed` / `set_vertices_target` take one vertex set for every env,
 `(n,)`, or one per env: an `(n_envs, n)` tensor padded with `-1`, which stays on the device. This is how a

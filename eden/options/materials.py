@@ -640,6 +640,11 @@ class MochiMaterialOptions(MaterialOptions):
     """Whether gravity acts on this body."""
     contact_layer: str = "default"
     """Contact layer name; pairs of layers are switched with ``env.mochi_solver.enable_layer_contact``."""
+    boundary_subsampling_density: float = Field(default=1.0, gt=0.0, le=1.0)
+    """Fraction in (0, 1] of boundary collision triangles kept as active contact samples, reweighted
+    to preserve total surface area. Default is 1.0 (no subsampling)."""
+    boundary_subsampling_strategy: Literal["uniform", "area_proportional"] = "uniform"
+    """Boundary faces are sampled with equal probabilities or by area with inverse-probability weights."""
 
     def model_post_init(self, context):
         super().model_post_init(context)
@@ -733,6 +738,8 @@ class MochiElasticMaterialOptions(MochiMaterialOptions):
     mass_damping: float = 0.0
     stiffness_damping: float = 0.0
     collider_type: Literal["auto", "sdf", "none"] = "auto"
+    reorder_for_locality: bool = False
+    """Reorder tet mesh nodes (RCM) and elements (lexicographic) for memory locality at build time. Default is False."""
 
     _genesis_material_cls: ClassVar[type] = mochi_materials.Elastic
 
@@ -802,6 +809,8 @@ class MochiShellMaterialOptions(MochiMaterialOptions):
     collider_radius: float = 1e-2
     self_contact: bool = False
     self_contact_exclusion_ratio: float = 1.5
+    reorder_for_locality: bool = False
+    """Reorder shell nodes (RCM) and triangles (lexicographic) for memory locality at build time. Default is False."""
 
     _genesis_material_cls: ClassVar[type] = mochi_materials.Shell
 
@@ -867,6 +876,14 @@ class MochiRodMaterialOptions(MochiMaterialOptions):
     collider_type: Literal["auto", "point_cloud", "none"] = "auto"
     self_contact: bool = False
     self_contact_exclusion_ratio: float = 1.5
+
+    def model_post_init(self, context):
+        super().model_post_init(context)
+        if self.boundary_subsampling_density < 1.0:
+            raise ValueError(
+                "`boundary_subsampling_density` < 1.0 is not supported on MochiRodMaterialOptions: rods place "
+                "contact samples along their centerline segments rather than a triangular surface mesh."
+            )
 
     _genesis_material_cls: ClassVar[type] = mochi_materials.Rod
 

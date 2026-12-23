@@ -430,6 +430,7 @@ def func_assemble(
                 soft_info,
                 soft_state,
                 rigid_config,
+                mochi_config,
                 assem_obj,
                 assem_res,
                 assem_dres,
@@ -864,6 +865,7 @@ def kernel_step_monolith(
                             soft_info,
                             soft_state,
                             rigid_config,
+                            mochi_config,
                         )
                 func_update_kinematics_env(i_b, dyn_state, dyn_info, rigid_info, rigid_config, False)
             func_assemble(
@@ -1105,6 +1107,7 @@ def kernel_step_monolith(
                 soft_info,
                 soft_state,
                 rigid_config,
+                mochi_config,
             )
             if qd.static(has_rod):
                 func_rod_post_stage(
@@ -1116,6 +1119,7 @@ def kernel_step_monolith(
                     soft_info,
                     soft_state,
                     rigid_config,
+                    mochi_config,
                 )
         if qd.static(mochi_config.use_sleeping):
             func_update_sleep(
@@ -1126,6 +1130,7 @@ def kernel_step_monolith(
                 n_rigid_entities,
                 dyn_state,
                 dyn_info,
+                rigid_info,
                 mochi_info,
                 mochi_state,
                 soft_info,
@@ -1133,5 +1138,6 @@ def kernel_step_monolith(
                 island_state,
                 rigid_config,
                 mochi_config.has_soft,
+                has_rod,
             )
         func_update_kinematics_env(i_b, dyn_state, dyn_info, rigid_info, rigid_config, True)

@@ -57,6 +57,7 @@ from eden.engine.solvers.mochi.error_codes import MochiErrorCode
 from eden.engine.solvers.mochi.integration import BDF2_ALPHA_2
 from eden.engine.solvers.mochi.islands import MochiIslandState
 from eden.engine.solvers.mochi.lie import skew
+from eden.engine.solvers.mochi.mesh_utils import subsample_surface_faces
 from eden.engine.solvers.mochi.mochi_soft_entity import embed_in_tets
 from eden.engine.solvers.mochi.newton import func_is_env_active
 from eden.engine.solvers.mochi.rod import (
@@ -141,15 +142,27 @@ ENTITY_PARAMS = (
 )
 
 
-def build_soft_samples(verts, surface_tri, quadrature_bary, quadrature_weights):
-    """Boundary contact samples of a tetrahedral mesh: for each boundary triangle, the quadrature points as barycentric
-    coordinates with their rest area weights.
+def build_soft_samples(
+    verts,
+    surface_tri,
+    quadrature_bary,
+    quadrature_weights,
+    subsampling_density=1.0,
+    subsampling_strategy="uniform",
+):
+    """Boundary contact samples of a tetrahedral or shell mesh: for each active boundary triangle, the quadrature
+    points as barycentric coordinates with their rest area weights. When ``subsampling_density < 1.0``, a
+    deterministic subset of faces is selected and its weights are adjusted to preserve total area.
 
     Returns the four sample vertices (the triangle, its first vertex repeated), their weights (the barycentric
     coordinates, then zero) and the sample weights, the layout shared by every kind of contact sample.
     """
     tri = verts[surface_tri]
     areas_2 = np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=-1)
+    active_idx, area_scale = subsample_surface_faces(areas_2, subsampling_density, subsampling_strategy)
+    if active_idx is not None:
+        surface_tri = surface_tri[active_idx]
+        areas_2 = areas_2[active_idx] * area_scale
     n_q = len(quadrature_weights)
     triangles = np.repeat(surface_tri, n_q, axis=0)
     bary = np.tile(quadrature_bary, (len(surface_tri), 1))
@@ -159,11 +172,20 @@ def build_soft_samples(verts, surface_tri, quadrature_bary, quadrature_weights):
     return samples_verts, samples_bary, weights
 
 
-def build_skin_samples(skin, verts, elems, quadrature_bary, quadrature_weights):
+def build_skin_samples(
+    skin,
+    verts,
+    elems,
+    quadrature_bary,
+    quadrature_weights,
+    subsampling_density=1.0,
+    subsampling_strategy="uniform",
+):
     """Contact samples on a contact skin embedded in tetrahedra.
 
-    Every skin triangle carries the quadrature points of `build_soft_samples`, each expressed by the barycentric
-    coordinates of the tetrahedron it lies in (extrapolated linearly from the nearest tetrahedron outside the mesh).
+    Every active skin triangle carries the quadrature points of `build_soft_samples`, each expressed by the
+    barycentric coordinates of the tetrahedron it lies in (extrapolated linearly from the nearest tetrahedron outside
+    the mesh). When ``subsampling_density < 1.0``, active faces are reweighted to preserve total area.
     Returns the four sample vertices, their weights, the rest area weights and the rest normals pulled back to the edge
     frame of the tetrahedron, m = Dm^T n, so that the deformed normal is the direction of cof(Ds) m.
     """
@@ -172,10 +194,15 @@ def build_skin_samples(skin, verts, elems, quadrature_bary, quadrature_weights):
     areas_2 = np.linalg.norm(cross, axis=-1)
     is_valid = areas_2 > 0.0
     tri, cross, areas_2 = tri[is_valid], cross[is_valid], areas_2[is_valid]
+    active_idx, area_scale = subsample_surface_faces(areas_2, subsampling_density, subsampling_strategy)
+    if active_idx is not None:
+        tri = tri[active_idx]
+        cross = cross[active_idx]
+        areas_2 = areas_2[active_idx] * area_scale
     n_q = len(quadrature_weights)
     points = np.einsum("qk,tkd->tqd", quadrature_bary, tri).reshape((len(tri) * n_q, 3))
     weights = (np.asarray(quadrature_weights)[None, :] * areas_2[:, None]).reshape((len(tri) * n_q,))
-    normals = np.repeat(cross / areas_2[:, None], n_q, axis=0)
+    normals = np.repeat(cross / np.maximum(np.linalg.norm(cross, axis=-1), gs.EPS)[:, None], n_q, axis=0)
     elems_idx, bary = embed_in_tets(points, verts, elems)
     tets = elems[elems_idx]
     x3 = verts[tets[:, 3]]
@@ -500,6 +527,7 @@ def func_soft_post_stage(
     soft_info: MochiSoftInfo,
     soft_state: MochiSoftState,
     rigid_config: qd.template(),
+    mochi_config: qd.template(),
 ):
     """Finite-difference vertex velocities over the stage; a diverged environment falls back to the rest shape at
     rest. Neither the stage start nor the previous step is a guaranteed-safe deformable state, whereas the rest shape
@@ -514,6 +542,10 @@ def func_soft_post_stage(
             soft_state.verts_pos[i_v, i_b] = soft_info.verts_rest[i_v]
             soft_state.verts_vel[i_v, i_b] = qd.Vector.zero(gs.qd_float, 3)
             continue
+        if qd.static(mochi_config.use_sleeping):  # noqa: SIM102
+            if soft_state.entities_is_asleep[soft_info.verts_entity_idx[i_v], i_b]:
+                soft_state.verts_vel[i_v, i_b] = qd.Vector.zero(gs.qd_float, 3)
+                continue
         h = mochi_state.dt_stage[i_b]
         soft_state.verts_vel[i_v, i_b] = (
             soft_state.verts_pos[i_v, i_b] - soft_state.verts_pos_stage_start[i_v, i_b]
@@ -526,6 +558,7 @@ def kernel_soft_post_stage(
     soft_info: MochiSoftInfo,
     soft_state: MochiSoftState,
     rigid_config: qd.template(),
+    mochi_config: qd.template(),
 ):
     func_soft_post_stage(
         0,
@@ -536,6 +569,7 @@ def kernel_soft_post_stage(
         soft_info,
         soft_state,
         rigid_config,
+        mochi_config,
     )
 
 
@@ -3461,6 +3495,10 @@ def func_rod_step_start(
     qd.loop_config(serialize=qd.static(rigid_config.para_level < gs.PARA_LEVEL.PARTIAL))
     for i_r, i_slot in qd.ndrange(n_elems, n_envs[None]) if qd.static(not per_env) else qd.ndrange(n_elems, 1):
         i_b = envs[i_slot] if qd.static(not per_env) else i_b_env
+        is_asleep = False
+        if qd.static(mochi_config.use_sleeping):  # noqa: SIM102
+            if soft_info.rod_elems_L[i_r] > 0.0:
+                is_asleep = soft_state.entities_is_asleep[soft_info.rod_elems_entity_idx[i_r], i_b]
         theta = soft_state.rod_elems_twist[i_r, i_b]
         soft_state.rod_elems_twist_prev[1, i_r, i_b] = soft_state.rod_elems_twist_prev[0, i_r, i_b] - theta
         soft_state.rod_elems_twist_prev[0, i_r, i_b] = 0.0
@@ -3469,23 +3507,27 @@ def func_rod_step_start(
         twist_start = gs.qd_float(0.0)
         vel_start = soft_state.rod_elems_twist_vel[i_r, i_b]
         if qd.static(mochi_config.integrator == INTEGRATOR.BDF2):  # noqa: SIM102
-            if mochi_state.n_hist[i_b] >= 2:
+            if mochi_state.n_hist[i_b] >= 2 and not is_asleep:
                 twist_start = BDF2_ALPHA_2 * soft_state.rod_elems_twist_prev[1, i_r, i_b]
                 vel_start = vel_start + BDF2_ALPHA_2 * (soft_state.rod_elems_twist_vel_prev[1, i_r, i_b] - vel_start)
         soft_state.rod_elems_twist_step_start[i_r, i_b] = twist_start
         soft_state.rod_elems_twist[i_r, i_b] = twist_start
         soft_state.rod_elems_twist_vel_stage_start[i_r, i_b] = vel_start
         # Axes follow the tangents from the previous positions to the stage-start ones, plus the start twist.
-        v_prev = soft_info.rod_elems_v[i_r]
-        t_prev = func_rod_normalize(
-            soft_state.verts_pos_prev[0, v_prev[1], i_b] - soft_state.verts_pos_prev[0, v_prev[0], i_b], tiny
-        )
-        t_start = func_rod_tangent(i_r, i_b, soft_state.verts_pos_stage_start, soft_info)
-        axis = func_rod_transport_axis(t_prev, t_start, twist_start, soft_state.rod_elems_axis[i_r, i_b], tiny)
-        soft_state.rod_elems_axis_stage_start[i_r, i_b] = axis
-        # The warm start differs from the stage start where fixed nodes jumped to their prescribed positions.
-        t_warm = func_rod_tangent(i_r, i_b, soft_state.verts_pos, soft_info)
-        soft_state.rod_elems_axis[i_r, i_b] = func_rod_transport_axis(t_start, t_warm, 0.0, axis, tiny)
+        # Sleeping rods keep their material axes bit-for-bit untouched.
+        if is_asleep:
+            soft_state.rod_elems_axis_stage_start[i_r, i_b] = soft_state.rod_elems_axis[i_r, i_b]
+        else:
+            v_prev = soft_info.rod_elems_v[i_r]
+            t_prev = func_rod_normalize(
+                soft_state.verts_pos_prev[0, v_prev[1], i_b] - soft_state.verts_pos_prev[0, v_prev[0], i_b], tiny
+            )
+            t_start = func_rod_tangent(i_r, i_b, soft_state.verts_pos_stage_start, soft_info)
+            axis = func_rod_transport_axis(t_prev, t_start, twist_start, soft_state.rod_elems_axis[i_r, i_b], tiny)
+            soft_state.rod_elems_axis_stage_start[i_r, i_b] = axis
+            # The warm start differs from the stage start where fixed nodes jumped to their prescribed positions.
+            t_warm = func_rod_tangent(i_r, i_b, soft_state.verts_pos, soft_info)
+            soft_state.rod_elems_axis[i_r, i_b] = func_rod_transport_axis(t_start, t_warm, 0.0, axis, tiny)
         v = soft_info.rod_elems_v[i_r]
         strain, _q = func_rod_axial_strain(
             soft_state.verts_pos_stage_start[v[0], i_b],
@@ -3542,6 +3584,7 @@ def func_rod_assemble(
     soft_info: MochiSoftInfo,
     soft_state: MochiSoftState,
     rigid_config: qd.template(),
+    mochi_config: qd.template(),
     assem_obj: qd.template(),
     assem_res: qd.template(),
     assem_dres,
@@ -3564,6 +3607,9 @@ def func_rod_assemble(
         if L <= 0.0:
             continue
         i_e = soft_info.rod_elems_entity_idx[i_r]
+        if qd.static(mochi_config.use_sleeping):  # noqa: SIM102
+            if soft_state.entities_is_asleep[i_e, i_b]:
+                continue
         v = soft_info.rod_elems_v[i_r]
         h = mochi_state.dt_stage[i_b]
         f = soft_info.entities_stiffness_damping[i_e] / h
@@ -3653,6 +3699,9 @@ def func_rod_assemble(
         v = soft_info.rod_stencils_v[i_s]
         e = soft_info.rod_stencils_e[i_s]
         i_e = soft_info.rod_elems_entity_idx[e[0]]
+        if qd.static(mochi_config.use_sleeping):  # noqa: SIM102
+            if soft_state.entities_is_asleep[i_e, i_b]:
+                continue
         h = mochi_state.dt_stage[i_b]
         f = soft_info.entities_stiffness_damping[i_e] / h
         ref = soft_info.rod_stencils_ref[i_s]
@@ -3705,6 +3754,7 @@ def kernel_rod_assemble(
     soft_info: MochiSoftInfo,
     soft_state: MochiSoftState,
     rigid_config: qd.template(),
+    mochi_config: qd.template(),
     assem_obj: qd.template(),
     assem_res: qd.template(),
     assem_dres: qd.i32,
@@ -3720,6 +3770,7 @@ def kernel_rod_assemble(
         soft_info,
         soft_state,
         rigid_config,
+        mochi_config,
         assem_obj,
         assem_res,
         assem_dres,
@@ -3737,6 +3788,7 @@ def func_rod_apply_increment(
     soft_info: MochiSoftInfo,
     soft_state: MochiSoftState,
     rigid_config: qd.template(),
+    mochi_config: qd.template(),
 ):
     """Trial twist of every segment and its material axis: parallel transport from the reference iterate's tangent
     to the trial tangent (the vertex increment has been applied), then rotation by the twist increment.
@@ -3748,6 +3800,9 @@ def func_rod_apply_increment(
         i_b = envs[i_slot] if qd.static(not per_env) else i_b_env
         if not func_is_env_active(i_b, mochi_state, True) or soft_info.rod_elems_L[i_r] <= 0.0:
             continue
+        if qd.static(mochi_config.use_sleeping):  # noqa: SIM102
+            if soft_state.entities_is_asleep[soft_info.rod_elems_entity_idx[i_r], i_b]:
+                continue
         delta = -mochi_state.ls_alpha[i_b] * mochi_state.dx[func_rod_twist_dof(i_r, soft_info), i_b]
         soft_state.rod_elems_twist[i_r, i_b] = soft_state.rod_elems_twist_ls_ref[i_r, i_b] + delta
         t_ref = func_rod_tangent(i_r, i_b, soft_state.verts_pos_ls_ref, soft_info)
@@ -3763,6 +3818,7 @@ def kernel_rod_apply_increment(
     soft_info: MochiSoftInfo,
     soft_state: MochiSoftState,
     rigid_config: qd.template(),
+    mochi_config: qd.template(),
 ):
     func_rod_apply_increment(
         0,
@@ -3773,6 +3829,7 @@ def kernel_rod_apply_increment(
         soft_info,
         soft_state,
         rigid_config,
+        mochi_config,
     )
 
 
@@ -3829,6 +3886,7 @@ def func_rod_post_stage(
     soft_info: MochiSoftInfo,
     soft_state: MochiSoftState,
     rigid_config: qd.template(),
+    mochi_config: qd.template(),
 ):
     """Finite-difference twist rate of every segment; a diverged environment falls back to the rest frame at rest.
     The material axes must be restored at the same time level as the vertices (kernel_soft_post_stage puts them back
@@ -3844,6 +3902,13 @@ def func_rod_post_stage(
             soft_state.rod_elems_axis[i_r, i_b] = soft_info.rod_elems_axis_ref[i_r]
             soft_state.rod_elems_twist_vel[i_r, i_b] = 0.0
             continue
+        if qd.static(mochi_config.use_sleeping):  # noqa: SIM102
+            if (
+                soft_info.rod_elems_L[i_r] > 0.0
+                and soft_state.entities_is_asleep[soft_info.rod_elems_entity_idx[i_r], i_b]
+            ):
+                soft_state.rod_elems_twist_vel[i_r, i_b] = 0.0
+                continue
         h = mochi_state.dt_stage[i_b]
         soft_state.rod_elems_twist_vel[i_r, i_b] = (
             soft_state.rod_elems_twist[i_r, i_b] - soft_state.rod_elems_twist_step_start[i_r, i_b]
@@ -3856,6 +3921,7 @@ def kernel_rod_post_stage(
     soft_info: MochiSoftInfo,
     soft_state: MochiSoftState,
     rigid_config: qd.template(),
+    mochi_config: qd.template(),
 ):
     func_rod_post_stage(
         0,
@@ -3866,6 +3932,7 @@ def kernel_rod_post_stage(
         soft_info,
         soft_state,
         rigid_config,
+        mochi_config,
     )
 
 

@@ -454,6 +454,7 @@ def kernel_step_graph(
                         soft_info,
                         soft_state,
                         rigid_config,
+                        mochi_config,
                     )
             func_update_kinematics(
                 mochi_state.all_envs,
@@ -734,11 +735,27 @@ def kernel_step_graph(
     )
     if qd.static(mochi_config.has_soft):
         func_soft_post_stage(
-            0, False, mochi_state.all_envs, mochi_state.n_envs_all, mochi_state, soft_info, soft_state, rigid_config
+            0,
+            False,
+            mochi_state.all_envs,
+            mochi_state.n_envs_all,
+            mochi_state,
+            soft_info,
+            soft_state,
+            rigid_config,
+            mochi_config,
         )
         if qd.static(has_rod):
             func_rod_post_stage(
-                0, False, mochi_state.all_envs, mochi_state.n_envs_all, mochi_state, soft_info, soft_state, rigid_config
+                0,
+                False,
+                mochi_state.all_envs,
+                mochi_state.n_envs_all,
+                mochi_state,
+                soft_info,
+                soft_state,
+                rigid_config,
+                mochi_config,
             )
     if qd.static(mochi_config.use_sleeping):
         func_update_sleep(
@@ -749,6 +766,7 @@ def kernel_step_graph(
             n_rigid_entities,
             dyn_state,
             dyn_info,
+            rigid_info,
             mochi_info,
             mochi_state,
             soft_info,
@@ -756,6 +774,7 @@ def kernel_step_graph(
             island_state,
             rigid_config,
             mochi_config.has_soft,
+            has_rod,
         )
     func_update_kinematics(
         mochi_state.all_envs,

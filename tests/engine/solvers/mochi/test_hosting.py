@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 import torch
 from genesis.engine.scene import SCENE_FORMAT
+from genesis.engine.solvers.kinematic_solver import KinematicScopedRenderContext
 
 from eden.engine.solvers.mochi import (
     MochiOptions,
@@ -146,6 +147,13 @@ def test_a_scene_without_the_solver_runs_the_upstream_code():
     assert not hasattr(scene, "mochi_solver")
     # Nothing is bound on the instance: these resolve to the classes' own methods.
     assert "add_entity" not in vars(scene) and "reset" not in vars(scene.sim)
+
+
+def test_importing_mochi_preserves_the_kinematic_render_context():
+    scene = gs.Scene(show_viewer=False)
+    scene.add_entity(gs.morphs.Box(size=(0.1, 0.1, 0.1)), material=gs.materials.Kinematic())
+    scene.build()
+    assert type(scene.sim.kinematic_solver.render_context) is KinematicScopedRenderContext
 
 
 def test_a_rigid_scene_loads_back_with_the_upstream_rigid_material(tmp_path):

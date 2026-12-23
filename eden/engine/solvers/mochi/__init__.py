@@ -49,6 +49,8 @@ _LAZY_NAMES = {
     "create_mochi_scene": "eden.engine.solvers.mochi.hosting",
     "find_mochi_solver": "eden.engine.solvers.mochi.hosting",
     "install_mochi_solver": "eden.engine.solvers.mochi.hosting",
+    "mesh_bandwidth": "eden.engine.solvers.mochi.mesh_utils",
+    "reorder_for_locality": "eden.engine.solvers.mochi.mesh_utils",
 }
 
 

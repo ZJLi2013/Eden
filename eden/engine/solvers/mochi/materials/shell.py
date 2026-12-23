@@ -84,6 +84,9 @@ class Shell(Base["MochiSoftEntity"]):
     collider_radius: PositiveFloat = 1e-2
     self_contact: StrictBool = False
     self_contact_exclusion_ratio: Annotated[ValidFloat, Field(gt=1.0)] = 1.5
+    reorder_for_locality: StrictBool = False
+    """Reorder mesh nodes (Reverse Cuthill-McKee) and triangles (lexicographic) at entity creation for better memory
+    locality in shell assembly and PCG, preserving triangle winding and visual-mesh mapping. Default is False."""
 
     def model_post_init(self, context: Any) -> None:
         super().model_post_init(context)

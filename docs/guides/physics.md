@@ -381,10 +381,18 @@ geometric mean), `penalty_coefficient` (`1e9` Pa/m), `penalty_smoothing_half_dis
 rigid/articulated colliders to eliminate static creep), `presliding_displacement` (`1e-4` m; elastic presliding
 radius when elasto-plastic contact friction is active), `viscous_friction`, `normal_viscous_damping` (the restitution
 knob), `max_alignment_normals`, `alignment_smoothing_fraction` (default `0.1`, smoothstep transition width around
-`max_alignment_normals`), `has_gravity` and `contact_layer`. `MochiRigidMaterialOptions` enables non-adjacent articulated self-contact by
+`max_alignment_normals`), `boundary_subsampling_density` (default `1.0`; fraction in `(0, 1]` of boundary faces kept
+as active contact samples, unsupported on rods), `boundary_subsampling_strategy`, `has_gravity` and `contact_layer`.
+Both sampling strategies preserve total area. `"uniform"` gives each face the same chance of selection and rescales
+the retained areas together. `"area_proportional"` samples by area and divides each selected area by its inclusion
+probability. Large faces selected with certainty keep their original area.
+`MochiRigidMaterialOptions` enables non-adjacent articulated self-contact by
 default (`self_contact=True`, excluding adjacent, fixed-joint/shapeless-bridged, equality-joined and MJCF-excluded link
-pairs); `MochiShellMaterialOptions` adds `membrane_collapse_barrier_scale` (`1e-3`) and
-`membrane_strain_stiffening_scale` (`0.0`); `MochiRodMaterialOptions` adds `axial_collapse_barrier_scale` (`1e-3`).
+pairs); `MochiElasticMaterialOptions` and `MochiShellMaterialOptions` add `reorder_for_locality` (default `False`;
+reorders mesh nodes by Reverse Cuthill-McKee and sorts elements lexicographically at entity creation for better memory
+locality while preserving orientation, winding, and visual-mesh mapping); `MochiShellMaterialOptions` adds
+`membrane_collapse_barrier_scale` (`1e-3`) and `membrane_strain_stiffening_scale` (`0.0`); `MochiRodMaterialOptions`
+adds `axial_collapse_barrier_scale` (`1e-3`).
 Contact between two layers or two rigid links is switched at runtime with
 `env.mochi_solver.enable_layer_contact(layer_a, layer_b, is_enabled)` /
 `env.mochi_solver.enable_link_contact(link_a, link_b, is_enabled)` (or `entity.set_link_contact_enabled(...)`), and
@@ -406,8 +414,13 @@ disable the relative check), the line search (`linesearch_type`: `"residual_norm
 (`integrator`: `"backward_euler"` or `"bdf2"`), friction regularization (`max_friction_anchors_per_sample`, default 4,
 for elasto-plastic contact anchors; `joint_friction_presliding_displacement`, default `1e-4` m/rad, for elasto-plastic
 dry joint friction via `default_dofs_frictionloss` / `set_dofs_frictionloss`), contact quadrature
-(`boundary_element_type`), soft joint limits (`joint_limit_stiffness`, default `1e4`), body sleeping
-(`use_sleeping`), divergence handling (`explosion_control`, default `True`) and the step kernel (`step_kernel`). The
+(`boundary_element_type`), soft joint limits (`joint_limit_stiffness`, default `1e4`), steady-state island sleeping
+(`use_sleeping`, default `False`; `sleep_min_steps`, default 20; `sleep_min_time`, default `0.2` s; `sleep_max_speed`,
+default `2e-5` m/s; `sleep_max_displacement`, default `1e-6` m; `sleep_rounding_noise_steps`, default `8.0` — checks
+both per-step speed and net window displacement with a separate rounding tolerance for each world axis.
+Rigid links use full collision bounds even when contact samples are subsampled. Slow creep stays awake while settled
+rigid stacks, articulated robots with shapeless mass links, deformables, and rods sleep and clear multistep history),
+divergence handling (`explosion_control`, default `True`) and the step kernel (`step_kernel`). The
 [API reference](../api/options/envs.md) documents every field. With `explosion_control`, a substep whose residual
 blows up is flagged: the env is put back to its previous pose with zero velocity and the error reaches Eden's
 solver-error handling below.
