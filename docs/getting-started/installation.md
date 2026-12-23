@@ -235,8 +235,9 @@ pip freeze | grep -E '^(torch|torchvision|triton) @' > rocm-constraints.txt
 PIP_CONSTRAINT=rocm-constraints.txt pip install eden-world
 ```
 
-Pick the wheels that match your ROCm version and Python from the
-[ROCm wheel index](https://repo.radeon.com/rocm/manylinux/); the ones above are for ROCm 7.2.4 and Python 3.12.
+Pick a compatible set of torch, torchvision and triton wheels for your ROCm and Python versions from the
+[ROCm wheel index](https://repo.radeon.com/rocm/manylinux/). Eden requires `torch>=2.9.2`. The wheels above
+are for ROCm 7.2.4 and Python 3.12.
 Keep `PIP_CONSTRAINT` set when you add extras later. Check that torch is still the ROCm build:
 
 ```bash
