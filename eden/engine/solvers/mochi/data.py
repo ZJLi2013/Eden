@@ -152,6 +152,12 @@ class MochiConfig(Config):
     max_friction_anchors_per_sample: int
     # any spherical joint present (3x3 rotational joint friction Hessian blocks are compiled only then)
     has_spherical_joints: bool
+    # any articulated LBS skin or blended outer skin present
+    has_skinned: bool
+    # any nested soft actor attached in an articulated actor's skinned frame
+    has_nested_soft: bool
+    # any outer skin blended over nested soft actor vertices
+    has_blended_skin: bool
 
 
 # =========================================== collision geometry ===========================================
@@ -761,6 +767,7 @@ class MochiHitReadback:
     # rigid samples on rigid colliders
     n_hits_total: qd.Tensor
     hit_link_a: qd.Tensor
+    hit_multi_link: qd.Tensor
     hit_geom_a: qd.Tensor
     hit_link_b: qd.Tensor
     hit_geom_b: qd.Tensor
@@ -793,6 +800,7 @@ def get_mochi_hit_readback(solver, max_hits, max_soft_hits, max_sc_hits, max_pc_
     return MochiHitReadback(
         n_hits_total=V(dtype=gs.qd_int, shape=(_B,)),
         hit_link_a=V(dtype=gs.qd_int, shape=(max_hits, _B)),
+        hit_multi_link=V(dtype=gs.qd_bool, shape=(max_hits, _B)),
         hit_geom_a=V(dtype=gs.qd_int, shape=(max_hits, _B)),
         hit_link_b=V(dtype=gs.qd_int, shape=(max_hits, _B)),
         hit_geom_b=V(dtype=gs.qd_int, shape=(max_hits, _B)),

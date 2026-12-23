@@ -404,6 +404,16 @@ Disabling either the layer pair or the entity pair suspends link overrides. Re-e
 A tetrahedral solid collider only detects samples inside its volume. Positive thresholds stop at the surface,
 and negative thresholds delay activation by the specified depth in the rest shape.
 
+An articulated `MochiRigidEntity` also supports **articulated LBS skins**, **nested soft actors**, and **blended outer
+skins** (configured from a pre-build hook before `env.build()`, see [Entities](entities.md#mochi-entities)):
+an LBS surface attached via `attach_skinned_mesh` deforms with the skeleton and projects contact forces and
+Gauss-Newton Hessians into joint DOFs; a tetrahedral `MochiSoftEntity` attached via `attach_nested` /
+`attach_nested_soft_actor` is solved directly in the skeleton's skinned coordinate frame with Dirichlet attachment
+nodes and exact 2×2 coupled Hessians (selecting `"auto"`, `"posed"`, or `"unposed"` stress and `"posed"` or
+`"unposed"` inertia); and passing `blend_soft_entities` / `blend_soft_verts` / `blend_weights` to
+`attach_skinned_mesh` wraps nested soft pads in a continuous outer skin (`x = T(q)(x_0 + alpha u)`) whose contact
+forces and stiffness propagate into both soft-pad DOFs and articulated joint DOFs.
+
 ### Solver options
 
 `MochiOptions` carries the Newton loop (`n_newton_iterations`, default 4; `newton_abs_tol`, `newton_rel_tol` — set `0` to

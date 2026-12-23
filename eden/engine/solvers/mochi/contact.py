@@ -616,6 +616,7 @@ def func_contact_eval_sample(
             i_h = qd.atomic_add(hit_readback.n_hits_total[i_b], 1)
             if i_h < max_hits:
                 hit_readback.hit_link_a[i_h, i_b] = i_la
+                hit_readback.hit_multi_link[i_h, i_b] = False
                 hit_readback.hit_geom_a[i_h, i_b] = i_ga
                 hit_readback.hit_link_b[i_h, i_b] = i_lb
                 hit_readback.hit_geom_b[i_h, i_b] = i_gb
@@ -1087,7 +1088,7 @@ def kernel_gather_contact_records(
             i_b,
             links_entity_idx[i_la],
             links_entity_idx[i_lb],
-            i_la,
+            -1 if hit_readback.hit_multi_link[i_h, i_b] else i_la,
             i_lb,
             hit_readback.hit_geom_a[i_h, i_b],
             hit_readback.hit_geom_b[i_h, i_b],

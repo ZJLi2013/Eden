@@ -70,6 +70,7 @@ from eden.engine.solvers.mochi.rod import (
 )
 from eden.engine.solvers.mochi.rod_solver import func_rod_band_solve
 from eden.engine.solvers.mochi.shell import func_shell_elastic, func_shell_rest_data, func_shell_strains
+from eden.engine.solvers.mochi.skinned import MochiSkinnedInfo, MochiSkinnedState, func_bone_lever_arm
 from eden.engine.solvers.mochi.soft_materials import (
     func_cofactor,
     func_elastic_energy,
@@ -375,6 +376,24 @@ def func_soft_sample_pos(i_s: int, verts_pos: qd.Tensor, i_b: int, soft_info: Mo
 
 
 @qd.func
+def func_soft_sample_normal_from(i_s: int, verts_pos: qd.Tensor, i_b: int, soft_info: MochiSoftInfo, EPS: float):
+    """Deformed unit normal of a contact sample from an arbitrary vertex position field."""
+    sample_verts = soft_info.samples_verts[i_s]
+    x0 = verts_pos[sample_verts[0], i_b]
+    x1 = verts_pos[sample_verts[1], i_b]
+    x2 = verts_pos[sample_verts[2], i_b]
+    normal = (x1 - x0).cross(x2 - x0)
+    # Samples carry a fourth vertex only when some entity has a contact skin.
+    if qd.static(sample_verts.n == 4):
+        i_k = soft_info.samples_skin_row[i_s]
+        if i_k >= 0:
+            x3 = verts_pos[sample_verts[3], i_b]
+            Ds = qd.Matrix.cols([x0 - x3, x1 - x3, x2 - x3])
+            normal = func_cofactor(Ds) @ soft_info.skin_normal_rest[i_k]
+    return gu.qd_normalize(normal, EPS)
+
+
+@qd.func
 def func_soft_sample_normal(i_s: int, i_b: int, soft_info: MochiSoftInfo, soft_state: MochiSoftState, EPS: float):
     """Deformed unit normal of a contact sample.
 
@@ -382,19 +401,7 @@ def func_soft_sample_normal(i_s: int, i_b: int, soft_info: MochiSoftInfo, soft_s
     the deformation F = Ds Dm^-1 of its tetrahedron, as F^-T n, whose direction is cof(Ds) Dm^T n (see
     build_skin_samples).
     """
-    sample_verts = soft_info.samples_verts[i_s]
-    x0 = soft_state.verts_pos[sample_verts[0], i_b]
-    x1 = soft_state.verts_pos[sample_verts[1], i_b]
-    x2 = soft_state.verts_pos[sample_verts[2], i_b]
-    normal = (x1 - x0).cross(x2 - x0)
-    # Samples carry a fourth vertex only when some entity has a contact skin.
-    if qd.static(sample_verts.n == 4):
-        i_k = soft_info.samples_skin_row[i_s]
-        if i_k >= 0:
-            x3 = soft_state.verts_pos[sample_verts[3], i_b]
-            Ds = qd.Matrix.cols([x0 - x3, x1 - x3, x2 - x3])
-            normal = func_cofactor(Ds) @ soft_info.skin_normal_rest[i_k]
-    return gu.qd_normalize(normal, EPS)
+    return func_soft_sample_normal_from(i_s, soft_state.verts_pos, i_b, soft_info, EPS)
 
 
 @qd.func
@@ -823,6 +830,7 @@ def func_soft_assemble_elements(
     mochi_state: MochiState,
     soft_info: MochiSoftInfo,
     soft_state: MochiSoftState,
+    skinned_info: MochiSkinnedInfo,
     rigid_config: qd.template(),
     mochi_config: qd.template(),
     assem_obj: qd.template(),
@@ -853,6 +861,9 @@ def func_soft_assemble_elements(
             if soft_state.entities_is_asleep[i_e, i_b]:
                 continue
         i_e = soft_info.elems_entity_idx[i_el]
+        if qd.static(mochi_config.has_nested_soft):  # noqa: SIM102
+            if skinned_info.soft_is_nested[i_e]:
+                continue
         v = soft_info.elems_v[i_el]
         h = mochi_state.dt_stage[i_b]
         rho = soft_info.entities_rho[i_e]
@@ -969,6 +980,7 @@ def kernel_soft_assemble_elements(
     mochi_state: MochiState,
     soft_info: MochiSoftInfo,
     soft_state: MochiSoftState,
+    skinned_info: MochiSkinnedInfo,
     rigid_config: qd.template(),
     mochi_config: qd.template(),
     assem_obj: qd.template(),
@@ -985,6 +997,7 @@ def kernel_soft_assemble_elements(
         mochi_state,
         soft_info,
         soft_state,
+        skinned_info,
         rigid_config,
         mochi_config,
         assem_obj,
@@ -1056,9 +1069,13 @@ def func_soft_conservative_bounds(
     envs: qd.Tensor,
     n_envs: qd.Tensor,
     mochi_info: MochiInfo,
+    contact_state: MochiContactState,
     soft_info: MochiSoftInfo,
     soft_state: MochiSoftState,
+    skinned_info: MochiSkinnedInfo,
+    skinned_state: MochiSkinnedState,
     rigid_config: qd.template(),
+    mochi_config: qd.template(),
 ):
     """World bounds of every deformable entity that hold for the whole step, from the stage-start positions and
     velocities of its vertices and contact-skin samples.
@@ -1078,15 +1095,29 @@ def func_soft_conservative_bounds(
     for i_v, i_slot in qd.ndrange(n_verts, n_envs[None]) if qd.static(not per_env) else qd.ndrange(n_verts, 1):
         i_b = envs[i_slot] if qd.static(not per_env) else i_b_env
         i_e = soft_info.verts_entity_idx[i_v]
+        pos = soft_state.verts_pos_stage_start[i_v, i_b]
+        lower = pos
+        upper = pos
         speed = soft_state.verts_vel_stage_start[i_v, i_b].norm()
+        bone_pad = gs.qd_float(0.0)
+        if qd.static(mochi_config.has_nested_soft):  # noqa: SIM102
+            if skinned_info.soft_is_nested[i_e]:
+                # The posed vertices already include prescribed targets. Their displacement can exceed
+                # the velocity prediction even at rest, so bound both poses before adding motion padding.
+                start = skinned_state.soft_verts_posed_pos_stage_start[i_v, i_b]
+                current = skinned_state.soft_verts_posed_pos[i_v, i_b]
+                lower = qd.min(start, current)
+                upper = qd.max(start, current)
+                speed = skinned_state.soft_verts_posed_vel_stage_start[i_v, i_b].norm()
+                for kb in range(skinned_info.soft_vert_bone_start[i_v], skinned_info.soft_vert_bone_end[i_v]):
+                    bone_pad = qd.max(bone_pad, contact_state.links_step_pad[skinned_info.soft_bone_link[kb], i_b])
         speed = CONSERVATIVE_SPEED_SCALE * speed + CONSERVATIVE_MAX_ACCEL * dt
         if soft_info.entities_has_gravity[i_e]:
             speed += mochi_info.gravity[i_b].norm() * dt
-        pad = margin + speed * dt
-        pos = soft_state.verts_pos_stage_start[i_v, i_b]
+        pad = margin + speed * dt + bone_pad
         for k in qd.static(range(3)):
-            qd.atomic_min(soft_state.entities_step_aabb_min[i_e, i_b][k], pos[k] - pad)
-            qd.atomic_max(soft_state.entities_step_aabb_max[i_e, i_b][k], pos[k] + pad)
+            qd.atomic_min(soft_state.entities_step_aabb_min[i_e, i_b][k], lower[k] - pad)
+            qd.atomic_max(soft_state.entities_step_aabb_max[i_e, i_b][k], upper[k] + pad)
     # A contact-skin sample outside the tetrahedral mesh extrapolates from its tetrahedron, out of the vertex bounds.
     # Its speed is at most the weighted sum of the vertex speeds.
     qd.loop_config(serialize=qd.static(rigid_config.para_level < gs.PARA_LEVEL.PARTIAL))
@@ -1117,9 +1148,13 @@ def func_soft_conservative_bounds(
 def kernel_soft_conservative_bounds(
     mochi_state: MochiState,
     mochi_info: MochiInfo,
+    contact_state: MochiContactState,
     soft_info: MochiSoftInfo,
     soft_state: MochiSoftState,
+    skinned_info: MochiSkinnedInfo,
+    skinned_state: MochiSkinnedState,
     rigid_config: qd.template(),
+    mochi_config: qd.template(),
 ):
     func_soft_conservative_bounds(
         0,
@@ -1127,9 +1162,13 @@ def kernel_soft_conservative_bounds(
         mochi_state.all_envs,
         mochi_state.n_envs_all,
         mochi_info,
+        contact_state,
         soft_info,
         soft_state,
+        skinned_info,
+        skinned_state,
         rigid_config,
+        mochi_config,
     )
 
 
@@ -1148,6 +1187,7 @@ def func_soft_broadphase(
     soft_state: MochiSoftState,
     rigid_config: qd.template(),
     errno: qd.Tensor,
+    readback: qd.template(),
 ):
     """Enumerate the (deformable entity, collider geom) pairs whose conservative bounds overlap within the step."""
     n_entities = soft_state.entities_step_aabb_min.shape[0]
@@ -1175,7 +1215,9 @@ def func_soft_broadphase(
         if not soft_info.entities_links_pair_enabled[i_e, i_lb]:
             continue
         if mochi_info.geoms.collider_type[i_gb] != COLLIDER_TYPE.PLANE:
-            band = contact_state.links_step_pad[i_lb, i_b] + qd.max(mochi_info.geoms.penalty_threshold[i_gb], 0.0)
+            band = qd.max(mochi_info.geoms.penalty_threshold[i_gb], 0.0)
+            if qd.static(not readback):
+                band += contact_state.links_step_pad[i_lb, i_b]
             geom_min = dyn_state.geoms.aabb_min[i_gb, i_b] - band
             geom_max = dyn_state.geoms.aabb_max[i_gb, i_b] + band
             if (soft_state.entities_step_aabb_max[i_e, i_b] < geom_min).any():
@@ -1205,9 +1247,28 @@ def kernel_soft_broadphase(
     contact_state: MochiContactState,
     soft_info: MochiSoftInfo,
     soft_state: MochiSoftState,
+    skinned_info: MochiSkinnedInfo,
+    skinned_state: MochiSkinnedState,
     rigid_config: qd.template(),
     errno: qd.Tensor,
+    readback: qd.template(),
 ):
+    if qd.static(readback):
+        # A pose edit can bring a previously culled pair into contact. Bound the current samples,
+        # including embedded contact skins whose samples can lie outside the tetrahedral mesh.
+        for i_e, i_b in qd.ndrange(soft_state.entities_step_aabb_min.shape[0], mochi_state.n_envs_all[None]):
+            lower = qd.Vector([gs.qd_float(1e30)] * 3, dt=gs.qd_float)
+            upper = -lower
+            for i_s in range(soft_info.entities_sample_start[i_e], soft_info.entities_sample_end[i_e]):
+                pos = qd.Vector.zero(gs.qd_float, 3)
+                if skinned_info.soft_is_nested[i_e]:
+                    pos = func_soft_sample_pos(i_s, skinned_state.soft_verts_posed_pos, i_b, soft_info)
+                else:
+                    pos = func_soft_sample_pos(i_s, soft_state.verts_pos, i_b, soft_info)
+                lower = qd.min(lower, pos)
+                upper = qd.max(upper, pos)
+            soft_state.entities_step_aabb_min[i_e, i_b] = lower
+            soft_state.entities_step_aabb_max[i_e, i_b] = upper
     func_soft_broadphase(
         0,
         False,
@@ -1222,7 +1283,41 @@ def kernel_soft_broadphase(
         soft_state,
         rigid_config,
         errno,
+        readback,
     )
+
+
+@qd.func
+def _add_soft_sample_residual(
+    i_v,
+    i_b,
+    g,
+    dst: qd.Tensor,
+    link_dst: qd.Tensor,
+    dyn_state: DynState,
+    mochi_info: MochiInfo,
+    soft_info: MochiSoftInfo,
+    soft_state: MochiSoftState,
+    skinned_info: MochiSkinnedInfo,
+    skinned_state: MochiSkinnedState,
+    mochi_config: qd.template(),
+):
+    """Pull a world-space sample gradient back to the soft vertex and all of its parent links."""
+    local = g
+    if qd.static(mochi_config.has_nested_soft):
+        if skinned_info.soft_is_nested[soft_info.verts_entity_idx[i_v]]:
+            local = skinned_state.soft_verts_skin_J[i_v, i_b].transpose() @ g
+            p_v = soft_state.verts_pos[i_v, i_b]
+            for kb in range(skinned_info.soft_vert_bone_start[i_v], skinned_info.soft_vert_bone_end[i_v]):
+                i_l = skinned_info.soft_bone_link[kb]
+                if mochi_info.links.is_dynamic[i_l]:
+                    r = func_bone_lever_arm(p_v, i_l, i_b, dyn_state, skinned_info, mochi_info.EPS[None])
+                    f = skinned_info.soft_bone_weight[kb] * g
+                    torque = r.cross(f)
+                    for k in qd.static(range(3)):
+                        qd.atomic_add(link_dst[i_l, i_b][k], f[k])
+                        qd.atomic_add(link_dst[i_l, i_b][k + 3], torque[k])
+    func_add_soft_vec(dst, i_v, i_b, local, soft_info)
 
 
 @qd.func
@@ -1238,6 +1333,8 @@ def func_soft_contact_eval(
     mochi_state: MochiState,
     soft_info: MochiSoftInfo,
     soft_state: MochiSoftState,
+    skinned_info: MochiSkinnedInfo,
+    skinned_state: MochiSkinnedState,
     hit_readback: MochiHitReadback,
     rigid_config: qd.template(),
     mochi_config: qd.template(),
@@ -1282,7 +1379,13 @@ def func_soft_contact_eval(
 
         sample_verts = soft_info.samples_verts[i_s]
         bary = soft_info.samples_bary[i_s]
+        is_nested = False
+        if qd.static(mochi_config.has_nested_soft):
+            is_nested = skinned_info.soft_is_nested[i_e]
         pos = func_soft_sample_pos(i_s, soft_state.verts_pos, i_b, soft_info)
+        if qd.static(mochi_config.has_nested_soft):  # noqa: SIM102
+            if is_nested:
+                pos = func_soft_sample_pos(i_s, skinned_state.soft_verts_posed_pos, i_b, soft_info)
         thr = mochi_info.geoms.penalty_threshold[i_gb]
         h = mochi_info.geoms.penalty_smoothing_half_distance[i_gb]
         # Contact range: the penalty and its derivatives vanish beyond the threshold (mochi's detection range).
@@ -1305,10 +1408,16 @@ def func_soft_contact_eval(
         # Colliding normal of the deformed sample and stage displacement of the sample, in the collider frame. Shell
         # and rod samples carry no orientation: the collider gradient serves as their normal.
         normal_world = func_soft_sample_normal(i_s, i_b, soft_info, soft_state, EPS)
+        pos_start = func_soft_sample_pos(i_s, soft_state.verts_pos_stage_start, i_b, soft_info)
+        if qd.static(mochi_config.has_nested_soft):  # noqa: SIM102
+            if is_nested:
+                normal_world = func_soft_sample_normal_from(
+                    i_s, skinned_state.soft_verts_posed_pos, i_b, soft_info, EPS
+                )
+                pos_start = func_soft_sample_pos(i_s, skinned_state.soft_verts_posed_pos_stage_start, i_b, soft_info)
         normal_geom = gu.qd_inv_transform_by_quat(normal_world, quat_g)
         if soft_info.entities_kind[i_e] != SOFT_KIND_SOLID:
             normal_geom = -gu.qd_normalize(grad, EPS)
-        pos_start = func_soft_sample_pos(i_s, soft_state.verts_pos_stage_start, i_b, soft_info)
         pos_geom_start = gu.qd_inv_transform_by_trans_quat(
             pos_start, mochi_state.geoms_pos_stage_start[i_gb, i_b], mochi_state.geoms_quat_stage_start[i_gb, i_b]
         )
@@ -1385,12 +1494,42 @@ def func_soft_contact_eval(
 
         if qd.static(assem_res):
             for i in qd.static(range(sample_verts.n)):
-                func_add_soft_vec(mochi_state.res, sample_verts[i], i_b, -(w * bary[i]) * force, soft_info)
+                i_v = sample_verts[i]
+                g_i = -(w * bary[i]) * force
+                _add_soft_sample_residual(
+                    i_v,
+                    i_b,
+                    g_i,
+                    mochi_state.res,
+                    mochi_state.links_res,
+                    dyn_state,
+                    mochi_info,
+                    soft_info,
+                    soft_state,
+                    skinned_info,
+                    skinned_state,
+                    mochi_config,
+                )
         if qd.static(assem_obj):
             force_diss = R_g @ f_diss_geom
             qd.atomic_add(mochi_state.non_pot_obj[i_b], w * e_diss)
             for i in qd.static(range(sample_verts.n)):
-                func_add_soft_vec(mochi_state.non_pot_res, sample_verts[i], i_b, -(w * bary[i]) * force_diss, soft_info)
+                i_v = sample_verts[i]
+                g_diss = -(w * bary[i]) * force_diss
+                _add_soft_sample_residual(
+                    i_v,
+                    i_b,
+                    g_diss,
+                    mochi_state.non_pot_res,
+                    mochi_state.links_non_pot_res,
+                    dyn_state,
+                    mochi_info,
+                    soft_info,
+                    soft_state,
+                    skinned_info,
+                    skinned_state,
+                    mochi_config,
+                )
             if not is_static_b:
                 wf_diss = w * force_diss
                 wq_diss = w * r_b.cross(force_diss)
@@ -1405,11 +1544,22 @@ def func_soft_contact_eval(
         # The three per-pair Hessian sums are read by kernel_soft_pairs_to_blocks under the same flag, and they carry
         # most of the atomic traffic of this kernel: the line search re-evaluates contact for the residual alone.
         if assem_dres:
-            qd.atomic_add(soft_state.acc_D[i_p, i_b], func_mat3_to_sym6(D))
-            qd.atomic_add(soft_state.acc_SD[i_p, i_b], S_b @ D)
-            qd.atomic_add(soft_state.acc_SDS[i_p, i_b], func_mat3_to_sym6(S_b @ D @ S_b))
+            if not is_nested:
+                qd.atomic_add(soft_state.acc_D[i_p, i_b], func_mat3_to_sym6(D))
+                qd.atomic_add(soft_state.acc_SD[i_p, i_b], S_b @ D)
+                qd.atomic_add(soft_state.acc_SDS[i_p, i_b], func_mat3_to_sym6(S_b @ D @ S_b))
             for i in qd.static(range(sample_verts.n)):
-                qd.atomic_add(soft_state.verts_H_diag[sample_verts[i], i_b], (bary[i] * bary[i]) * D)
+                i_v = sample_verts[i]
+                if qd.static(mochi_config.has_nested_soft):
+                    if is_nested:
+                        J_i = skinned_state.soft_verts_skin_J[i_v, i_b]
+                        qd.atomic_add(
+                            soft_state.verts_H_diag[i_v, i_b], (bary[i] * bary[i]) * (J_i.transpose() @ D @ J_i)
+                        )
+                    else:
+                        qd.atomic_add(soft_state.verts_H_diag[i_v, i_b], (bary[i] * bary[i]) * D)
+                else:
+                    qd.atomic_add(soft_state.verts_H_diag[i_v, i_b], (bary[i] * bary[i]) * D)
         if assem_dres or record:
             i_h = qd.atomic_add(soft_state.n_soft_hits[i_b], 1)
             if i_h < max_hits:
@@ -1440,6 +1590,8 @@ def kernel_soft_contact_eval(
     mochi_state: MochiState,
     soft_info: MochiSoftInfo,
     soft_state: MochiSoftState,
+    skinned_info: MochiSkinnedInfo,
+    skinned_state: MochiSkinnedState,
     hit_readback: MochiHitReadback,
     rigid_config: qd.template(),
     mochi_config: qd.template(),
@@ -1463,6 +1615,8 @@ def kernel_soft_contact_eval(
         mochi_state,
         soft_info,
         soft_state,
+        skinned_info,
+        skinned_state,
         hit_readback,
         rigid_config,
         mochi_config,
@@ -1772,7 +1926,9 @@ def func_soft_matvec(
     mochi_state: MochiState,
     soft_info: MochiSoftInfo,
     soft_state: MochiSoftState,
+    skinned_info: MochiSkinnedInfo,
     rigid_config: qd.template(),
+    mochi_config: qd.template(),
 ):
     """Accumulate dst += H_soft src for the running conjugate gradient environments: element blocks, per-sample
     vertex blocks b_i b_j D and the coupling with the collider links -b_i D J_b; fixed vertices act as identity rows.
@@ -1845,6 +2001,9 @@ def func_soft_matvec(
             i_h = i_x
             if i_h < soft_state.n_soft_hits[i_b]:
                 i_s = soft_state.hit_sample[i_h, i_b]
+                if qd.static(mochi_config.has_nested_soft):  # noqa: SIM102
+                    if skinned_info.soft_is_nested[soft_info.samples_entity_idx[i_s]]:
+                        continue
                 sample_verts = soft_info.samples_verts[i_s]
                 bary = soft_info.samples_bary[i_s]
                 D = func_sym6_to_mat3(soft_state.hit_D[i_h, i_b])
@@ -1873,6 +2032,14 @@ def func_soft_matvec(
             if i_h < soft_state.n_sc_hits[i_b]:
                 D = func_sym6_to_mat3(soft_state.sc_hit_D[i_h, i_b])
                 kind_a = soft_state.sc_hit_kind_a[i_h, i_b]
+                if qd.static(mochi_config.has_nested_soft):
+                    if (
+                        kind_a == 1
+                        and skinned_info.soft_is_nested[
+                            soft_info.samples_entity_idx[soft_state.sc_hit_sample_a[i_h, i_b]]
+                        ]
+                    ):
+                        continue
                 i_la = soft_state.sc_hit_link_a[i_h, i_b]
                 r_a = soft_state.sc_hit_r_a[i_h, i_b]
                 v_b = soft_info.elems_v[soft_state.sc_hit_elem_b[i_h, i_b]]
@@ -2027,7 +2194,9 @@ def func_soft_condense_dense(
     soft_info: MochiSoftInfo,
     soft_state: MochiSoftState,
     island_state: MochiIslandState,
+    skinned_info: MochiSkinnedInfo,
     rigid_config: qd.template(),
+    mochi_config: qd.template(),
 ):
     """Add the deformable blocks to the dense Hessian of every running environment and impose the Dirichlet rows and
     columns (zero off-diagonal, unit diagonal) of the fixed vertices.
@@ -2057,6 +2226,9 @@ def func_soft_condense_dense(
         if not (mochi_state.is_active[i_b] and island_state.uses_dense[i_b]) or i_h >= soft_state.n_soft_hits[i_b]:
             continue
         i_s = soft_state.hit_sample[i_h, i_b]
+        if qd.static(mochi_config.has_nested_soft):  # noqa: SIM102
+            if skinned_info.soft_is_nested[soft_info.samples_entity_idx[i_s]]:
+                continue
         sample_verts = soft_info.samples_verts[i_s]
         bary = soft_info.samples_bary[i_s]
         D = func_sym6_to_mat3(soft_state.hit_D[i_h, i_b])
@@ -2104,6 +2276,10 @@ def func_soft_condense_dense(
                     for c in qd.static(range(3)):
                         qd.atomic_add(mochi_state.H_dense[i_b, j_d + r, l_d + c], bary_b[j] * bary_b[l] * D[r, c])
         if kind_a == 1:
+            # The collider-collider block above is common. The remaining nested blocks use the skin Jacobian.
+            if qd.static(mochi_config.has_nested_soft):
+                if skinned_info.soft_is_nested[soft_info.samples_entity_idx[soft_state.sc_hit_sample_a[i_h, i_b]]]:
+                    continue
             sample_verts_a = soft_info.samples_verts[soft_state.sc_hit_sample_a[i_h, i_b]]
             bary_a = soft_info.samples_bary[soft_state.sc_hit_sample_a[i_h, i_b]]
             for i in qd.static(range(sample_verts_a.n)):
@@ -2229,7 +2405,9 @@ def kernel_soft_condense_dense(
     soft_info: MochiSoftInfo,
     soft_state: MochiSoftState,
     island_state: MochiIslandState,
+    skinned_info: MochiSkinnedInfo,
     rigid_config: qd.template(),
+    mochi_config: qd.template(),
 ):
     func_soft_condense_dense(
         0,
@@ -2242,7 +2420,9 @@ def kernel_soft_condense_dense(
         soft_info,
         soft_state,
         island_state,
+        skinned_info,
         rigid_config,
+        mochi_config,
     )
 
 
@@ -2457,7 +2637,10 @@ def kernel_soft_get_state_render(
     vverts_bary: qd.Tensor,
     soft_info: MochiSoftInfo,
     soft_state: MochiSoftState,
+    skinned_info: MochiSkinnedInfo,
+    skinned_state: MochiSkinnedState,
     rigid_config: qd.template(),
+    has_nested_soft: qd.template(),
 ):
     n_vverts = vverts_vert_idx.shape[0]
     _B = soft_state.verts_pos.shape[1]
@@ -2469,10 +2652,21 @@ def kernel_soft_get_state_render(
             # An embedded render vertex follows the barycentric combination of its element's nodes.
             v = soft_info.elems_v[i_el]
             bary = vverts_bary[i_vv]
+            is_nested = False
+            if qd.static(has_nested_soft):
+                is_nested = skinned_info.soft_is_nested[soft_info.elems_entity_idx[i_el]]
             for k in qd.static(range(4)):
-                pos += bary[k] * soft_state.verts_pos[v[k], i_b]
+                vp = soft_state.verts_pos[v[k], i_b]
+                if qd.static(has_nested_soft):  # noqa: SIM102
+                    if is_nested:
+                        vp = skinned_state.soft_verts_posed_pos[v[k], i_b]
+                pos += bary[k] * vp
         else:
-            pos = soft_state.verts_pos[vverts_vert_idx[i_vv], i_b]
+            i_v = vverts_vert_idx[i_vv]
+            pos = soft_state.verts_pos[i_v, i_b]
+            if qd.static(has_nested_soft):  # noqa: SIM102
+                if skinned_info.soft_is_nested[soft_info.verts_entity_idx[i_v]]:
+                    pos = skinned_state.soft_verts_posed_pos[i_v, i_b]
         for k in qd.static(range(3)):
             vverts_render[i_vv, i_b][k] = qd.cast(pos[k], qd.f32)
 
@@ -2770,6 +2964,8 @@ def func_soft_collider_eval(
     mochi_state: MochiState,
     soft_info: MochiSoftInfo,
     soft_state: MochiSoftState,
+    skinned_info: MochiSkinnedInfo,
+    skinned_state: MochiSkinnedState,
     hit_readback: MochiHitReadback,
     rigid_config: qd.template(),
     mochi_config: qd.template(),
@@ -2806,6 +3002,15 @@ def func_soft_collider_eval(
         kind_a, i_la, e_a, i_sample, pos, pos_start, normal_a0, w, k_a, falloff_a, mu_a, c_visc_a, c_ndamp_a = (
             func_query_point(i_q, i_b, dyn_state, mochi_info, mochi_state, soft_info, soft_state, EPS)
         )
+        if qd.static(mochi_config.has_nested_soft):
+            if kind_a == 1 and skinned_info.soft_is_nested[e_a]:
+                pos = func_soft_sample_pos(i_sample, skinned_state.soft_verts_posed_pos, i_b, soft_info)
+                pos_start = func_soft_sample_pos(
+                    i_sample, skinned_state.soft_verts_posed_pos_stage_start, i_b, soft_info
+                )
+                normal_a0 = func_soft_sample_normal_from(
+                    i_sample, skinned_state.soft_verts_posed_pos, i_b, soft_info, EPS
+                )
         # Descend the hierarchy: a node whose deformed bounds do not contain the sample is skipped with its subtree.
         brute_force = soft_info.tet_tree_brute_force[None] != 0
         i_node = 0
@@ -2937,9 +3142,21 @@ def func_soft_collider_eval(
                                 sample_verts = soft_info.samples_verts[i_sample]
                                 bary = soft_info.samples_bary[i_sample]
                                 for i in qd.static(range(sample_verts.n)):
-                                    func_add_soft_vec(
-                                        mochi_state.non_pot_res, sample_verts[i], i_b, -(bary[i]) * wf_diss, soft_info
+                                    _add_soft_sample_residual(
+                                        sample_verts[i],
+                                        i_b,
+                                        -bary[i] * wf_diss,
+                                        mochi_state.non_pot_res,
+                                        mochi_state.links_non_pot_res,
+                                        dyn_state,
+                                        mochi_info,
+                                        soft_info,
+                                        soft_state,
+                                        skinned_info,
+                                        skinned_state,
+                                        mochi_config,
                                     )
+
                             for j in qd.static(range(4)):
                                 func_add_soft_vec(mochi_state.non_pot_res, v[j], i_b, bary_b[j] * wf_diss, soft_info)
                         if qd.static(assem_res):
@@ -2953,7 +3170,20 @@ def func_soft_collider_eval(
                                 sample_verts = soft_info.samples_verts[i_sample]
                                 bary = soft_info.samples_bary[i_sample]
                                 for i in qd.static(range(sample_verts.n)):
-                                    func_add_soft_vec(mochi_state.res, sample_verts[i], i_b, -(bary[i]) * wf, soft_info)
+                                    _add_soft_sample_residual(
+                                        sample_verts[i],
+                                        i_b,
+                                        -bary[i] * wf,
+                                        mochi_state.res,
+                                        mochi_state.links_res,
+                                        dyn_state,
+                                        mochi_info,
+                                        soft_info,
+                                        soft_state,
+                                        skinned_info,
+                                        skinned_state,
+                                        mochi_config,
+                                    )
                             for j in qd.static(range(4)):
                                 func_add_soft_vec(mochi_state.res, v[j], i_b, bary_b[j] * wf, soft_info)
                         if assem_dres:
@@ -2973,8 +3203,13 @@ def func_soft_collider_eval(
                                 sample_verts = soft_info.samples_verts[i_sample]
                                 bary = soft_info.samples_bary[i_sample]
                                 for i in qd.static(range(sample_verts.n)):
+                                    block = D
+                                    if qd.static(mochi_config.has_nested_soft):
+                                        if skinned_info.soft_is_nested[e_a]:
+                                            J = skinned_state.soft_verts_skin_J[sample_verts[i], i_b]
+                                            block = J.transpose() @ D @ J
                                     qd.atomic_add(
-                                        soft_state.verts_H_diag[sample_verts[i], i_b], (bary[i] * bary[i]) * D
+                                        soft_state.verts_H_diag[sample_verts[i], i_b], (bary[i] * bary[i]) * block
                                     )
                             for j in qd.static(range(4)):
                                 qd.atomic_add(soft_state.verts_H_diag[v[j], i_b], (bary_b[j] * bary_b[j]) * D)
@@ -3016,6 +3251,8 @@ def kernel_soft_collider_eval(
     mochi_state: MochiState,
     soft_info: MochiSoftInfo,
     soft_state: MochiSoftState,
+    skinned_info: MochiSkinnedInfo,
+    skinned_state: MochiSkinnedState,
     hit_readback: MochiHitReadback,
     rigid_config: qd.template(),
     mochi_config: qd.template(),
@@ -3037,6 +3274,8 @@ def kernel_soft_collider_eval(
         mochi_state,
         soft_info,
         soft_state,
+        skinned_info,
+        skinned_state,
         hit_readback,
         rigid_config,
         mochi_config,
@@ -4408,6 +4647,8 @@ def func_soft_update_friction_anchors(
     mochi_state: MochiState,
     soft_info: MochiSoftInfo,
     soft_state: MochiSoftState,
+    skinned_info: MochiSkinnedInfo,
+    skinned_state: MochiSkinnedState,
     rigid_config: qd.template(),
     mochi_config: qd.template(),
     max_samples_per_entity: int,
@@ -4455,7 +4696,13 @@ def func_soft_update_friction_anchors(
             continue
         if soft_info.entities_friction[i_e] <= 0.0 or mochi_info.geoms.friction[i_gb] <= 0.0:
             continue
+        is_nested = False
+        if qd.static(mochi_config.has_nested_soft):
+            is_nested = skinned_info.soft_is_nested[i_e]
         pos = func_soft_sample_pos(i_s, soft_state.verts_pos, i_b, soft_info)
+        if qd.static(mochi_config.has_nested_soft):  # noqa: SIM102
+            if is_nested:
+                pos = func_soft_sample_pos(i_s, skinned_state.soft_verts_posed_pos, i_b, soft_info)
         thr = mochi_info.geoms.penalty_threshold[i_gb]
         aabb_pad = qd.max(thr, 0.0)
         if mochi_info.geoms.collider_type[i_gb] != COLLIDER_TYPE.PLANE:
@@ -4470,6 +4717,13 @@ def func_soft_update_friction_anchors(
         if not is_valid or d >= thr:
             continue
         normal_world = func_soft_sample_normal(i_s, i_b, soft_info, soft_state, EPS)
+        pos_start = func_soft_sample_pos(i_s, soft_state.verts_pos_stage_start, i_b, soft_info)
+        if qd.static(mochi_config.has_nested_soft):  # noqa: SIM102
+            if is_nested:
+                normal_world = func_soft_sample_normal_from(
+                    i_s, skinned_state.soft_verts_posed_pos, i_b, soft_info, EPS
+                )
+                pos_start = func_soft_sample_pos(i_s, skinned_state.soft_verts_posed_pos_stage_start, i_b, soft_info)
         normal_geom = gu.qd_inv_transform_by_quat(normal_world, quat_g)
         if soft_info.entities_kind[i_e] != SOFT_KIND_SOLID:
             normal_geom = -gu.qd_normalize(grad, EPS)
@@ -4481,7 +4735,6 @@ def func_soft_update_friction_anchors(
         has_normal, normal = compute_dissipation_normal(grad, normal_geom, EPS, mochi_config)
         if not has_normal:
             continue
-        pos_start = func_soft_sample_pos(i_s, soft_state.verts_pos_stage_start, i_b, soft_info)
         pos_geom_start = gu.qd_inv_transform_by_trans_quat(
             pos_start, mochi_state.geoms_pos_stage_start[i_gb, i_b], mochi_state.geoms_quat_stage_start[i_gb, i_b]
         )
@@ -4549,6 +4802,8 @@ def kernel_soft_update_friction_anchors(
     mochi_state: MochiState,
     soft_info: MochiSoftInfo,
     soft_state: MochiSoftState,
+    skinned_info: MochiSkinnedInfo,
+    skinned_state: MochiSkinnedState,
     rigid_config: qd.template(),
     mochi_config: qd.template(),
     max_samples_per_entity: int,
@@ -4566,6 +4821,8 @@ def kernel_soft_update_friction_anchors(
         mochi_state,
         soft_info,
         soft_state,
+        skinned_info,
+        skinned_state,
         rigid_config,
         mochi_config,
         max_samples_per_entity,

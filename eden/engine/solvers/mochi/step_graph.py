@@ -57,6 +57,19 @@ from eden.engine.solvers.mochi.newton import (
     func_store_initial_norms,
     func_update_linear_tolerance,
 )
+from eden.engine.solvers.mochi.skinned import (
+    MochiSkinnedInfo,
+    MochiSkinnedState,
+    func_nested_soft_post_stage,
+    func_nested_soft_step_start,
+    func_skinned_broadphase,
+    func_skinned_condense_dense,
+    func_skinned_conservative_bounds,
+    func_skinned_store_stage_start,
+    func_skinned_update_friction_anchors,
+    func_update_nested_posed,
+    func_update_skinned_verts,
+)
 from eden.engine.solvers.mochi.sleep import func_update_sleep
 from eden.engine.solvers.mochi.soft import (
     func_attachments_stage_start,
@@ -219,6 +232,8 @@ def kernel_step_graph(
     eq_state: MochiEqualitiesState,
     soft_info: MochiSoftInfo,
     soft_state: MochiSoftState,
+    skinned_info: MochiSkinnedInfo,
+    skinned_state: MochiSkinnedState,
     rigid_config: qd.template(),
     mochi_config: qd.template(),
     has_shell: qd.template(),
@@ -231,6 +246,7 @@ def kernel_step_graph(
     n_pcg: int,
     n_pcg_rounds: int,
     max_samples_per_soft_entity: int,
+    max_samples_per_skin: int,
     errno: qd.Tensor,
 ):
     # ---- prologue: stage start, kinematics, conservative bounds, candidate pairs and islands (every environment) ----
@@ -288,6 +304,38 @@ def kernel_step_graph(
     func_store_stage_start_poses(
         0, False, mochi_state.all_envs, mochi_state.n_envs_all, dyn_state, mochi_state, rigid_config
     )
+    if qd.static(mochi_config.has_nested_soft):
+        func_nested_soft_step_start(
+            0,
+            False,
+            mochi_state.all_envs,
+            mochi_state.n_envs_all,
+            dyn_state,
+            mochi_info,
+            mochi_state,
+            soft_info,
+            soft_state,
+            skinned_info,
+            skinned_state,
+            rigid_config,
+            mochi_config,
+        )
+    if qd.static(mochi_config.has_skinned):
+        func_skinned_store_stage_start(
+            0,
+            False,
+            mochi_state.all_envs,
+            mochi_state.n_envs_all,
+            dyn_state,
+            mochi_info,
+            mochi_state,
+            soft_info,
+            soft_state,
+            skinned_info,
+            skinned_state,
+            rigid_config,
+            mochi_config,
+        )
     if qd.static(mochi_config.has_equalities):
         func_equalities_stage_start(
             0,
@@ -341,7 +389,18 @@ def kernel_step_graph(
     )
     if qd.static(mochi_config.has_soft):
         func_soft_conservative_bounds(
-            0, False, mochi_state.all_envs, mochi_state.n_envs_all, mochi_info, soft_info, soft_state, rigid_config
+            0,
+            False,
+            mochi_state.all_envs,
+            mochi_state.n_envs_all,
+            mochi_info,
+            contact_state,
+            soft_info,
+            soft_state,
+            skinned_info,
+            skinned_state,
+            rigid_config,
+            mochi_config,
         )
         func_soft_broadphase(
             0,
@@ -357,6 +416,40 @@ def kernel_step_graph(
             soft_state,
             rigid_config,
             errno,
+            False,
+        )
+    if qd.static(mochi_config.has_skinned):
+        func_skinned_conservative_bounds(
+            0,
+            False,
+            mochi_state.all_envs,
+            mochi_state.n_envs_all,
+            dyn_info,
+            mochi_state,
+            soft_info,
+            mochi_info,
+            contact_state,
+            soft_state,
+            skinned_info,
+            skinned_state,
+            rigid_config,
+            mochi_config,
+        )
+        func_skinned_broadphase(
+            0,
+            False,
+            mochi_state.all_envs,
+            mochi_state.n_envs_all,
+            dyn_state,
+            dyn_info,
+            mochi_info,
+            mochi_state,
+            contact_state,
+            skinned_info,
+            skinned_state,
+            rigid_config,
+            errno,
+            False,
         )
     func_build_islands(
         0,
@@ -371,6 +464,8 @@ def kernel_step_graph(
         soft_state,
         island_state,
         eq_info,
+        skinned_info,
+        skinned_state,
         dense_max_dofs,
         n_rigid_entities,
         rigid_config,
@@ -378,6 +473,8 @@ def kernel_step_graph(
         mochi_config.has_dense,
         mochi_config.has_equalities,
         mochi_config.use_sleeping,
+        mochi_config.has_nested_soft,
+        mochi_config.has_skinned,
     )
     func_update_conv_weights(
         0,
@@ -497,11 +594,14 @@ def kernel_step_graph(
                 eq_state,
                 soft_info,
                 soft_state,
+                skinned_info,
+                skinned_state,
                 rigid_config,
                 mochi_config,
                 has_shell,
                 has_rod,
                 max_samples_per_soft_entity,
+                max_samples_per_skin,
                 True,
                 mochi_state.graph_round_is_s[None] == 1,
                 mochi_state.graph_round_is_l[None] == 1,
@@ -575,7 +675,27 @@ def kernel_step_graph(
                         soft_info,
                         soft_state,
                         island_state,
+                        skinned_info,
                         rigid_config,
+                        mochi_config,
+                    )
+                if qd.static(mochi_config.has_nested_soft or mochi_config.has_skinned):
+                    func_skinned_condense_dense(
+                        0,
+                        False,
+                        mochi_state.all_envs,
+                        mochi_state.gate_newton,
+                        dyn_state,
+                        dyn_info,
+                        mochi_info,
+                        mochi_state,
+                        soft_info,
+                        soft_state,
+                        island_state,
+                        skinned_info,
+                        skinned_state,
+                        rigid_config,
+                        mochi_config,
                     )
                 func_cholesky_solve_islands(
                     0,
@@ -610,6 +730,8 @@ def kernel_step_graph(
                 soft_info,
                 soft_state,
                 island_state,
+                skinned_info,
+                skinned_state,
                 rigid_config,
                 mochi_config,
             )
@@ -658,6 +780,8 @@ def kernel_step_graph(
                     soft_state,
                     eq_info,
                     eq_state,
+                    skinned_info,
+                    skinned_state,
                     rigid_config,
                     mochi_config,
                 )
@@ -714,9 +838,30 @@ def kernel_step_graph(
                 mochi_state,
                 soft_info,
                 soft_state,
+                skinned_info,
+                skinned_state,
                 rigid_config,
                 mochi_config,
                 max_samples_per_soft_entity,
+                errno,
+            )
+        if qd.static(mochi_config.has_skinned):
+            func_skinned_update_friction_anchors(
+                0,
+                False,
+                mochi_state.all_envs,
+                mochi_state.n_envs_all,
+                dyn_state,
+                dyn_info,
+                sdf_info,
+                mochi_info,
+                mochi_state,
+                island_state,
+                skinned_info,
+                skinned_state,
+                rigid_config,
+                mochi_config,
+                max_samples_per_skin,
                 errno,
             )
     func_post_stage(
@@ -757,6 +902,22 @@ def kernel_step_graph(
                 rigid_config,
                 mochi_config,
             )
+        if qd.static(mochi_config.has_nested_soft):
+            func_nested_soft_post_stage(
+                0,
+                False,
+                mochi_state.all_envs,
+                mochi_state.n_envs_all,
+                dyn_state,
+                mochi_info,
+                mochi_state,
+                soft_info,
+                soft_state,
+                skinned_info,
+                skinned_state,
+                rigid_config,
+                mochi_config,
+            )
     if qd.static(mochi_config.use_sleeping):
         func_update_sleep(
             0,
@@ -772,9 +933,12 @@ def kernel_step_graph(
             soft_info,
             soft_state,
             island_state,
+            skinned_info,
+            skinned_state,
             rigid_config,
             mochi_config.has_soft,
             has_rod,
+            mochi_config.has_nested_soft,
         )
     func_update_kinematics(
         mochi_state.all_envs,
@@ -785,3 +949,38 @@ def kernel_step_graph(
         rigid_config,
         True,
     )
+    if qd.static(mochi_config.has_nested_soft):
+        func_update_nested_posed(
+            0,
+            False,
+            mochi_state.all_envs,
+            mochi_state.n_envs_all,
+            dyn_state,
+            mochi_info,
+            mochi_state,
+            soft_info,
+            soft_state,
+            skinned_info,
+            skinned_state,
+            rigid_config,
+            False,
+            True,
+        )
+    if qd.static(mochi_config.has_skinned):
+        func_update_skinned_verts(
+            0,
+            False,
+            mochi_state.all_envs,
+            mochi_state.n_envs_all,
+            dyn_state,
+            mochi_info,
+            mochi_state,
+            soft_info,
+            soft_state,
+            skinned_info,
+            skinned_state,
+            rigid_config,
+            mochi_config,
+            False,
+            True,
+        )

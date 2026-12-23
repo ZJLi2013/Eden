@@ -40,6 +40,7 @@ from eden.engine.solvers.mochi.data import (
 )
 from eden.engine.solvers.mochi.kinematics import func_joint_q_end
 from eden.engine.solvers.mochi.lie import skew
+from eden.engine.solvers.mochi.skinned import MochiSkinnedInfo, MochiSkinnedState
 
 
 @qd.func
@@ -233,9 +234,12 @@ def func_update_sleep(
     soft_info: MochiSoftInfo,
     soft_state: MochiSoftState,
     island_state: MochiIslandState,
+    skinned_info: MochiSkinnedInfo,
+    skinned_state: MochiSkinnedState,
     rigid_config: qd.template(),
     has_soft: qd.template(),
     has_rod: qd.template(),
+    has_nested_soft: qd.template(),
 ):
     """Judge every awake node's last solve under the steady-state rest window heuristic and put settled islands to
     sleep (parking their velocities and clearing their multistep integration history).
@@ -298,7 +302,12 @@ def func_update_sleep(
             i_n = n_rigid_entities + i_e
             if not island_state.nodes_is_asleep[i_n, i_b]:
                 pos = soft_state.verts_pos[i_v, i_b]
-                speed = _above_rounding_noise(soft_state.verts_vel[i_v, i_b], pos, rounding_speed_per_m).norm()
+                vel = soft_state.verts_vel[i_v, i_b]
+                if qd.static(has_nested_soft):  # noqa: SIM102
+                    if skinned_info.soft_is_nested[i_e]:
+                        pos = skinned_state.soft_verts_posed_pos[i_v, i_b]
+                        vel = skinned_state.soft_verts_posed_vel[i_v, i_b]
+                speed = _above_rounding_noise(vel, pos, rounding_speed_per_m).norm()
                 if not (speed >= 0.0 and speed <= max_speed):
                     island_state.nodes_is_restless[i_n, i_b] = True
                 elif island_state.nodes_has_rest_pose[i_n, i_b]:
@@ -439,14 +448,26 @@ def func_update_sleep(
         qd.loop_config(serialize=qd.static(rigid_config.para_level < gs.PARA_LEVEL.PARTIAL))
         for i_v, i_slot in qd.ndrange(n_verts, n_envs[None]) if qd.static(not per_env) else qd.ndrange(n_verts, 1):
             i_b = envs[i_slot] if qd.static(not per_env) else i_b_env
-            i_n = n_rigid_entities + soft_info.verts_entity_idx[i_v]
+            i_e = soft_info.verts_entity_idx[i_v]
+            i_n = n_rigid_entities + i_e
             if island_state.nodes_record_rest_pose[i_n, i_b]:
-                soft_state.verts_rest_pose[i_v, i_b] = soft_state.verts_pos[i_v, i_b]
+                rest_p = soft_state.verts_pos[i_v, i_b]
+                if qd.static(has_nested_soft):  # noqa: SIM102
+                    if skinned_info.soft_is_nested[i_e]:
+                        rest_p = skinned_state.soft_verts_posed_pos[i_v, i_b]
+                soft_state.verts_rest_pose[i_v, i_b] = rest_p
             if island_state.nodes_just_slept[i_n, i_b]:
                 z3 = qd.Vector.zero(gs.qd_float, 3)
                 soft_state.verts_vel[i_v, i_b] = z3
                 soft_state.verts_pos_prev[0, i_v, i_b] = soft_state.verts_pos[i_v, i_b]
                 soft_state.verts_vel_prev[0, i_v, i_b] = z3
+                if qd.static(has_nested_soft):  # noqa: SIM102
+                    if skinned_info.soft_is_nested[i_e]:
+                        skinned_state.soft_verts_posed_vel[i_v, i_b] = z3
+                        skinned_state.soft_verts_posed_pos_prev[0, i_v, i_b] = skinned_state.soft_verts_posed_pos[
+                            i_v, i_b
+                        ]
+                        skinned_state.soft_verts_posed_vel_prev[0, i_v, i_b] = z3
         if qd.static(has_rod):
             n_rod_elems = soft_state.rod_elems_H.shape[0]
             qd.loop_config(serialize=qd.static(rigid_config.para_level < gs.PARA_LEVEL.PARTIAL))
@@ -477,9 +498,12 @@ def kernel_update_sleep(
     soft_info: MochiSoftInfo,
     soft_state: MochiSoftState,
     island_state: MochiIslandState,
+    skinned_info: MochiSkinnedInfo,
+    skinned_state: MochiSkinnedState,
     rigid_config: qd.template(),
     has_soft: qd.template(),
     has_rod: qd.template(),
+    has_nested_soft: qd.template(),
 ):
     func_update_sleep(
         0,
@@ -495,9 +519,12 @@ def kernel_update_sleep(
         soft_info,
         soft_state,
         island_state,
+        skinned_info,
+        skinned_state,
         rigid_config,
         has_soft,
         has_rod,
+        has_nested_soft,
     )
 
 

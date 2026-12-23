@@ -34,6 +34,12 @@ from eden.engine.solvers.mochi.data import (
 from eden.engine.solvers.mochi.equalities import MochiEqualitiesInfo, MochiEqualitiesState
 from eden.engine.solvers.mochi.islands import MochiIslandState
 from eden.engine.solvers.mochi.rod_solver import func_rod_band_factor
+from eden.engine.solvers.mochi.skinned import (
+    MochiSkinnedInfo,
+    MochiSkinnedState,
+    func_skinned_matvec,
+    func_skinned_pcg_diag,
+)
 from eden.engine.solvers.mochi.soft import func_soft_hit_counts_max, func_soft_matvec, func_soft_precondition
 
 # Divergence factor of the conjugate gradient stopping test, on the norm of the preconditioned residual: an
@@ -269,6 +275,8 @@ def func_matvec(
     soft_state: MochiSoftState,
     eq_info: MochiEqualitiesInfo,
     eq_state: MochiEqualitiesState,
+    skinned_info: MochiSkinnedInfo,
+    skinned_state: MochiSkinnedState,
     rigid_config: qd.template(),
     mochi_config: qd.template(),
     update_p: qd.template(),
@@ -380,7 +388,28 @@ def func_matvec(
             mochi_state,
             soft_info,
             soft_state,
+            skinned_info,
             rigid_config,
+            mochi_config,
+        )
+    if qd.static(mochi_config.has_nested_soft or mochi_config.has_skinned):
+        func_skinned_matvec(
+            i_b_env,
+            per_env,
+            envs,
+            n_envs,
+            src,
+            dst,
+            dyn_state,
+            dyn_info,
+            mochi_info,
+            mochi_state,
+            soft_info,
+            soft_state,
+            skinned_info,
+            skinned_state,
+            rigid_config,
+            mochi_config,
         )
 
 
@@ -429,6 +458,8 @@ def func_pcg_init(
     soft_info: MochiSoftInfo,
     soft_state: MochiSoftState,
     island_state: MochiIslandState,
+    skinned_info: MochiSkinnedInfo,
+    skinned_state: MochiSkinnedState,
     rigid_config: qd.template(),
     mochi_config: qd.template(),
 ):
@@ -492,6 +523,23 @@ def func_pcg_init(
                 column = qd.Vector([vel[0], vel[1], vel[2], ang[0], ang[1], ang[2]], dt=gs.qd_float)
                 qd.atomic_add(mochi_state.pcg_diag[i_d, i_b], column.dot(H @ column))
             i_a = dyn_info.links.parent_idx[I_a]
+    if qd.static(mochi_config.has_nested_soft or mochi_config.has_skinned):
+        func_skinned_pcg_diag(
+            i_b_env,
+            per_env,
+            envs,
+            n_envs,
+            dyn_state,
+            dyn_info,
+            mochi_info,
+            mochi_state,
+            soft_info,
+            soft_state,
+            skinned_info,
+            skinned_state,
+            rigid_config,
+            mochi_config,
+        )
     func_apply_preconditioner(
         i_b_env,
         per_env,
@@ -546,6 +594,8 @@ def kernel_pcg_init(
     soft_info: MochiSoftInfo,
     soft_state: MochiSoftState,
     island_state: MochiIslandState,
+    skinned_info: MochiSkinnedInfo,
+    skinned_state: MochiSkinnedState,
     rigid_config: qd.template(),
     mochi_config: qd.template(),
 ):
@@ -561,6 +611,8 @@ def kernel_pcg_init(
         soft_info,
         soft_state,
         island_state,
+        skinned_info,
+        skinned_state,
         rigid_config,
         mochi_config,
     )
@@ -581,6 +633,8 @@ def func_pcg_iter(
     soft_state: MochiSoftState,
     eq_info: MochiEqualitiesInfo,
     eq_state: MochiEqualitiesState,
+    skinned_info: MochiSkinnedInfo,
+    skinned_state: MochiSkinnedState,
     rigid_config: qd.template(),
     mochi_config: qd.template(),
 ):
@@ -603,6 +657,8 @@ def func_pcg_iter(
         soft_state,
         eq_info,
         eq_state,
+        skinned_info,
+        skinned_state,
         rigid_config,
         mochi_config,
         True,
@@ -816,6 +872,8 @@ def kernel_pcg_iter(
     soft_state: MochiSoftState,
     eq_info: MochiEqualitiesInfo,
     eq_state: MochiEqualitiesState,
+    skinned_info: MochiSkinnedInfo,
+    skinned_state: MochiSkinnedState,
     rigid_config: qd.template(),
     mochi_config: qd.template(),
 ):
@@ -833,6 +891,8 @@ def kernel_pcg_iter(
         soft_state,
         eq_info,
         eq_state,
+        skinned_info,
+        skinned_state,
         rigid_config,
         mochi_config,
     )

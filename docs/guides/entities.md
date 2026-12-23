@@ -1079,6 +1079,28 @@ raises. `set_contact_skin` (same placement arguments as `set_visual_mesh`) moves
 detailed triangle surface; the solver embeds the skin only at build, so it and `set_rest_positions` each raise
 after the other. Place a skinned body through `default_root_pos` / `default_root_quat` instead.
 
+**Articulated LBS skins, nested soft actors, and blended outer skins.** Rather than tying a compliant pad to a robot
+link through penalty springs (`attach_to_link`), you can solve a tetrahedral `MochiSoftEntity` directly in an
+articulated `MochiRigidEntity`'s skinned coordinate frame from a pre-build hook:
+
+- `hand.attach_nested_soft_actor(pad, constrained_verts, link=...)` (or `pad.attach_nested(hand, constrained_verts,
+  bone_links=..., bone_weights=...)`): fixes `constrained_verts` in the link/LBS frame (`u = 0`) and couples the pad's
+  contact, posed inertia, posed gravity, and (for multi-link pads or `stress_mode="posed"`) elastic stress directly
+  into the articulated joint DOFs. `stress_mode="auto"` (the default) uses unposed stress when every bound link shares
+  one fixed/welded group and posed stress when the pad spans a movable joint. By default
+  (`disable_parent_link_contact=True`), contact is disabled between the pad and the links skinning its constrained
+  nodes, their weld group, and immediate joint neighbors. Nested pads can sample other solids’ deformable
+  distance fields. The resulting forces act on the pad, its parent joints and the other solid.
+  Vertex positions and velocities are read and set in world coordinates. The solver converts them at the
+  current parent pose, including the parent’s motion for velocities. Pinned targets follow the parent after
+  conversion. A singular blend cannot be inverted, so change the pose or bone weights before setting values.
+  `pad.get_unposed_vertex_positions()` returns unposed coordinates `x_0 + u`.
+- `hand.attach_skinned_mesh(verts, faces, link=... | bone_links=..., bone_weights=...)`: attaches a Linear Blend
+  Skinned collision and render surface to an articulated `MochiRigidEntity` (`get_skinned_vertices_position(skin_idx)`
+  reads its world vertices). Passing `blend_soft_entities`, `blend_soft_verts`, and `blend_weights` (`alpha in [0, 1]`)
+  turns it into a continuous blended outer skin (`x = T(q)(x_0 + alpha u)`) over one or more nested soft pads,
+  propagating outer glove contact into both pad DOFs and joint DOFs (see `examples/recipes/mochi/wuji_hand_soft_glove.py`).
+
 **Contact.** Mochi contact is sample points of one body against the other's distance field, and four
 consequences shape a manipulation scene:
 

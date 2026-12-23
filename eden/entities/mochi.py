@@ -206,6 +206,92 @@ class MochiRigidEntity(RigidEntity):
         """Enable or disable contact between two links of this entity (post-build, symmetric)."""
         self._env.mochi_solver.enable_link_contact(self.get_link(link_a), self.get_link(link_b), enabled)
 
+    @assert_unbuilt
+    def attach_skinned_mesh(
+        self,
+        verts,
+        faces,
+        *,
+        link=None,
+        bone_links=None,
+        bone_weights=None,
+        contact_layer: str | None = None,
+        enable_collision: bool = True,
+        surface=None,
+        blend_soft_entities=None,
+        blend_soft_verts=None,
+        blend_soft_entity_idx=None,
+        blend_weights=None,
+        **contact_params,
+    ) -> int:
+        """Attach an articulated LBS skin (optionally blended over nested soft actors) to this entity (pre-build only).
+
+        Call from an ``env.register_pre_build_hook(...)`` callback. Returns the entity-local skin index.
+        """
+        raw_soft = None
+        if blend_soft_entities is not None:
+            if isinstance(blend_soft_entities, (list, tuple)):
+                raw_soft = [e._entity if isinstance(e, MochiSoftEntity) else e for e in blend_soft_entities]
+            else:
+                raw_soft = (
+                    blend_soft_entities._entity
+                    if isinstance(blend_soft_entities, MochiSoftEntity)
+                    else blend_soft_entities
+                )
+        return self._entity.attach_skinned_mesh(
+            verts,
+            faces,
+            link=link,
+            bone_links=bone_links,
+            bone_weights=bone_weights,
+            contact_layer=contact_layer,
+            enable_collision=enable_collision,
+            surface=surface,
+            blend_soft_entities=raw_soft,
+            blend_soft_verts=blend_soft_verts,
+            blend_soft_entity_idx=blend_soft_entity_idx,
+            blend_weights=blend_weights,
+            **contact_params,
+        )
+
+    @assert_unbuilt
+    def attach_nested_soft_actor(
+        self,
+        soft_entity: MochiSoftEntity,
+        constrained_verts,
+        *,
+        link=None,
+        bone_links=None,
+        bone_weights=None,
+        stress_mode: Literal["auto", "posed", "unposed"] = "auto",
+        inertia_mode: Literal["posed", "unposed"] = "posed",
+        gravity_mode: Literal["posed"] = "posed",
+        has_stress: bool = True,
+        has_inertia: bool = True,
+        has_gravity: bool | None = None,
+        disable_parent_link_contact: bool = True,
+    ) -> None:
+        """Attach a tetrahedral ``MochiSoftEntity`` as a nested soft actor in this entity's skinned frame (pre-build)."""
+        soft_entity.attach_nested(
+            self,
+            constrained_verts,
+            link=link,
+            bone_links=bone_links,
+            bone_weights=bone_weights,
+            stress_mode=stress_mode,
+            inertia_mode=inertia_mode,
+            gravity_mode=gravity_mode,
+            has_stress=has_stress,
+            has_inertia=has_inertia,
+            has_gravity=has_gravity,
+            disable_parent_link_contact=disable_parent_link_contact,
+        )
+
+    def get_skinned_vertices_position(self, skin_idx: int = 0, envs_idx=None) -> torch.Tensor:
+        """World vertex positions of skinned mesh ``skin_idx``, shape ``(B, n_vertices, 3)``."""
+        tensor = self._entity.get_skinned_vertices_position(skin_idx=skin_idx, envs_idx=envs_idx)
+        return tensor.unsqueeze(0) if tensor.ndim == 2 else tensor
+
 
 class MochiSoftEntity(Entity):
     """A tetrahedral solid, thin shell or rod simulated by the MochiSolver.
@@ -335,8 +421,12 @@ class MochiSoftEntity(Entity):
     # ---- vertex state ---------------------------------------------------------------------------
 
     def get_vertex_positions(self, envs_idx=None) -> torch.Tensor:
-        """World vertex positions, shape ``(B, n_vertices, 3)``."""
+        """World vertex positions (posed coordinates for nested soft actors), shape ``(B, n_vertices, 3)``."""
         return self._with_env_axis(self._entity.get_vertices_position(envs_idx))
+
+    def get_unposed_vertex_positions(self, envs_idx=None) -> torch.Tensor:
+        """Unposed vertex positions ``x_0 + u``, shape ``(B, n_vertices, 3)``."""
+        return self._with_env_axis(self._entity.get_unposed_vertices_position(envs_idx))
 
     def get_vertex_velocities(self, envs_idx=None) -> torch.Tensor:
         """Vertex velocities, shape ``(B, n_vertices, 3)``."""
@@ -504,6 +594,40 @@ class MochiSoftEntity(Entity):
         """
         self._require_added("attach_to_link")
         self._entity.attach_to_link(entity.get_link(link_name), verts_idx, stiffness=stiffness, damping=damping)
+
+    @assert_unbuilt
+    def attach_nested(
+        self,
+        parent_entity: MochiRigidEntity,
+        constrained_verts,
+        *,
+        link=None,
+        bone_links=None,
+        bone_weights=None,
+        stress_mode: Literal["auto", "posed", "unposed"] = "auto",
+        inertia_mode: Literal["posed", "unposed"] = "posed",
+        gravity_mode: Literal["posed"] = "posed",
+        has_stress: bool = True,
+        has_inertia: bool = True,
+        has_gravity: bool | None = None,
+        disable_parent_link_contact: bool = True,
+    ) -> None:
+        """Attach this tetrahedral solid as a nested soft actor in ``parent_entity``'s skinned frame (pre-build only)."""
+        self._require_added("attach_nested")
+        self._entity.attach_nested(
+            parent_entity._entity,
+            constrained_verts,
+            link=link,
+            bone_links=bone_links,
+            bone_weights=bone_weights,
+            stress_mode=stress_mode,
+            inertia_mode=inertia_mode,
+            gravity_mode=gravity_mode,
+            has_stress=has_stress,
+            has_inertia=has_inertia,
+            has_gravity=has_gravity,
+            disable_parent_link_contact=disable_parent_link_contact,
+        )
 
     @assert_unbuilt
     def set_rest_positions(self, positions) -> None:
