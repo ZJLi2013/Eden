@@ -1353,15 +1353,15 @@ def test_nested_tet_contact_in_world_frame(tmp_path, linear_solver, step_kernel)
         show_viewer=False,
     )
     slider = scene.add_entity(gs.morphs.MJCF(file=_single_slide_mjcf(tmp_path)), material=mochi_materials.Rigid())
-    params = dict(
-        E=1e5,
-        nu=0.35,
-        rho=1000.0,
-        penalty_coefficient=1e6,
-        friction=0.0,
-        normal_viscous_damping=0.0,
-        viscous_friction=0.0,
-    )
+    params = {
+        "E": 1e5,
+        "nu": 0.35,
+        "rho": 1000.0,
+        "penalty_coefficient": 1e6,
+        "friction": 0.0,
+        "normal_viscous_damping": 0.0,
+        "viscous_friction": 0.0,
+    }
     solid = scene.add_entity(
         gs.morphs.Box(size=(0.2, 0.2, 0.1), pos=(0.0, 0.0, 0.05), maxvolume=0.0005, nobisect=False),
         material=mochi_materials.Elastic(**params),

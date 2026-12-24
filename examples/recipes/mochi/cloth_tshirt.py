@@ -8,8 +8,7 @@ optional_deps: []
 run: uv run python examples/recipes/mochi/cloth_tshirt.py -v
 ---
 
-Eden port of the Genesis fork's ``examples/mochi/cloth_tshirt.py``, the ``cloth_tshirt`` acceptance scene of
-the fork's ``tests/mochi/benchmark`` run as a standalone demo, with mochi's own settings for this garment: a
+Eden port of the ``cloth_tshirt`` self-colliding shell demo, with mochi's own settings for this garment: a
 Newton cap of 2 per step and the implicit normal force driving the friction dissipation. One setting differs:
 the shell is 1 mm thick, where the fork's is 2 mm, so it drapes more softly. The shell collides
 with itself through the spheres placed at its vertices; samples near a vertex in the rest configuration are

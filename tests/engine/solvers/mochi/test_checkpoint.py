@@ -156,7 +156,7 @@ def test_a_restored_state_resumes_as_an_uninterrupted_run(tmp_path, step_kernel)
     rod frames and twists, sleeping, and the pinned vertices with their targets (a control input). Everything else is
     rewritten by the step, so garbage there after the restore changes nothing.
     """
-    scene, box, cube, resting = _scene(tmp_path, step_kernel)
+    scene, _box, cube, resting = _scene(tmp_path, step_kernel)
     cube.set_vertices_fixed(np.array([0, 1]))
     cube.set_vertices_target(np.array([0, 1]), cube.get_state().pos[:, :2] + 0.05)
     island_state = scene.mochi_solver.island_state

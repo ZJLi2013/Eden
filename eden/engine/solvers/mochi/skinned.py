@@ -2227,13 +2227,13 @@ def _nested_hit(
         D = func_sym6_to_mat3(soft_state.hit_D[index, i_b])
     if qd.static(mochi_config.has_soft_colliders):
         h = index - soft_state.n_soft_hits_max[None]
-        if 0 <= h and h < soft_state.n_sc_hits[i_b]:
+        if 0 <= h and h < soft_state.n_sc_hits[i_b]:  # noqa: SIM102, PLR1716
             if soft_state.sc_hit_kind_a[h, i_b] == 1:
                 sample = soft_state.sc_hit_sample_a[h, i_b]
                 tet = soft_state.sc_hit_elem_b[h, i_b]
                 weights = soft_state.sc_hit_bary_b[h, i_b]
                 D = func_sym6_to_mat3(soft_state.sc_hit_D[h, i_b])
-    if sample >= 0:
+    if sample >= 0:  # noqa: SIM102
         if not skinned_info.soft_is_nested[soft_info.samples_entity_idx[sample]]:
             sample = -1
     return sample, link, lever, tet, weights, D
@@ -2299,7 +2299,7 @@ def func_skinned_pcg_diag(
             i_b = envs[i_slot] if qd.static(not per_env) else i_b_env
             if not mochi_state.pcg_is_active[i_b]:
                 continue
-            i_s, i_lb, r_b, tet, weights, D = _nested_hit(i_h, i_b, soft_info, soft_state, skinned_info, mochi_config)
+            i_s, i_lb, r_b, _tet, _weights, D = _nested_hit(i_h, i_b, soft_info, soft_state, skinned_info, mochi_config)
             if i_s < 0:
                 continue
             sample_verts = soft_info.samples_verts[i_s]
@@ -2470,7 +2470,7 @@ def func_skinned_matvec(
             if i_lb >= 0:
                 dp -= func_link_point_displacement(i_lb, i_b, r_b, src, dyn_state, dyn_info, rigid_config)
 
-            if qd.static(mochi_config.has_soft_colliders):
+            if qd.static(mochi_config.has_soft_colliders):  # noqa: SIM102
                 if tet >= 0:
                     verts = soft_info.elems_v[tet]
                     for j in qd.static(range(4)):
@@ -2493,7 +2493,7 @@ def func_skinned_matvec(
                         func_link_point_force_add(i_l, i_b, r_l, c_b * g, dst, dyn_state, dyn_info, rigid_config)
             if i_lb >= 0:
                 func_link_point_force_add(i_lb, i_b, r_b, -g, dst, dyn_state, dyn_info, rigid_config)
-            if qd.static(mochi_config.has_soft_colliders):
+            if qd.static(mochi_config.has_soft_colliders):  # noqa: SIM102
                 if tet >= 0:
                     for j in qd.static(range(4)):
                         v = soft_info.elems_v[tet][j]
@@ -2688,7 +2688,7 @@ def func_skinned_condense_dense(
                             blk = (bary[a] * bary[b]) * (J_a.transpose() @ D @ J_b)
                             for r, c in qd.static(qd.ndrange(3, 3)):
                                 qd.atomic_add(mochi_state.H_dense[i_b, a_d + r, b_d + c], blk[r, c])
-                    if qd.static(mochi_config.has_soft_colliders):
+                    if qd.static(mochi_config.has_soft_colliders):  # noqa: SIM102
                         if tet >= 0:
                             for j in qd.static(range(4)):
                                 v = soft_info.elems_v[tet][j]
@@ -2774,7 +2774,7 @@ def func_skinned_condense_dense(
                                     for r in qd.static(range(3)):
                                         qd.atomic_add(mochi_state.H_dense[i_b, b_d + r, k_d], col_b[r])
                                         qd.atomic_add(mochi_state.H_dense[i_b, k_d, b_d + r], col_b[r])
-                            if qd.static(mochi_config.has_soft_colliders):
+                            if qd.static(mochi_config.has_soft_colliders):  # noqa: SIM102
                                 if tet >= 0:
                                     for j in qd.static(range(4)):
                                         v = soft_info.elems_v[tet][j]

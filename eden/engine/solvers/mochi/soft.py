@@ -170,7 +170,8 @@ def build_soft_samples(
     weights = (np.asarray(quadrature_weights)[None, :] * areas_2[:, None]).reshape((-1,))
     samples_verts = np.concatenate((triangles, triangles[:, :1]), axis=1)
     samples_bary = np.concatenate((bary, np.zeros((len(bary), 1))), axis=1)
-    return samples_verts, samples_bary, weights
+    positive = weights > 0.0
+    return samples_verts[positive], samples_bary[positive], weights[positive]
 
 
 def build_skin_samples(
@@ -1304,7 +1305,7 @@ def _add_soft_sample_residual(
 ):
     """Pull a world-space sample gradient back to the soft vertex and all of its parent links."""
     local = g
-    if qd.static(mochi_config.has_nested_soft):
+    if qd.static(mochi_config.has_nested_soft):  # noqa: SIM102
         if skinned_info.soft_is_nested[soft_info.verts_entity_idx[i_v]]:
             local = skinned_state.soft_verts_skin_J[i_v, i_b].transpose() @ g
             p_v = soft_state.verts_pos[i_v, i_b]
@@ -2032,7 +2033,7 @@ def func_soft_matvec(
             if i_h < soft_state.n_sc_hits[i_b]:
                 D = func_sym6_to_mat3(soft_state.sc_hit_D[i_h, i_b])
                 kind_a = soft_state.sc_hit_kind_a[i_h, i_b]
-                if qd.static(mochi_config.has_nested_soft):
+                if qd.static(mochi_config.has_nested_soft):  # noqa: SIM102
                     if (
                         kind_a == 1
                         and skinned_info.soft_is_nested[
@@ -2277,7 +2278,7 @@ def func_soft_condense_dense(
                         qd.atomic_add(mochi_state.H_dense[i_b, j_d + r, l_d + c], bary_b[j] * bary_b[l] * D[r, c])
         if kind_a == 1:
             # The collider-collider block above is common. The remaining nested blocks use the skin Jacobian.
-            if qd.static(mochi_config.has_nested_soft):
+            if qd.static(mochi_config.has_nested_soft):  # noqa: SIM102
                 if skinned_info.soft_is_nested[soft_info.samples_entity_idx[soft_state.sc_hit_sample_a[i_h, i_b]]]:
                     continue
             sample_verts_a = soft_info.samples_verts[soft_state.sc_hit_sample_a[i_h, i_b]]
@@ -3002,7 +3003,7 @@ def func_soft_collider_eval(
         kind_a, i_la, e_a, i_sample, pos, pos_start, normal_a0, w, k_a, falloff_a, mu_a, c_visc_a, c_ndamp_a = (
             func_query_point(i_q, i_b, dyn_state, mochi_info, mochi_state, soft_info, soft_state, EPS)
         )
-        if qd.static(mochi_config.has_nested_soft):
+        if qd.static(mochi_config.has_nested_soft):  # noqa: SIM102
             if kind_a == 1 and skinned_info.soft_is_nested[e_a]:
                 pos = func_soft_sample_pos(i_sample, skinned_state.soft_verts_posed_pos, i_b, soft_info)
                 pos_start = func_soft_sample_pos(
@@ -3204,7 +3205,7 @@ def func_soft_collider_eval(
                                 bary = soft_info.samples_bary[i_sample]
                                 for i in qd.static(range(sample_verts.n)):
                                     block = D
-                                    if qd.static(mochi_config.has_nested_soft):
+                                    if qd.static(mochi_config.has_nested_soft):  # noqa: SIM102
                                         if skinned_info.soft_is_nested[e_a]:
                                             J = skinned_state.soft_verts_skin_J[sample_verts[i], i_b]
                                             block = J.transpose() @ D @ J

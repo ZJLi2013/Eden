@@ -484,7 +484,14 @@ def _prepare_superdex_scene(superdex_right: pathlib.Path, workdir: pathlib.Path)
                 b_w[mask] = w[mask]
 
         render_glb = superdex_right / "render" / "soft_glove_render.glb"
-        has_knit_render = render_glb.is_file()
+        render_meshes = []
+        if render_glb.is_file():
+            sc_ren = trimesh.load(str(render_glb))
+            raw_meshes = sc_ren.dump(concatenate=False) if isinstance(sc_ren, trimesh.Scene) else [sc_ren]
+            render_meshes = [
+                m for m in raw_meshes if isinstance(m, trimesh.Trimesh) and len(m.vertices) > 0 and len(m.faces) > 0
+            ]
+        has_knit_render = bool(render_meshes)
         hand.attach_skinned_mesh(
             gv,
             gf,
@@ -505,13 +512,9 @@ def _prepare_superdex_scene(superdex_right: pathlib.Path, workdir: pathlib.Path)
         if has_knit_render:
             from scipy.spatial import cKDTree
 
-            sc_ren = trimesh.load(str(render_glb))
-            render_meshes = sc_ren.dump(concatenate=False) if isinstance(sc_ren, trimesh.Scene) else [sc_ren]
             r_yup_to_zup = Rotation.from_euler("x", 90.0, degrees=True).as_matrix()
             tree = cKDTree(gv)
             for g_ren in render_meshes:
-                if len(g_ren.vertices) == 0 or len(g_ren.faces) == 0:
-                    continue
                 vr_world = (np.asarray(g_ren.vertices, dtype=np.float64) @ r_yup_to_zup.T) @ HAND_ROT.T + HAND_START_POS
                 fr_faces = np.asarray(g_ren.faces, dtype=np.int32)
                 uv_raw = getattr(g_ren.visual, "uv", None)

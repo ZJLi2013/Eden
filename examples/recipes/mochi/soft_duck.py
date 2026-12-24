@@ -8,8 +8,7 @@ optional_deps: []
 run: uv run python examples/recipes/mochi/soft_duck.py -v
 ---
 
-Eden port of the Genesis fork's ``examples/mochi/soft_duck.py``, the ``soft_duck`` acceptance scene of the
-fork's ``tests/mochi/benchmark`` run as a standalone demo. The mesh is the duck asset of the original mochi
+Eden port of the ``soft_duck`` tetrahedral drop demo. The mesh is the duck asset of the original mochi
 engine, converted to a tetgen ``.node`` / ``.ele`` pair (``objects/mochi`` of the ``Kashu7100/eden_assets`` Hub
 dataset, see its README; :func:`get_asset_path` fetches the ``.ele`` with the ``.node``). The
 finite elements and the penalty contact against the plane enter one implicit Newton solve, so the 1/60 s

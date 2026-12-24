@@ -19,7 +19,7 @@ import quadrants as qd
 from genesis.engine.solvers.rigid.data import DynInfo, DynState, RigidInfo
 from genesis.utils.data import DataKind
 
-from eden.engine.solvers.mochi.data import V, V_MAT, MochiInfo, MochiState
+from eden.engine.solvers.mochi.data import V_MAT, MochiInfo, MochiState, V
 from eden.engine.solvers.mochi.lie import skew
 from eden.engine.solvers.mochi.newton import func_is_env_active
 

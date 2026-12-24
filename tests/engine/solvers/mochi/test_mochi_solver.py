@@ -15,7 +15,7 @@ from eden.engine.solvers.mochi import MochiOptions, create_mochi_scene
 from eden.engine.solvers.mochi import materials as mochi_materials
 from eden.engine.solvers.mochi.data import SOLVE_STATUS
 from eden.engine.solvers.mochi.newton import kernel_convergence_check, kernel_linesearch_decide, kernel_residual_norms
-from tests.engine.solvers.mochi.benchmark import scenes
+from eden.utils.assets import get_asset_path
 from tests.engine.solvers.mochi.conftest import load_reference, mochi_to_genesis
 from tests.support.asserts import assert_allclose, assert_array_equal
 
@@ -620,10 +620,43 @@ MOCHI_PROBE = {
 }
 
 
+def _build_fp32_parity_scene(scene_name, show_viewer):
+    """Build the mochi tetrahedral duck or self-colliding t-shirt drop scene for fp32 parity regression checks."""
+    if scene_name == "soft_duck":
+        scene = _mochi_scene(show_viewer, dt=1.0 / 60.0, gravity=(0.0, 0.0, -9.8), n_newton_iterations=20)
+        scene.add_entity(gs.morphs.Plane(), material=mochi_materials.Rigid())
+        body = scene.add_entity(
+            gs.morphs.Mesh(file=get_asset_path("objects/mochi/duck_1899.node"), pos=(-0.5, 1.0, 1.0)),
+            material=mochi_materials.Elastic(E=1e5, nu=0.45, rho=1000.0),
+        )
+        scene.build(n_envs=1)
+        return scene, lambda: float(tensor_to_array(body.get_vertices_position()).reshape(-1, 3)[:, 2].min())
+
+    if scene_name == "cloth_tshirt":
+        scene = _mochi_scene(
+            show_viewer,
+            dt=1.0 / 60.0,
+            gravity=(0.0, 0.0, -9.8),
+            n_newton_iterations=2,
+            implicit_normal_force_for_dissipation=True,
+        )
+        scene.add_entity(gs.morphs.Plane(), material=mochi_materials.Rigid())
+        body = scene.add_entity(
+            gs.morphs.Mesh(file=get_asset_path("objects/mochi/tshirt_3593.obj"), pos=(-0.5, 0.0, 0.1)),
+            material=mochi_materials.Shell(
+                E=1e5, nu=0.25, rho=1000.0, thickness=2e-3, collider_radius=1.5e-2, self_contact=True
+            ),
+        )
+        scene.build(n_envs=1)
+        return scene, lambda: float(tensor_to_array(body.get_vertices_position()).reshape(-1, 3)[:, 2].max())
+
+    raise ValueError(f"Unknown fp32 parity scene {scene_name!r}")
+
+
 @pytest.mark.precision("32")
 @pytest.mark.parametrize("scene_name", sorted(MOCHI_PROBE))
 def test_fp32_probe_within_mochi_floor(scene_name, show_viewer):
-    scene, probe = scenes.build_genesis(scene_name, n_envs=1, show_viewer=show_viewer)
+    scene, probe = _build_fp32_parity_scene(scene_name, show_viewer)
     for _ in range(5 + 3 * 30):
         scene.step()
     reference, floor = MOCHI_PROBE[scene_name]

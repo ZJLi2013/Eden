@@ -789,15 +789,15 @@ class MochiSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
         # `object.__setattr__`.
         self.geoms_init_AABB = V_VEC(3, dtype=gs.qd_float, shape=(self.n_geoms_, 8))
         collision = MochiCollisionData(
-            sizes=dict(
-                envs=self.n_envs_,
-                geoms=self.n_geoms_,
-                verts=self.n_verts_,
-                faces=self.n_faces_,
-                edges=self.n_edges_,
-                free_verts=self.n_free_verts_,
-                fixed_verts=self.n_fixed_verts_,
-            )
+            sizes={
+                "envs": self.n_envs_,
+                "geoms": self.n_geoms_,
+                "verts": self.n_verts_,
+                "faces": self.n_faces_,
+                "edges": self.n_edges_,
+                "free_verts": self.n_free_verts_,
+                "fixed_verts": self.n_fixed_verts_,
+            }
         )
         for struct, name, array in (
             (self.dyn_info, "geoms", collision.geoms_info),
@@ -823,10 +823,13 @@ class MochiSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
         dofs_idx, dofs_default = [], []
         for entity in self._entities:
             for link in entity.links:
-                if link.n_dofs == 1 and link.joints[0].type in (gs.JOINT_TYPE.REVOLUTE, gs.JOINT_TYPE.PRISMATIC):
-                    if entity.main_morph.default_armature:
-                        dofs_idx.append(link.dof_start)
-                        dofs_default.append(entity.main_morph.default_armature)
+                if (
+                    link.n_dofs == 1
+                    and link.joints[0].type in (gs.JOINT_TYPE.REVOLUTE, gs.JOINT_TYPE.PRISMATIC)
+                    and entity.main_morph.default_armature
+                ):
+                    dofs_idx.append(link.dof_start)
+                    dofs_default.append(entity.main_morph.default_armature)
         if not dofs_idx:
             return
         dofs_idx, dofs_default = np.array(dofs_idx), np.array(dofs_default)
@@ -1741,7 +1744,8 @@ class MochiSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
                 skins_vert_end.append(v_end)
                 skins_sample_start.append(s_start)
                 skins_sample_end.append(s_end)
-                skins_enable_collision.append(bool(skin["enable_collision"] and s_end > s_start))
+                effective_enable_collision = bool(skin["enable_collision"] and s_end > s_start)
+                skins_enable_collision.append(effective_enable_collision)
                 skins_has_blending.append(blend is not None)
                 skin_overrides.append(
                     tuple(
@@ -1778,7 +1782,7 @@ class MochiSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
                         "faces": faces,
                         "surface": skin["surface"],
                         "uvs": skin["uvs"],
-                        "enable_collision": bool(skin["enable_collision"]),
+                        "enable_collision": effective_enable_collision,
                         "visible": skin["visible"],
                         "contact_layer": skin["contact_layer"]
                         if skin["contact_layer"] is not None
@@ -2475,13 +2479,13 @@ class MochiSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
                 self.sdf_info = SDF(self).sdf_info
             else:
                 self.sdf_info = SDFInfo(
-                    sizes=dict(
-                        geoms=self.n_geoms,
-                        sdf_tile_idx=0,
-                        sdf_tiles=0,
-                        sdf_tile_cells=0,
-                        sdf_coarse_cells=0,
-                    )
+                    sizes={
+                        "geoms": self.n_geoms,
+                        "sdf_tile_idx": 0,
+                        "sdf_tiles": 0,
+                        "sdf_tile_cells": 0,
+                        "sdf_coarse_cells": 0,
+                    }
                 )
 
     @staticmethod
