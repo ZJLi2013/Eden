@@ -13,6 +13,8 @@ the install works.
   required to stay installable on both, but a few extras need more than they have. Nyx path tracing has no macOS
   build, `onnx-gpu` has no macOS wheels, Gaussian-splat rendering needs CUDA, and the Wuji Glove SDK is
   Linux-only.
+- **Linux x86_64 with an AMD Instinct GPU (ROCm)** works with an extra install step; see
+  [AMD GPUs (ROCm)](#amd-gpus-rocm).
 
 Eden runs on the CPU too (every command takes `--cpu`), which is enough to build tasks and try things with a few
 environments, but training at scale needs a GPU.
@@ -216,6 +218,38 @@ NVIDIA GPU, torch cannot see the GPU; see [Troubleshooting](troubleshooting.md#t
 
 The first run of a task compiles Genesis' kernels, which takes a while; the compiled kernels are cached under
 `~/.cache/quadrants/` and later runs start much faster.
+
+## AMD GPUs (ROCm)
+
+PyPI's torch wheels are CUDA builds, and Eden's `torchvision` requirement pulls one in even over a ROCm torch you
+installed first. Install the ROCm builds of torch, torchvision and triton before Eden, and pin them so that
+installing Eden cannot replace them:
+
+```bash
+ROCM_WHEELS=https://repo.radeon.com/rocm/manylinux/rocm-rel-7.2.4
+pip install \
+  "$ROCM_WHEELS/torch-2.11.0%2Brocm7.2.4.lw.git5fbd98f3-cp312-cp312-linux_x86_64.whl" \
+  "$ROCM_WHEELS/torchvision-0.26.0%2Brocm7.2.4.git3d50b215-cp312-cp312-linux_x86_64.whl" \
+  "$ROCM_WHEELS/triton-3.7.0%2Brocm7.2.4.gitb4e20bbe-cp312-cp312-linux_x86_64.whl"
+pip freeze | grep -E '^(torch|torchvision|triton) @' > rocm-constraints.txt
+PIP_CONSTRAINT=rocm-constraints.txt pip install eden-world
+```
+
+Pick a compatible set of torch, torchvision and triton wheels for your ROCm and Python versions from the
+[ROCm wheel index](https://repo.radeon.com/rocm/manylinux/). Eden requires `torch>=2.9.2`. The wheels above
+are for ROCm 7.2.4 and Python 3.12.
+Keep `PIP_CONSTRAINT` set when you add extras later. Check that torch is still the ROCm build:
+
+```bash
+python -c "import torch; print(torch.__version__, torch.version.hip, torch.cuda.is_available())"
+```
+
+It should print a `+rocm` version, a HIP version and `True`. ROCm torch exposes the GPU through the `torch.cuda`
+API, and `gs.gpu` then selects Genesis' AMD backend.
+
+This has been run on an AMD Instinct MI325X with ROCm 7.2.4: the [install check](#check-the-install) below and the
+Mochi recipes pass. A clone installed with `uv sync` gets the CUDA torch from `uv.lock`, so use pip as above. The
+extras built around CUDA (Gaussian-splat rendering, `batch-splat`, `onnx-gpu`) have not been tried on AMD GPUs yet.
 
 ## Check the install
 
