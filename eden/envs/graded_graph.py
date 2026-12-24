@@ -71,7 +71,11 @@ import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils._pytree import tree_leaves
 
-from eden.entities.step_outputs import flush_collider_detected_tracker, validate_collider_detected_tracker
+from eden.entities.step_outputs import (
+    flush_collider_detected_tracker,
+    uncached_contact_reads,
+    validate_collider_detected_tracker,
+)
 from eden.utils.common import frozen_value
 
 if TYPE_CHECKING:
@@ -183,7 +187,10 @@ class GradedPhaseGraph:
         fingerprint = self._baked_fingerprint()
         if self._graph is None:
             if self._steps <= self._options.warmup_steps:
-                return self._compute()
+                # Warm the zero-copy contact views used only by capture. Creating them inside
+                # the graph can trigger an unsupported Quadrants allocation on Genesis 1.7.
+                with uncached_contact_reads():
+                    return self._compute()
             return self._capture(fingerprint)
         # A replaced term list has nothing to compare field by field against: the term change is the change.
         changed = replaced or self._changed_fields(fingerprint)
