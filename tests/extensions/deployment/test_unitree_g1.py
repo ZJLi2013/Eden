@@ -9,7 +9,9 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
+from eden.extensions.deployment import unitree_dds, unitree_g1
 from eden.extensions.deployment.unitree_g1 import UnitreeG1Deployment
+from eden.extensions.deployment.utils import unitree_motion_mode
 from eden.extensions.deployment.utils.state import RobotCommand
 from tests.support.deploy import assert_dofs_looked_up_by_name, robot_state
 
@@ -106,3 +108,58 @@ def test_close_damps_from_the_last_read_pose_and_sends_nothing_before_a_read(dep
         assert packet.motor_cmd[slot].kp == 0.0
         assert packet.motor_cmd[slot].kd == pytest.approx(0.5 * dep.default_dof_kd[i])
     assert dep._publisher is None, "the channel is released after the ramp"
+
+
+class _Switcher:
+    """``MotionSwitcherClient``: a robot running ``mode`` that drops it on release, or never does when ``stuck``."""
+
+    def __init__(self, mode: str, *, stuck: bool = False) -> None:
+        self.mode, self.stuck = mode, stuck
+
+    def CheckMode(self):  # noqa: N802 -- the SDK's spelling
+        return 0, {"form": "0", "name": self.mode}
+
+    def ReleaseMode(self):  # noqa: N802
+        if not self.stuck:
+            self.mode = ""
+        return 0, None
+
+
+@pytest.fixture
+def switcher(monkeypatch):
+    """Install a robot-side mode switcher where ``connect()`` opens the SDK's; no waiting between requests."""
+
+    def _install(mode: str, **kwargs) -> _Switcher:
+        robot = _Switcher(mode, **kwargs)
+        monkeypatch.setattr(unitree_g1, "open_motion_switcher", lambda timeout_s: robot)
+        monkeypatch.setattr(unitree_motion_mode.time, "sleep", lambda _s: None)
+        return robot
+
+    return _install
+
+
+def test_connect_releases_the_onboard_mode_once_the_channel_is_up_and_before_subscribing(deploy, switcher, monkeypatch):
+    """The SDK client has no channel to use any earlier, and a ``LowCmd_`` any later would fight the onboard mode."""
+    robot, order = switcher("ai"), []
+    monkeypatch.setattr(unitree_dds, "init_unitree_channel", lambda interface: order.append(("channel", robot.mode)))
+
+    def subscriber(*_args):
+        order.append(("subscribe", robot.mode))
+        raise _StopConnect
+
+    monkeypatch.setattr(unitree_dds, "ChannelSubscriber", subscriber)
+
+    with pytest.raises(_StopConnect):
+        deploy(UnitreeG1Deployment, publish_rate=None).connect()
+    assert order == [("channel", "ai"), ("subscribe", "")]
+
+
+def test_connect_refuses_when_the_onboard_mode_will_not_release(deploy, switcher, monkeypatch):
+    switcher("ai", stuck=True)
+    monkeypatch.setattr(unitree_dds, "init_unitree_channel", lambda interface: None)
+    with pytest.raises(RuntimeError, match="'ai' is still active after 5 release request"):
+        deploy(UnitreeG1Deployment, publish_rate=None).connect()
+
+
+class _StopConnect(Exception):
+    """Ends ``connect()`` at the first subscription: everything after it needs a robot."""

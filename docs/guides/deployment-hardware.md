@@ -141,8 +141,12 @@ variable. The same applies to the Go2.
 ### Connecting
 
 `connect()` first releases any high-level motion mode the robot is running (through the SDK's
-`MotionSwitcherClient`), then waits up to `connect_timeout_s` (`eden deploy` passes 10 s) for the
-first `LowState_`. Nothing goes on the wire before the first command. <!-- TODO(material): the G1's physical bring-up procedure (hoist, damping/debug mode on the remote) before connect -->
+`MotionSwitcherClient`; a G1 boots in `ai`) and logs which one it released. The motors are free from that
+moment until the first command, so the robot has to be on its hoist before `eden deploy` starts. If the robot
+does not answer the query, or the mode is still active after five release requests, `connect()` raises: with the
+onboard controller still commanding the motors, every joint shakes and holds a fraction of the commanded torque.
+[`eden g1 mode`](../reference/cli.md#eden-g1-mode) prints the mode and changes it by hand. `connect()` then
+waits up to `connect_timeout_s` (`eden deploy` passes 10 s) for the first `LowState_`. Nothing goes on the wire before the first command. <!-- TODO(material): the G1's physical bring-up procedure (hoist, damping/debug mode on the remote) before connect -->
 
 Remote: **A** START, **B** STOP, **Y** INIT, **L1 + R1** KILL, **Select** next policy slot (L1 +
 Select is ignored so it does not collide with other chords). The keyboard keys work alongside it.

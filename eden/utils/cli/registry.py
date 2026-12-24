@@ -57,11 +57,6 @@ class Command:
                     "drop configure (or drop forwards_extra to declare flags here)."
                 )
 
-    @property
-    def consumes_extra(self) -> bool:
-        """Whether leftover args are forwarded (True) or rejected as a typo (False)."""
-        return self.forwards_extra or bool(self.subcommands)
-
 
 def _subcommand_dest(cmd: Command) -> str:
     """Return the argparse ``dest`` holding the chosen subcommand name for ``cmd``.
@@ -105,4 +100,6 @@ def _dispatch(cmd: Command, args, extra_args: list[str], parsers: dict[Command, 
     elif cmd.forwards_extra:
         cmd.handler(extra_args)
     else:
+        if extra_args:
+            parsers[cmd].error(f"unrecognized arguments: {' '.join(extra_args)}")
         cmd.handler(args)

@@ -38,6 +38,7 @@ Eden is installed.
 | [`eden pico bridge`](#eden-pico-bridge) | PICO (XRoboToolkit) teleoperation bridge |
 | [`eden teleop sonic ...`](#eden-teleop-sonic-robot) | SONIC whole-body teleoperation (robot process and operator station) |
 | [`eden wuji ...`](#eden-wuji-scan) | Find and monitor Wuji Gloves |
+| [`eden g1 mode`](#eden-g1-mode) | Show or change a Unitree G1's onboard motion mode (develop mode for low-level control) |
 | [`eden view`](#eden-view) / [`arrange`](#eden-arrange) / [`snap`](#eden-snap) | Look at an entity, arrange a scene, take a snapshot |
 | [`eden audit`](#eden-audit) | Check an entity or an asset file for physics problems before using it in a task |
 | [`eden gif`](#eden-gif) | Convert an `.mp4` to a `.gif` |
@@ -685,6 +686,29 @@ Shows a Wuji Glove's live hand pose and tactile sheet in the terminal, the first
 | `--rate-hz HZ` | Lower the device's push rate. Default 120 Hz. |
 | `--seconds S` | Run for this long; 0 runs until Ctrl-C. |
 | `--exclusive` | Take the glove for this process alone. |
+
+### `eden g1 mode`
+
+Shows which onboard motion mode a Unitree G1 is running, or changes it and prints what the robot reports
+afterwards. A G1 boots with its own controller active (`ai`); low-level control, which is what `eden deploy`
+sends, needs it released. That released state is what the remote calls develop mode. `eden deploy` releases the
+mode itself at connect and refuses to start if the release does not take; this command does the same step by
+hand, and is the way to check it.
+
+```bash
+uv run eden g1 mode        # print the active mode, change nothing
+uv run eden g1 mode dev    # release it: no onboard controller, ready for eden deploy
+uv run eden g1 mode ai     # hand the motors back to the onboard controller
+```
+
+Releasing a mode makes the motors go limp at once, so the robot has to hang on a hoist or lie down. A change
+asks for a typed `yes` first, and refuses when there is no terminal to ask on.
+
+| Flag | Meaning |
+|---|---|
+| `--interface NAME` | The network interface the robot is on. Default: `GS_UNITREE_NETWORK_INTERFACE`, else the first wired interface that is up. |
+| `--timeout S` | Seconds to wait for each answer from the robot. Default 5. |
+| `--yes` | Change the mode without asking. |
 
 ## Viewing and utilities
 

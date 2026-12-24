@@ -121,6 +121,7 @@ class _UnitreeDdsDeployment(CommandRepublisherMixin, SoftShutdownMixin, Deployme
         self._msg_event.clear()
 
         init_unitree_channel(self.network_interface)
+        self._on_channel_ready()
         low_state_type, low_cmd_type, new_low_cmd = self._dds_messages()
         self._subscriber = ChannelSubscriber("rt/lowstate", low_state_type)
         self._subscriber.Init(self._on_low_state, _LOW_STATE_QUEUE_DEPTH)
@@ -141,6 +142,11 @@ class _UnitreeDdsDeployment(CommandRepublisherMixin, SoftShutdownMixin, Deployme
         # ``_cmd_ready`` so nothing goes on the wire before the first ``send_payload``.
         self._cmd_ready = False
         self._start_publisher()
+
+    def _on_channel_ready(self) -> None:
+        """Called once the DDS channel is up and before anything subscribes: where a backend makes an SDK service
+        call (the G1 releases its onboard motion mode). An SDK client built any earlier has no channel to use.
+        """
 
     def close(self) -> None:
         # Flush the debug recording and release the operator input device, then ramp to a

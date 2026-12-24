@@ -55,7 +55,7 @@ class TestCommandTable:
 
     def test_exactly_these_commands_forward_leftover_args(self):
         """Hand-maintained on purpose: a new name here means a command now swallows typos instead of rejecting them."""
-        assert {c.name for c in m.COMMANDS if c.consumes_extra} == {
+        assert {c.name for c in m.COMMANDS if c.forwards_extra or c.subcommands} == {
             "audit",
             "train",
             "inference",
@@ -66,6 +66,7 @@ class TestCommandTable:
             "datagen",
             "examples",
             "skills",
+            "g1",
             "gello",
             "lerobot",
             "metaquest",
@@ -95,6 +96,22 @@ class TestCommandTable:
 
 
 class TestDispatch:
+    @pytest.mark.parametrize("flags", [("--interface", ""), ("--interface=",), ("--interface", "  ")])
+    def test_g1_rejects_blank_interface_before_connecting(self, monkeypatch, capsys, flags):
+        from eden.extensions.deployment.utils import unitree_sdk2
+
+        monkeypatch.setattr(unitree_sdk2, "init_unitree_channel", lambda _: pytest.fail("Unexpected DDS connection"))
+        assert _run_main(monkeypatch, "g1", "mode", "dev", *flags, "--yes") == 2
+        assert "nonblank interface name" in capsys.readouterr().err
+
+    @pytest.mark.parametrize("flags", [("--dry-run", "--yes"), ("--y",), ("--ye",)])
+    def test_g1_rejects_unknown_args_before_contacting_the_robot(self, monkeypatch, capsys, flags):
+        from eden.extensions.deployment.utils import unitree_sdk2
+
+        monkeypatch.setattr(unitree_sdk2, "init_unitree_channel", lambda _: pytest.fail("Unexpected DDS connection"))
+        assert _run_main(monkeypatch, "g1", "mode", "dev", *flags) == 2
+        assert f"unrecognized arguments: {flags[0]}" in capsys.readouterr().err
+
     def test_a_group_without_a_subcommand_prints_its_help_and_exits_zero(self, monkeypatch, capsys):
         assert _run_main(monkeypatch, "gello") == 0
         assert "gello subcommands" in capsys.readouterr().out

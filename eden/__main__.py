@@ -25,6 +25,8 @@ from eden._logging import LOG_THEME_ENV_VAR
 from eden.utils.cli.audit import audit_command
 from eden.utils.cli.dataset import _run_datagen, _run_lerobot_convert
 from eden.utils.cli.devices import (
+    _configure_g1_mode,
+    _run_g1_mode,
     _run_gello_calibrate,
     _run_gello_leader,
     _run_metaquest_bridge,
@@ -336,6 +338,19 @@ COMMANDS: tuple[Command, ...] = (
             ),
         ),
     ),
+    Command(
+        "g1",
+        "Unitree G1 robot commands",
+        subcommands=(
+            Command(
+                "mode",
+                "Show the G1's onboard motion mode, release it for low-level control ('eden g1 mode dev'), or hand "
+                "the motors back to it ('eden g1 mode ai'); the robot confirms the change",
+                handler=_run_g1_mode,
+                configure=_configure_g1_mode,
+            ),
+        ),
+    ),
     Command("gif", "Convert mp4 video to gif", handler=_run_gif, configure=_configure_gif),
     Command(
         "view",
@@ -427,12 +442,6 @@ def main():
         sys.exit(0)
 
     cmd = next(c for c in COMMANDS if c.name == args.command)
-
-    # Forwarding commands and groups parse leftover args themselves; for everyone
-    # else, unknown args are a user error (so typos like `eden view r --collison`
-    # aren't silently dropped) — mirrors argparse's parse_args behavior.
-    if extra_args and not cmd.consumes_extra:
-        parser.error(f"unrecognized arguments: {' '.join(extra_args)}")
 
     _dispatch(cmd, args, extra_args, parsers)
 
