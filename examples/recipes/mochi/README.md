@@ -68,12 +68,14 @@ primitive, which covers a solid or a shell but not a rod (`Rod` is a polyline an
 `Morph` alone), and an unexported entity is dropped silently, then surfaces as a `TypeError` on a `None`
 UUID deep in the renderer's reference table, naming nothing.
 
-Two recipes have no counterpart in the fork:
+Five recipes have no counterpart in the fork:
 
 | Eden script | What it shows |
 | --- | --- |
 | `contacts_rj45_plug.py` | An RJ45 plug driven into a socket past a sprung latch, trailing a self-colliding deformable cable (port of Newton's `contacts_rj45_plug`) |
 | `contacts_rj45_plug_nyx.py` | The same run path traced by Nyx; `--shot latch` rides with the plug and watches the tab deflect and click (needs the `nyx` extra) |
+| `wuji_hand_soft_glove.py` | A Wuji Hand 2.2 right hand with 10 nested tetrahedral soft pads and blended outer skins executing SuperDex's `cylinder_power_glove` grasp-and-lift (built-in Eden CAD pad mode by default, or full SuperDex continuous glove via `--superdex-dir`) |
+| `rss_demo_routines.py` | Scripted replay of RoboSimStudio's three demo routines (`mochi_wipe_the_bar`, `mochi_fold_the_towel`, `mochi_route_the_cable`) through each task's own policy action space |
 | `teleop/meta_cloth_folding.py` | Two i2rt YAM arms folding the benchmark t-shirt, driven from Meta Quest controllers (clutch-relative IK, head-tracked stereo back to the headset) |
 
 `teleop/meta_cloth_folding.py` is the Mochi build of `examples/recipes/teleop/metaquest/controller_teleop.py`:
@@ -105,23 +107,35 @@ As everywhere in Eden, the *material* decides the solver and the backing entity 
 | `MochiRodMaterialOptions` | `MochiSoftEntity` | `RodOptions` only (a polyline centerline) |
 
 Solver-level tuning is `EnvOptions.mochi_options=MochiOptions(...)`: `n_newton_iterations`,
+`linesearch_type` (`residual_norm`, `armijo`, `wolfe_weak`, `wolfe_strong`, `none`),
 `integrator` (`backward_euler` / `bdf2`), `boundary_element_type` (contact samples per triangle),
-`linear_solver`, `equality_stiffness`, `implicit_normal_force_for_dissipation`, and the contact-capacity
-knobs. Leave `MochiOptions.dt` alone — the solver substep is `sim_dt / sim_substeps`, like every other
-Eden solver.
+`linear_solver` (`auto`, `ldlt`, `pcg`), `pcg_stopping_norm` (`preconditioned_residual` /
+`residual_per_actor_weighted`), `use_sleeping` (steady-state island sleeping),
+`equality_stiffness`, `joint_friction_presliding_displacement`, `implicit_normal_force_for_dissipation`,
+and the contact-capacity knobs. Leave `MochiOptions.dt` alone — the solver substep is `sim_dt / sim_substeps`,
+like every other Eden solver.
 
 Contact parameters live on the *material* (combined per pair by geometric mean, except
-`penalty_threshold`, `penalty_smoothing_half_distance` and `max_alignment_normals`, which come from the
-collider side):
+`penalty_threshold`, `penalty_smoothing_half_distance`, `max_alignment_normals`, and
+`alignment_smoothing_fraction`, which come from the collider side):
 
 | Parameter | Default | Meaning |
 | --- | --- | --- |
 | `penalty_coefficient` | 1e9 Pa/m | contact pressure per unit penetration once the ramp is fully active |
-| `penalty_threshold` | 1 mm | signed distance at which pressure starts to build |
+| `penalty_threshold` | 1 mm | signed distance at which pressure starts to build (negative delays activation to penetration) |
 | `penalty_smoothing_half_distance` | 5 mm | half-width of the smooth pressure ramp |
 | `friction` | 0.5 | Coulomb friction coefficient |
-| `friction_falloff_vel` | 0.01 m/s | sliding speed below which friction is regularized |
+| `friction_falloff_vel` | 0.01 m/s | sliding speed below which velocity-regularized friction is smoothed |
+| `prefer_elasto_plastic_friction` | `False` | stateful stick-slip anchor friction against rigid/articulated colliders (zero resting creep) |
+| `presliding_displacement` | 1e-4 m | elastic presliding radius when elasto-plastic contact friction is active |
 | `normal_viscous_damping` | 0 s/m | impact damping; the restitution knob |
+| `alignment_smoothing_fraction` | 0.1 | smoothstep fade width around `max_alignment_normals` |
+| `boundary_subsampling_density` | 1.0 | fraction of boundary triangles kept as area-reweighted contact samples (`"uniform"` or `"area_proportional"`) |
+
+`MochiElasticMaterialOptions` and `MochiShellMaterialOptions` also accept `reorder_for_locality=True` (RCM node and
+lexicographic element reordering for memory locality); `MochiShellMaterialOptions` adds
+`membrane_collapse_barrier_scale` (`1e-3`) and `membrane_strain_stiffening_scale` (`0.0`); `MochiRodMaterialOptions`
+adds `axial_collapse_barrier_scale` (`1e-3`).
 
 Every recipe states `gravity=(0, 0, -9.8)` on its `MochiOptions`: that is what the fork's examples and
 the mochi benchmark scenes run at, while Eden's `SimOptions` defaults to -9.81, and the 0.1% difference is
@@ -143,10 +157,13 @@ enough to settle a draped cloth into a different fold (`cloth_p1q6.py`'s box-edg
 
 ## Notes and current gaps
 
-- **Mounting a soft body on a link is pre-build work.** `MochiSoftEntity.attach_to_link`,
-  `set_visual_mesh` and `set_rest_positions` change what the solver assembles, and an attachment anchors
-  each vertex where it stands *at build time*, so they run from an `env.register_pre_build_hook(...)`
-  callback — the point where the entities exist and the scene is not yet built. See `finray_gripper.py`.
+- **Mounting a soft body or articulated skin is pre-build work.** `MochiSoftEntity.attach_to_link`,
+  `MochiSoftEntity.attach_nested`, `MochiRigidEntity.attach_nested_soft_actor`,
+  `MochiRigidEntity.attach_skinned_mesh`, `set_visual_mesh`, and `set_rest_positions` change what the solver
+  assembles, and an attachment anchors each vertex where it stands *at build time*, so they run from an
+  `env.register_pre_build_hook(...)` callback — the point where the entities exist and the scene is not yet built.
+  See `finray_gripper.py` (penalty-tied FinRay pads) and `wuji_hand_soft_glove.py` (nested soft actors and
+  blended outer skins solved directly in the articulated skeleton's skinned frame).
   Order matters inside the hook: `set_visual_mesh` places the render mesh through the morph transform, so
   it runs *before* `set_rest_positions` (and raises after it). A declarative options field for the common
   cases is a tracked follow-up.
@@ -155,10 +172,11 @@ enough to settle a draped cloth into a different fold (`cloth_p1q6.py`'s box-edg
   `control_dofs_*` call on the entity addresses nothing. The two FinRay recipes declare the gripper's
   `["finger_joint_1", "finger_joint_2"]` and drive the first by name; `loop_closure.py` and
   `newton_cradle.py` do the same for their hinges.
-- **Fields the solver never reads are rejected.** `default_dofs_frictionloss`,
-  `default_dofs_force_limits` and the constraint-solver parameters raise on a `MochiRigidMaterialOptions`
-  entity: Mochi does not clamp drive forces, model joint friction loss, or have a constraint solver to tune.
-  Support surfaces are rejected too (they walk collision AABBs the solver does not expose).
+- **Fields the solver never reads are rejected.** `default_dofs_force_limits` and the constraint-solver
+  parameters raise on a `MochiRigidMaterialOptions` entity: Mochi does not clamp drive forces or have a
+  constraint solver to tune. (`default_dofs_frictionloss` *is* supported on revolute, prismatic, and spherical
+  joints via elasto-plastic dry joint friction; nonzero friction on free joints or non-isotropic spherical
+  friction is rejected.) Support surfaces are rejected too (they walk collision AABBs the solver does not expose).
 - **Link mass is fixed at build.** `set_mass` raises; set the material's `rho` instead. `_verify_build`
   turns a sub-gram Mochi body into an error rather than silently patching the mass as it does for the rigid
   solver.

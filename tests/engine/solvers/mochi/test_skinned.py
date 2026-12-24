@@ -697,6 +697,7 @@ def test_nested_soft_multi_link_stretch_and_hessian_fd(tmp_path):
             has_gravity=False,
         )
         scene.build()
+        scene.step()
         solver = scene.mochi_solver
         assert bool(qd_to_numpy(solver.skinned_info.soft_stress_posed)[0]) is (stress_mode == "posed")
 

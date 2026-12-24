@@ -439,8 +439,28 @@ With `pcg_stopping_norm="residual_per_actor_weighted"`, the absolute PCG test bo
 residual by `pcg_abs_tol` before normalization. The solver divides the tolerance by the largest actor scale
 when testing the normalized norm. The relative stopping criterion can end the solve independently.
 
-The scripts in `examples/recipes/mochi/` cover each body type, articulated grasps, cloth and rods; the
-[Mochi tasks](../tasks/mochi.md) are trainable examples.
+#### SuperDex defaults and opt-in features
+
+Eden's Mochi solver tracks Project SuperDex v1.2.0 while preserving backward-compatible defaults for existing
+RL tasks and reference trajectories:
+
+| Feature | Default in Eden | Opt-in / override |
+|---|---|---|
+| Smooth normal-alignment cutoff (`alignment_smoothing_fraction`) | `0.1` (on) | `0.0` for abrupt cutoff |
+| Shell & rod collapse barriers (`membrane_collapse_barrier_scale`, `axial_collapse_barrier_scale`) | `1e-3` (on) | `0.0` to disable |
+| Articulated non-adjacent self-contact (`MochiRigidMaterialOptions.self_contact`) | `True` (on) | `False`, or per-pair `set_link_contact_enabled` |
+| SPD rotational inertia/damping Hessians & armature-aware Newton convergence | always on | — |
+| Strong / weak Wolfe line search with dissipation work (`linesearch_type`) | `"residual_norm"` | `"wolfe_strong"` (pair with `n_linesearch_iterations=8`) |
+| Per-actor weighted PCG stopping (`pcg_stopping_norm`) | `"preconditioned_residual"` | `"residual_per_actor_weighted"` |
+| Elasto-plastic Coulomb contact friction (`prefer_elasto_plastic_friction`) | `False` | `True` on both contacting bodies (rigid/articulated colliders) |
+| Elasto-plastic dry joint friction (`default_dofs_frictionloss`) | `0.0` | nonzero per-DOF `frictionloss` on revolute/prismatic/spherical joints |
+| Steady-state island sleeping (`use_sleeping`) | `False` | `True` (with `sleep_min_steps=20`, `sleep_min_time=0.2` s) |
+| Area-reweighted contact subsampling (`boundary_subsampling_density`) | `1.0` (all faces) | `< 1.0` with `"uniform"` or `"area_proportional"` |
+| RCM mesh locality reordering (`reorder_for_locality`) | `False` | `True` on `MochiElasticMaterialOptions` / `MochiShellMaterialOptions` |
+| Articulated LBS skins, nested soft actors & blended outer skins | opt-in pre-build hooks | `attach_skinned_mesh`, `attach_nested_soft_actor` / `attach_nested` |
+
+The scripts in `examples/recipes/mochi/` cover each body type, articulated grasps, cloth, rods, and soft-glove
+hands; the [Mochi tasks](../tasks/mochi.md) are trainable examples.
 
 ## Solver errors and recovery
 

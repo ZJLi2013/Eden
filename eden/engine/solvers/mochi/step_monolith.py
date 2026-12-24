@@ -198,6 +198,7 @@ def func_assemble(
             mochi_config,
             skip_ls_done,
             False,
+            True,
         )
     func_zero_assembly(
         i_b_env,
@@ -1439,5 +1440,6 @@ def kernel_step_monolith(
                 rigid_config,
                 mochi_config,
                 False,
+                True,
                 True,
             )

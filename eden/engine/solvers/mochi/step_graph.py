@@ -983,4 +983,5 @@ def kernel_step_graph(
             mochi_config,
             False,
             True,
+            True,
         )

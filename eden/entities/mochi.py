@@ -218,6 +218,8 @@ class MochiRigidEntity(RigidEntity):
         contact_layer: str | None = None,
         enable_collision: bool = True,
         surface=None,
+        uvs=None,
+        visible: bool = True,
         blend_soft_entities=None,
         blend_soft_verts=None,
         blend_soft_entity_idx=None,
@@ -226,7 +228,11 @@ class MochiRigidEntity(RigidEntity):
     ) -> int:
         """Attach an articulated LBS skin (optionally blended over nested soft actors) to this entity (pre-build only).
 
-        Call from an ``env.register_pre_build_hook(...)`` callback. Returns the entity-local skin index.
+        Call from an ``env.register_pre_build_hook(...)`` callback. Optional ``uvs`` of shape ``(V, 2)`` supply
+        per-vertex texture coordinates (top-left image V convention, matching Genesis's ``ImageTexture``), and
+        ``visible=False`` keeps a collision skin out of the renderer when pairing it with a separate visual skin
+        (``enable_collision=False``). At least one of ``enable_collision`` or ``visible`` must be True. Returns the
+        entity-local skin index.
         """
         raw_soft = None
         if blend_soft_entities is not None:
@@ -247,6 +253,8 @@ class MochiRigidEntity(RigidEntity):
             contact_layer=contact_layer,
             enable_collision=enable_collision,
             surface=surface,
+            uvs=uvs,
+            visible=visible,
             blend_soft_entities=raw_soft,
             blend_soft_verts=blend_soft_verts,
             blend_soft_entity_idx=blend_soft_entity_idx,

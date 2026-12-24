@@ -136,7 +136,9 @@ arms and couples SuperDex (the sponge) or VBD (the towel, the cable's capsules) 
   cable. So the cable lies on an invisible bed in the bench's plane, the arms stop on the bench, and each plane's
   pairs with the other's bodies are off.
 - **The cable bed is grippier than the demo's bench** (0.3 combined friction against the demo's 0.02): the demo's
-  contacts are sticky, which is static friction, and Mochi's friction grows with slip below its falloff.
+  contacts are sticky, which is static friction, whereas the tasks use Mochi's default velocity-regularized friction
+  (`prefer_elasto_plastic_friction=False`), which grows with slip below `friction_falloff_vel`. (Opt-in elasto-plastic
+  contact friction is available via `prefer_elasto_plastic_friction=True` on `MochiMaterialOptions`.)
 - **The arms collide**, where the demo's pass through each other. So the right hand presses the towel at
   `(0.08, -0.04)`, 80 mm farther out than the demo's mark: at the demo's mark the folding arm stopped against the
   pressing one 45 mm short of its place.
@@ -149,6 +151,11 @@ arms and couples SuperDex (the sponge) or VBD (the towel, the cable's capsules) 
 
 - **Contact stiffness is 1e7 Pa/m** (`common.CONTACT_STIFFNESS`), which Mochi conditions well in single precision,
   so the tasks train under the default fp32. Mochi's 1e9 default needs `eden.init(precision="64")`.
+- **Backward-compatible v1.2.0 defaults.** The three tasks keep Mochi's conservative solver defaults
+  (`linesearch_type="residual_norm"`, `use_sleeping=False`, `prefer_elasto_plastic_friction=False`) while benefiting
+  from the always-on SuperDex v1.2.0 stability improvements (smooth normal-alignment cutoff, shell/rod collapse
+  barriers, SPD rotational Hessians, and armature-aware convergence). See
+  [Physics](../guides/physics.md#superdex-defaults-and-opt-in-features).
 - **A Mochi scene is all-Mochi.** Every entity, the bench plane included, takes a `Mochi*MaterialOptions`. See
   [Physics](../guides/physics.md).
 - **A reset restores the pins of the build.** A pin, and where it holds the vertex, are part of the state a reset

@@ -167,6 +167,7 @@ from eden.engine.solvers.mochi.skinned import (
     kernel_skinned_zero_assembly,
     kernel_update_nested_posed,
     kernel_update_skinned_verts,
+    kernel_update_visual_skinned_verts,
 )
 from eden.engine.solvers.mochi.sleep import kernel_update_sleep, kernel_wake_nodes
 from eden.engine.solvers.mochi.soft import (
@@ -417,6 +418,8 @@ class MochiSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
         self._has_skinned = False
         self._has_nested_soft = False
         self._has_blended_skin = False
+        self._has_visual_only_skinned = False
+        self._visual_skinned_dirty = False
         self._n_skins = 0
         self._n_skin_verts = 0
         self._n_skin_bones = 0
@@ -741,6 +744,7 @@ class MochiSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
         kernel_reset_history(
             self._envs_idx, self.dyn_state, self.dyn_info, self.mochi_info, self.mochi_state, self.rigid_config
         )
+        self.mochi_state.dt_stage.fill(self.substep_dt)
         self._forward_kinematics()
         if self._has_nested_soft:
             kernel_reset_nested_history(
@@ -768,6 +772,7 @@ class MochiSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
                 self.mochi_config,
                 0,
                 True,
+                False,
             )
         # The base solver built the entities of the kinematic tree; the deformable ones read the arrays of `_init_soft`
         for entity in self._soft_entities:
@@ -1571,6 +1576,8 @@ class MochiSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
             self._max_samples_per_skin = 1
             self.skinned_info = get_mochi_skinned_info(self)
             self.skinned_state = get_mochi_skinned_state(self)
+            self._has_visual_only_skinned = False
+            self._visual_skinned_dirty = False
             self._skinned_vverts_render = None
             return
 
@@ -1770,6 +1777,9 @@ class MochiSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
                         "v_end": v_end,
                         "faces": faces,
                         "surface": skin["surface"],
+                        "uvs": skin["uvs"],
+                        "enable_collision": bool(skin["enable_collision"]),
+                        "visible": skin["visible"],
                         "contact_layer": skin["contact_layer"]
                         if skin["contact_layer"] is not None
                         else mat.contact_layer,
@@ -1886,8 +1896,15 @@ class MochiSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
             if self._has_elasto_plastic_friction:
                 self.skinned_state.skin_anchor_geom.fill(-1)
                 self.skinned_state.skin_anchor_point.fill(0.0)
-            self._skinned_vverts_render = V_VEC(3, dtype=qd.f32, shape=(max(1, self._n_skin_verts), _B))
+            self._has_visual_only_skinned = any(not entry["enable_collision"] for entry in self._skinned_entries)
+            self._visual_skinned_dirty = False
+            has_visible_skinned = any(entry["visible"] for entry in self._skinned_entries)
+            self._skinned_vverts_render = (
+                V_VEC(3, dtype=qd.f32, shape=(max(1, self._n_skin_verts), _B)) if has_visible_skinned else None
+            )
         else:
+            self._has_visual_only_skinned = False
+            self._visual_skinned_dirty = False
             self._skinned_vverts_render = None
 
     @staticmethod
@@ -2646,7 +2663,10 @@ class MochiSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
                     self.mochi_config,
                     0,
                     True,
+                    True,
                 )
+                if self._has_visual_only_skinned:
+                    self._visual_skinned_dirty = True
             self._wake_nodes(self._nodes_idx, self._nodes_idx, envs_idx)
             self._external_state_dirty_mask[:] = False
         if self._external_geometry_dirty_mask.any():
@@ -3036,6 +3056,7 @@ class MochiSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
                 self.mochi_config,
                 0,
                 True,
+                True,
             )
         self._is_contacts_recorded = False
 
@@ -3097,6 +3118,7 @@ class MochiSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
                 self.mochi_config,
                 skip_ls_done,
                 False,
+                True,
             )
         if record and (self._has_nested_soft or self._has_skinned):
             kernel_update_geom_aabbs(self.geoms_init_AABB, self.dyn_state, self.dyn_info, self.rigid_config)
@@ -3641,6 +3663,8 @@ class MochiSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
                 self._project_air()
         if self.is_active and self.n_dofs > 0:
             kernel_record_dofs_control_force(self.dyn_state, self.dyn_info, self.rigid_info, self.rigid_config)
+        if self._has_visual_only_skinned:
+            self._visual_skinned_dirty = True
 
     # ------------------------------------------------------------------------------------
     # ------------------------------------ render ----------------------------------------
@@ -3680,7 +3704,24 @@ class MochiSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
         """Write the render vertices of articulated LBS and blended outer skins (`_skinned_vverts_render`)."""
         if self._external_state_dirty_mask.any():
             self._refresh_skinned_kinematics()
+        elif self._visual_skinned_dirty:
+            self._refresh_visual_skinned_verts()
         kernel_skinned_get_state_render(self._skinned_vverts_render, self.skinned_state, self.rigid_config)
+
+    def _refresh_visual_skinned_verts(self):
+        """Evaluate world positions for visual-only (enable_collision=False) skinned meshes on render or readback."""
+        kernel_update_visual_skinned_verts(
+            self.dyn_state,
+            self.mochi_info,
+            self.mochi_state,
+            self.soft_info,
+            self.soft_state,
+            self.skinned_info,
+            self.skinned_state,
+            self.rigid_config,
+            self.mochi_config,
+        )
+        self._visual_skinned_dirty = False
 
     def _refresh_skinned_kinematics(self):
         """Recompute posed nested-soft and skinned-mesh world vertices from the current link poses and soft positions."""
@@ -3710,7 +3751,9 @@ class MochiSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
                 self.mochi_config,
                 0,
                 True,
+                False,
             )
+            self._visual_skinned_dirty = False
 
     # ------------------------------------------------------------------------------------
     # -------------------------------- state get/set -------------------------------------
@@ -3787,6 +3830,8 @@ class MochiSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
     def save_checkpoint(self, *, boundary_only: bool = False) -> SolverCheckpoint:
         if self.is_active:
             self._sync_external_state()
+            if self._visual_skinned_dirty:
+                self._refresh_visual_skinned_verts()
         return super().save_checkpoint(boundary_only=boundary_only)
 
     def set_state(self, state: SolverCheckpoint, envs_idx=None) -> None:
@@ -4670,9 +4715,11 @@ class MochiSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
             gs.raise_exception(
                 f"Skin index {skin_idx} is out of range [0, {entity.n_skins}) for entity '{entity.name}'."
             )
+        entry = next(e for e in self._skinned_entries if e["entity"] is entity and e["local_idx"] == skin_idx)
         if self._external_state_dirty_mask.any():
             self._refresh_skinned_kinematics()
-        entry = next(e for e in self._skinned_entries if e["entity"] is entity and e["local_idx"] == skin_idx)
+        elif self._visual_skinned_dirty and not entry["enable_collision"]:
+            self._refresh_visual_skinned_verts()
         envs_idx = self._sim.sanitize_envs_idx(envs_idx)
         n_v = entry["v_end"] - entry["v_start"]
         out = torch.empty((len(envs_idx), n_v, 3), dtype=gs.tc_float, device=gs.device)
@@ -4828,7 +4875,12 @@ class MochiScopedRenderContext(KinematicScopedRenderContext, ScopedRenderContext
         super().build()
         solver = self.owner
         self._has_soft_shapes = solver.is_active and solver.has_soft and solver.n_soft_vverts > 0
-        self._has_skinned_shapes = solver.is_active and solver._has_skinned and solver._n_skin_verts > 0
+        self._has_skinned_shapes = (
+            solver.is_active
+            and solver._has_skinned
+            and solver._n_skin_verts > 0
+            and any(entry["visible"] for entry in solver._skinned_entries)
+        )
         extra_shapes = []
         if self._has_soft_shapes:
             # Every surface views the render vertices of the whole solver, so that a renderer reads them once for all
@@ -4858,17 +4910,24 @@ class MochiScopedRenderContext(KinematicScopedRenderContext, ScopedRenderContext
         if self._has_skinned_shapes:
             skin_verts = ArrayRef(solver._skinned_vverts_render)
             for entry in solver._skinned_entries:
+                if not entry["visible"]:
+                    continue
                 entity = entry["entity"]
                 surface = entry["surface"] if entry["surface"] is not None else entity.surface
                 if surface is None:
                     surface = gs.surfaces.Default()
+                if any(isinstance(texture, gs.textures.DynamicTexture) for _, texture in surface):
+                    gs.raise_exception(
+                        f"Skinned mesh on Mochi entity '{entity.name}' declares a gs.textures.DynamicTexture on its "
+                        "surface, which the MochiSolver does not draw. Give it a static texture or a color instead."
+                    )
                 faces_t = torch.as_tensor(entry["faces"], dtype=gs.tc_int, device=gs.device)
                 extra_shapes.append(
                     DynamicMesh(
                         faces_t,
                         surface,
                         skin_verts,
-                        None,
+                        entry["uvs"],
                         None,
                         verts_idx=torch.arange(entry["v_start"], entry["v_end"], dtype=gs.tc_int, device=gs.device),
                         roles=ShapeRoles.of(entity.idx, is_looks=True, is_debug=False),

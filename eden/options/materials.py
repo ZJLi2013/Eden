@@ -693,6 +693,9 @@ class MochiRigidMaterialOptions(MochiMaterialOptions):
     sdf_min_res: int = 32
     sdf_max_res: int = 128
     self_contact: bool = True
+    """Whether non-adjacent links of an articulated entity collide with each other by default. Adjacent links,
+    links joined only through fixed joints or shapeless links, equality-joined pairs, and MJCF-excluded pairs
+    stay disabled by default and can be overridden with ``set_link_contact_enabled``. Default is True."""
 
     _genesis_material_cls: ClassVar[type] = mochi_materials.Rigid
 
@@ -804,7 +807,10 @@ class MochiShellMaterialOptions(MochiMaterialOptions):
     mass_damping: float = 0.0
     stiffness_damping: float = 0.0
     membrane_collapse_barrier_scale: float = 1e-3
+    """Dimensionless scale of the membrane collapse barrier guarding against triangle collapse under strong
+    in-plane compression. Set to 0 to disable. Default is 1e-3."""
     membrane_strain_stiffening_scale: float = 0.0
+    """Dimensionless scale of tension-only membrane strain stiffening. Set to 0 to disable. Default is 0.0."""
     collider_type: Literal["auto", "point_cloud", "none"] = "auto"
     collider_radius: float = 1e-2
     self_contact: bool = False
@@ -873,6 +879,8 @@ class MochiRodMaterialOptions(MochiMaterialOptions):
     mass_damping: float = 0.0
     stiffness_damping: float = 0.0
     axial_collapse_barrier_scale: float = 1e-3
+    """Dimensionless scale of the rod axial collapse barrier guarding against segment collapse under strong
+    compression. Set to 0 to disable. Default is 1e-3."""
     collider_type: Literal["auto", "point_cloud", "none"] = "auto"
     self_contact: bool = False
     self_contact_exclusion_ratio: float = 1.5

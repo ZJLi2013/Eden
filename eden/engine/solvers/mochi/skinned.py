@@ -377,6 +377,29 @@ def func_lbs_pose_and_J(
 
 
 @qd.func
+def func_lbs_pose(
+    p_unposed,
+    bone_start,
+    bone_end,
+    bone_links: qd.Tensor,
+    bone_weights: qd.Tensor,
+    i_b,
+    dyn_state: DynState,
+    skinned_info: MochiSkinnedInfo,
+    eps,
+):
+    """Evaluate x = sum_k w_k (t_l(q) + dR_l (p - t_{l,0})) without assembling the 3x3 Jacobian."""
+    x = qd.Vector.zero(gs.qd_float, 3)
+    for k in range(bone_start, bone_end):
+        i_l = bone_links[k]
+        w = bone_weights[k]
+        dR = func_bone_delta_R(i_l, i_b, dyn_state, skinned_info, eps)
+        r_l = dR @ (p_unposed - skinned_info.links_rest_pos[i_l])
+        x += w * (dyn_state.links.pos[i_l, i_b] + r_l)
+    return x
+
+
+@qd.func
 def func_link_point_displacement(
     i_l,
     i_b,
@@ -595,8 +618,9 @@ def func_update_skinned_verts(
     mochi_config: qd.template(),
     skip_ls_done,
     all_envs_unconditional: qd.template(),
+    collision_only: qd.template(),
 ):
-    """Update world positions (and J_u for blended vertices) of all articulated LBS / blended skin vertices."""
+    """Update world positions (and J_u for blended vertices) of articulated LBS / blended skin vertices."""
     n_verts = skinned_info.n_skin_verts[None]
     EPS = mochi_info.EPS[None]
     qd.loop_config(serialize=qd.static(rigid_config.para_level < gs.PARA_LEVEL.PARTIAL))
@@ -604,6 +628,9 @@ def func_update_skinned_verts(
         i_b = envs[i_slot] if qd.static(not per_env) else i_b_env
         if qd.static(not all_envs_unconditional):  # noqa: SIM102
             if not func_is_env_active(i_b, mochi_state, skip_ls_done):
+                continue
+        if qd.static(collision_only):  # noqa: SIM102
+            if not skinned_info.skins_enable_collision[skinned_info.skin_verts_skin_idx[i_sv]]:
                 continue
         p = func_skin_vertex_unposed(i_sv, i_b, soft_info, soft_state.verts_pos, skinned_info, mochi_config)
         x, J = func_lbs_pose_and_J(
@@ -634,6 +661,7 @@ def kernel_update_skinned_verts(
     mochi_config: qd.template(),
     skip_ls_done: qd.i32,
     all_envs_unconditional: qd.template(),
+    collision_only: qd.template(),
 ):
     func_update_skinned_verts(
         0,
@@ -651,7 +679,42 @@ def kernel_update_skinned_verts(
         mochi_config,
         skip_ls_done,
         all_envs_unconditional,
+        collision_only,
     )
+
+
+@qd.kernel
+def kernel_update_visual_skinned_verts(
+    dyn_state: DynState,
+    mochi_info: MochiInfo,
+    mochi_state: MochiState,
+    soft_info: MochiSoftInfo,
+    soft_state: MochiSoftState,
+    skinned_info: MochiSkinnedInfo,
+    skinned_state: MochiSkinnedState,
+    rigid_config: qd.template(),
+    mochi_config: qd.template(),
+):
+    """Update world positions of visual-only (enable_collision=False) skinned meshes on render or readback."""
+    n_verts = skinned_info.n_skin_verts[None]
+    _B = mochi_state.n_envs_all[None]
+    EPS = mochi_info.EPS[None]
+    qd.loop_config(serialize=qd.static(rigid_config.para_level < gs.PARA_LEVEL.PARTIAL))
+    for i_sv, i_b in qd.ndrange(n_verts, _B):
+        if skinned_info.skins_enable_collision[skinned_info.skin_verts_skin_idx[i_sv]]:
+            continue
+        p = func_skin_vertex_unposed(i_sv, i_b, soft_info, soft_state.verts_pos, skinned_info, mochi_config)
+        skinned_state.skin_verts_pos[i_sv, i_b] = func_lbs_pose(
+            p,
+            skinned_info.skin_verts_bone_start[i_sv],
+            skinned_info.skin_verts_bone_end[i_sv],
+            skinned_info.skin_bone_link,
+            skinned_info.skin_bone_weight,
+            i_b,
+            dyn_state,
+            skinned_info,
+            EPS,
+        )
 
 
 # =========================================== 5b: nested soft lifecycle ===========================================
@@ -1270,6 +1333,8 @@ def func_skinned_store_stage_start(
     qd.loop_config(serialize=qd.static(rigid_config.para_level < gs.PARA_LEVEL.PARTIAL))
     for i_sv, i_slot in qd.ndrange(n_verts, n_envs[None]) if qd.static(not per_env) else qd.ndrange(n_verts, 1):
         i_b = envs[i_slot] if qd.static(not per_env) else i_b_env
+        if not skinned_info.skins_enable_collision[skinned_info.skin_verts_skin_idx[i_sv]]:
+            continue
         # Prescribed vertices already hold their targets. Friction needs the pose before that motion.
         p = func_skin_vertex_unposed(i_sv, i_b, soft_info, soft_state.verts_pos_stage_start, skinned_info, mochi_config)
         x, J = func_lbs_pose_and_J(
@@ -1350,6 +1415,8 @@ def func_skinned_conservative_bounds(
     for i_sv, i_slot in qd.ndrange(n_verts, n_envs[None]) if qd.static(not per_env) else qd.ndrange(n_verts, 1):
         i_b = envs[i_slot] if qd.static(not per_env) else i_b_env
         i_sk = skinned_info.skin_verts_skin_idx[i_sv]
+        if not skinned_info.skins_enable_collision[i_sk]:
+            continue
         pos = skinned_state.skin_verts_pos_stage_start[i_sv, i_b]
         pad = margin + CONSERVATIVE_MAX_ACCEL * dt * dt
         p = func_skin_vertex_unposed(i_sv, i_b, soft_info, soft_state.verts_pos, skinned_info, mochi_config)
@@ -1523,6 +1590,8 @@ def kernel_skinned_broadphase(
     if qd.static(readback):
         # Fixed colliders can move between steps. Refit from current positions without changing friction history.
         for i_sk, i_b in qd.ndrange(skinned_info.n_skins[None], mochi_state.n_envs_all[None]):
+            if not skinned_info.skins_enable_collision[i_sk]:
+                continue
             lower = qd.Vector([gs.qd_float(1e30)] * 3, dt=gs.qd_float)
             upper = -lower
             for i_sv in range(skinned_info.skins_vert_start[i_sk], skinned_info.skins_vert_end[i_sk]):
