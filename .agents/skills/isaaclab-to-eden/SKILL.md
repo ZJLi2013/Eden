@@ -132,6 +132,16 @@ Eden's composite `Droid` (or the Polaris variant if you need its friction tweaks
 with its base at the origin. The composite expands into two entities: `robot`
 (arm, `joint1..joint7`) and `gripper` (Robotiq). Keep those names.
 
+**Gripper mount.** Eden's `Droid` welds the Robotiq base on the Franka flange
+(`attachment`, = `panda_link8`) with no spacer. The source robot USD may not:
+RoboLab's `franka_robotiq_2f_85_flattened.usd` puts `Robotiq_2F_85/base_link`
+18.2 mm along `panda_link8` z, so the shared base config sets
+`Droid(attach_offset=(0, 0, 0.0182))`. For another robot USD, read `base_link` in
+the flange frame with `pxr` (`XformCache`, `base * flange⁻¹`) and set that
+translation. Do not copy the USD's mount rotation: the two Robotiq assets use
+different base axes, and Eden's asset already carries the right finger orientation.
+At grasp scale a missing centimetre is the difference between contact and none.
+
 Joint correspondence (for anything that maps Isaac joint vectors onto Eden):
 
 | RoboLab | Eden |

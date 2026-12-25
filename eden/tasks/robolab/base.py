@@ -29,11 +29,13 @@ _ROBOLAB_FRANKA_HOME = {
 
 
 def _robolab_droid() -> Droid:
+    # RoboLab's DROID USD mounts the Robotiq base_link 18.2 mm along panda_link8 z, past Eden's flange weld.
     return Droid(
         arm=FrankaEmikaPandaNoHand(
             default_dofs_pos=dict(_ROBOLAB_FRANKA_HOME),
             material=RigidMaterialOptions(gravity_compensation=1.0),
-        )
+        ),
+        attach_offset=(0.0, 0.0, 0.0182),
     )
 
 
