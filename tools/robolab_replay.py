@@ -207,12 +207,26 @@ def contact_agreement(events, contact, window=3):
     }
 
 
-def stepped_success(rp: Replayer, demo, log, task, reference, names):
+def eden_origin_poses(poses, rec_centroid, centres, tol=0.01):
+    """Recorded root poses moved onto Eden's origin where the two differ by more than ``tol`` m (fixtures whose
+    URDF origin is not the USD root), so the recorded bbox centroid lands where RoboLab had it."""
+    out = {}
+    for n, p in poses.items():
+        p = p.astype(np.float64).copy()
+        if n in rec_centroid:
+            inv = p[0, 3:7] * np.array([1.0, -1.0, -1.0, -1.0])
+            shift = quat_rotate(inv, rec_centroid[n][0] - p[0, :3]) - centres[n]
+            if np.linalg.norm(shift) > tol:
+                p[:, :3] += quat_rotate(p[:, 3:7], np.broadcast_to(shift, (len(p), 3)))
+        out[n] = p
+    return out
+
+
+def stepped_success(rp: Replayer, demo, log, task, reference, names, poses):
     """Success of frame t judged on the state one recording period after frame t-1 (frame 0 statically),
     plus each object's drift from its recorded frame-t position, which bounds what the stepping changed."""
     q = demo["states/articulation/robot/joint_position"][()]
     qd = demo["states/articulation/robot/joint_velocity"][()]
-    poses = {n: demo[f"states/rigid_object/{n}/root_pose"][()] for n in names}
     vels = {n: demo[f"states/rigid_object/{n}/root_velocity"][()] for n in names}
     T, dt = len(q), float(log.get("dt", 1 / 15))
     success = np.zeros(T, dtype=bool)
@@ -254,7 +268,8 @@ def replay_episode(rp: Replayer, demo, log, task, reference, centres, step=False
         ee[sl] = rp.ee_pos()[:k].detach().cpu().numpy()
     step_drift = None
     if step:
-        success, step_drift = stepped_success(rp, demo, log, task, reference, names)
+        stepped_poses = eden_origin_poses(poses, rec_centroid, centres)
+        success, step_drift = stepped_success(rp, demo, log, task, reference, names, stepped_poses)
 
     centroid_err = {}
     for n, cen in rec_centroid.items():
