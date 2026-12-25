@@ -31,7 +31,9 @@ class RobolabCannedFoodInBinConfig(RobolabBaseConfig):
         # A dynamic rigid body in the scene (PhysicsRigidBodyAPI, not kinematic), standing on the ground plane.
         table=_object(
             "fixtures/table_oak",
-            (0.547142744064331, 0.0000015474630572498427, -0.3449999988079071),
+            # Prim translate z -0.345 - 0.35: the table_oak URDF origin is the table's bottom centre, 0.35 m below the
+            # asset root once table_01 keeps its authored (-0.35, 0, 0.35) offset.
+            (0.547142744064331, 0.0000015474630572498427, -0.6949999988079071),
             (1.0, -1.1263119e-8, 1.0618574e-7, -1.2002102e-8),
             is_fixed_base=False,
         ),

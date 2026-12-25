@@ -43,8 +43,9 @@ eden/tasks/robolab/
 ```
 
 `TASK_REGISTRY` discovers tasks by scanning `config.py` modules, and
-`tests/tasks/test_init.py` rejects a task config anywhere else. Add a row for each
-task to `docs/tasks/index.md`; a test requires every task to be listed there.
+`tests/tasks/test_init.py` rejects a task config anywhere else. List each task
+name in the RoboLab row of `docs/tasks/index.md`; a test requires every task to
+appear there.
 
 - Class name `Robolab<TaskName>Config` registers as `robolab_<task_snake>`
   (`TASK_REGISTRY` snake-cases the class name and drops `Config`). Drop a trailing
@@ -121,6 +122,12 @@ def "apple_01" (
   as above shows it).
 - Whether an object is fixed follows the source: a prim with `RigidBodyAPI` (and not
   kinematic) is free (`is_fixed_base=False`), including tables.
+- **Origins can differ.** Most Eden URDFs share the asset root's origin, but not all:
+  `fixtures/table_oak`'s URDF origin is the table's bottom centre, 0.35 m below its
+  root prim (with `table_01` at its authored `(-0.35, 0, 0.35)`). For every fixture,
+  compare the Eden mesh bounds in its own frame with the source asset's composed
+  bounds (`pxr` `BBoxCache`) and shift the root by the difference. Fixtures have no
+  `dims` in the catalog, so this comparison is also their size check.
 - Read poses from the task's `.usda`, not from any recorded episode.
 - Nested prims (`table/table_01`) compose transforms parent-first; the entity pose
   is the composed world pose.

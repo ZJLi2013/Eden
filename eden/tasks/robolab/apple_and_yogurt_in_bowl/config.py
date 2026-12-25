@@ -29,7 +29,9 @@ class RobolabAppleAndYogurtInBowlConfig(RobolabBaseConfig):
         # A dynamic rigid body in the scene (PhysicsRigidBodyAPI, not kinematic), standing on the ground plane.
         table=_object(
             "fixtures/table_oak",
-            (0.547195315361023, -0.000057022596593014896, -0.3470000624656677),
+            # Prim translate z -0.347 - 0.35: the table_oak URDF origin is the table's bottom centre, 0.35 m below the
+            # asset root once table_01 keeps its authored (-0.35, 0, 0.35) offset.
+            (0.547195315361023, -0.000057022596593014896, -0.6970000624656677),
             (1.0, 1.41381165e-8, 3.2602415e-8, 8.334496e-9),
             is_fixed_base=False,
         ),
