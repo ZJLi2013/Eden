@@ -129,6 +129,9 @@ class Replayer:
             ent.set_pos(t(pose[:, :3]), envs_idx=envs, relative=True)
             ent.set_quat(t(pose[:, 3:7]), envs_idx=envs, relative=True)
         self.env.rigid_solver.detect_collision()
+        # Eden zeroes the contacts of envs written since their last step (eden.entities.step_outputs); these
+        # contacts were just detected at the written state, so lift the marks.
+        self.env.step_output_staleness(self.env.rigid_solver)._is_written.zero_()
 
     def success(self, reference, task):
         if reference is not None:
