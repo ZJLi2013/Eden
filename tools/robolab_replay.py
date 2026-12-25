@@ -54,6 +54,8 @@ def parse_args():
     p.add_argument("--num-envs", type=int, default=128, help="frames evaluated per batch")
     p.add_argument("--reference", default=None, help="module with success(env, task) replacing the task's term")
     p.add_argument("--gripper-contact-link", default="left_pad")
+    p.add_argument("--step", action="store_true",
+                   help="judge frame t on the state simulated one recording period from frame t-1")
     p.add_argument("--cpu", action="store_true")
     return p.parse_args()
 
@@ -133,6 +135,26 @@ class Replayer:
         # contacts were just detected at the written state, so lift the marks.
         self.env.step_output_staleness(self.env.rigid_solver)._is_written.zero_()
 
+    def step_from(self, q, qd, poses, vels, q_next, k, seconds):
+        """Write frame t-1 (joints, object poses and velocities), drive the joints toward frame t and simulate
+        ``seconds``. RoboLab's contact is a PhysX sensor force, which a static pose cannot show: a block still
+        falling the last millimetres already pushes, an opened pad still touching does not."""
+        self.apply(q, poses, k)
+        envs = torch.arange(k, device=self.device)
+        t = lambda a: torch.as_tensor(a, dtype=torch.float32, device=self.device)
+        self.robot.set_dofs_vel(t(qd[:, :7]), dofs_idx_local=self.arm_idx, envs_idx=envs)
+        self.gripper.set_dofs_vel(t(qd[:, FINGER_COL : FINGER_COL + 1]) * self.grip_sign,
+                                  dofs_idx_local=self.grip_idx, envs_idx=envs)
+        for name, vel in vels.items():
+            ent = self.env.entities[name]
+            if ent._entity.n_dofs == 6:
+                ent.set_dofs_vel(t(vel), envs_idx=envs)
+        self.robot.control_dofs_pos(t(q_next[:, :7]), dofs_idx_local=self.arm_idx, envs_idx=envs)
+        self.gripper.control_dofs_pos(t(q_next[:, FINGER_COL : FINGER_COL + 1]) * self.grip_sign,
+                                      dofs_idx_local=self.grip_idx, envs_idx=envs)
+        for _ in range(max(1, round(seconds / self.env.scene.dt))):
+            self.env.scene.step()
+
     def success(self, reference, task):
         if reference is not None:
             return reference.success(self.env, task).bool()
@@ -185,7 +207,31 @@ def contact_agreement(events, contact, window=3):
     }
 
 
-def replay_episode(rp: Replayer, demo, log, task, reference, centres):
+def stepped_success(rp: Replayer, demo, log, task, reference, names):
+    """Success of frame t judged on the state one recording period after frame t-1 (frame 0 statically),
+    plus each object's drift from its recorded frame-t position, which bounds what the stepping changed."""
+    q = demo["states/articulation/robot/joint_position"][()]
+    qd = demo["states/articulation/robot/joint_velocity"][()]
+    poses = {n: demo[f"states/rigid_object/{n}/root_pose"][()] for n in names}
+    vels = {n: demo[f"states/rigid_object/{n}/root_velocity"][()] for n in names}
+    T, dt = len(q), float(log.get("dt", 1 / 15))
+    success = np.zeros(T, dtype=bool)
+    drift = {n: np.zeros(T) for n in names}
+    rp.apply(q[:1], {n: p[:1] for n, p in poses.items()}, 1)
+    success[0] = bool(rp.success(reference, task)[0])
+    for start in range(1, T, rp.n):
+        k = min(rp.n, T - start)
+        prev, cur = slice(start - 1, start - 1 + k), slice(start, start + k)
+        rp.step_from(q[prev], qd[prev], {n: p[prev] for n, p in poses.items()},
+                     {n: v[prev] for n, v in vels.items()}, q[cur], k, dt)
+        success[cur] = rp.success(reference, task)[:k].cpu().numpy()
+        for n in names:
+            pos = rp.env.entities[n].get_pos(relative=True)[:k].detach().cpu().numpy()
+            drift[n][cur] = np.linalg.norm(pos - poses[n][cur, :3], axis=1)
+    return success, {n: round(float(d.max() * 1000), 2) for n, d in drift.items()}
+
+
+def replay_episode(rp: Replayer, demo, log, task, reference, centres, step=False):
     q = demo["states/articulation/robot/joint_position"][()]
     T = len(q)
     names = [n for n in demo["states/rigid_object"] if n in rp.env.entities]
@@ -206,6 +252,9 @@ def replay_episode(rp: Replayer, demo, log, task, reference, centres):
         for o in grab_objs:
             contact[o][sl] = rp.pad_contact(o)[:k].cpu().numpy()
         ee[sl] = rp.ee_pos()[:k].detach().cpu().numpy()
+    step_drift = None
+    if step:
+        success, step_drift = stepped_success(rp, demo, log, task, reference, names)
 
     centroid_err = {}
     for n, cen in rec_centroid.items():
@@ -228,6 +277,7 @@ def replay_episode(rp: Replayer, demo, log, task, reference, centres):
         "ee_err_mm": {"median": round(float(np.median(ee_err) * 1000), 2), "max": round(float(ee_err.max() * 1000), 2)},
         "contact_vs_events": contact_agreement(grab_events(log), contact),
         "missing_entities": missing,
+        "step_drift_max_mm": step_drift,
     }
 
 
@@ -242,7 +292,8 @@ def main():
 
     env = build_env(args.task, args.num_envs, args.cpu)
     rp = Replayer(env, args.gripper_contact_link)
-    out = {"task": args.task, "recordings": str(rec), "mode": "reference" if reference else "task", "episodes": []}
+    out = {"task": args.task, "recordings": str(rec), "mode": "reference" if reference else "task",
+           "step": args.step, "episodes": []}
     centres = None
     for run in runs:
         with h5py.File(rec / f"run_{run}.hdf5") as f:
@@ -256,7 +307,7 @@ def main():
                     centres = local_aabb_centres(env, names)
                 log = json.loads((rec / f"log_{run}_env{env_id}.json").read_text())
                 t0 = time.time()
-                ep = replay_episode(rp, demo, log, args.task, reference, centres)
+                ep = replay_episode(rp, demo, log, args.task, reference, centres, step=args.step)
                 ep.update(run=run, env=env_id, seconds=round(time.time() - t0, 1))
                 out["episodes"].append(ep)
                 print(json.dumps({k: ep[k] for k in ("run", "env", "robolab_success", "eden_success",
