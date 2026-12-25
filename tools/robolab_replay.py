@@ -242,7 +242,11 @@ def stepped_success(rp: Replayer, demo, log, task, reference, names, poses):
         for n in names:
             pos = rp.env.entities[n].get_pos(relative=True)[:k].detach().cpu().numpy()
             drift[n][cur] = np.linalg.norm(pos - poses[n][cur, :3], axis=1)
-    return success, {n: round(float(d.max() * 1000), 2) for n, d in drift.items()}
+    return success, {
+        n: {"median": round(float(np.median(d) * 1000), 2), "max": round(float(d.max() * 1000), 2),
+            "first_over_20": int(np.argmax(d > 0.02)) if (d > 0.02).any() else None}
+        for n, d in drift.items()
+    }
 
 
 def replay_episode(rp: Replayer, demo, log, task, reference, centres, step=False):
