@@ -62,7 +62,7 @@ class ObjectInContainer(TerminationTerm):
     def build(self) -> None:
         if not self.objects or not self.container:
             raise ValueError(
-                f"ObjectInContainer needs objects and a container, got {self.objects!r} and {self.container!r}."
+                f"{type(self).__name__} needs objects and a container, got {self.objects!r} and {self.container!r}."
             )
         # predicate_logic._obj_centroid_in_container: the object point is the mean of its convex-hull vertices
         # (LocalHull.centroid), not the mesh centroid or the AABB centre.
@@ -93,15 +93,15 @@ class ObjectInContainer(TerminationTerm):
             point_c = gu.inv_transform_by_quat(point_w - container_pos, container_quat)
             # hull_check.point_in_hull: inside iff n·x + d <= 0 for every kept face; object_in_container's
             # `tolerance` never reaches this test (in_opentop_container ignores it).
-            inside = (point_c @ self._planes[:, :3].T + self._planes[:, 3]).amax(dim=-1) <= 0
+            placed = self._placed((point_c @ self._planes[:, :3].T + self._planes[:, 3]).amax(dim=-1) <= 0)
             if self.require_gripper_detached:
                 # predicate_logic.gripper_detached: no contact between the object and the gripper body.
                 contacts = self.resolve_entity(self.gripper_name).get_contacts(with_entity=obj, is_padded=True)
                 on_gripper = torch.isin(contacts["link_a"], self._gripper_links) | torch.isin(
                     contacts["link_b"], self._gripper_links
                 )
-                inside = inside & ~(contacts["valid_mask"] & on_gripper).any(dim=-1)
-            results.append(inside)
+                placed = placed & ~(contacts["valid_mask"] & on_gripper).any(dim=-1)
+            results.append(placed)
         # predicate_logic.evaluate_logicals_vectorized: all / any / exactly-K.
         stacked = torch.stack(results)
         if self.logical == "all":
@@ -109,3 +109,19 @@ class ObjectInContainer(TerminationTerm):
         if self.logical == "any":
             return stacked.any(dim=0)
         return stacked.sum(dim=0) == self.k
+
+    def _placed(self, in_hull: torch.Tensor) -> torch.Tensor:
+        return in_hull
+
+
+@TERMINATION_TERM_REGISTRY.register()
+class ObjectOutsideOf(ObjectInContainer):
+    """RoboLab ``object_outside_of``: each object's hull centroid lies outside the container's open-top hull.
+
+    Same geometry, gripper check and ``logical`` as :class:`ObjectInContainer`, with the hull test negated.
+    """
+
+    def _placed(self, in_hull: torch.Tensor) -> torch.Tensor:
+        # conditionals.object_outside_of: _not(in_opentop_container(...)), the centroid test of
+        # _obj_centroid_in_container; its docstring's "frac_inside < 0.5" vertex fraction is not what the body runs.
+        return ~in_hull

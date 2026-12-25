@@ -31,5 +31,15 @@
     "wood_block": {"name": "ycb/wood_block"},
     "coffee_pot": {"name": "hot3d/coffee_pot"},
     "bbq_sauce_bottle_01": {"name": "hot3d/bbq_sauce_bottle"}
+  },
+  "robolab_bananas_out_of_bin": {
+    "table": {"name": "fixtures/table_oak"},
+    "franka_table": {"name": "fixtures/franka_table"},
+    "grey_bin": {"name": "fixtures/grey_bin"},
+    "banana": {"name": "ycb/banana"},
+    "banana_01": {"name": "ycb/banana"},
+    "banana_02": {"name": "ycb/banana"},
+    "banana_03": {"name": "ycb/banana"},
+    "banana_04": {"name": "ycb/banana"}
   }
 }
