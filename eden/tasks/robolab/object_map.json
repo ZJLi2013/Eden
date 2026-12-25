@@ -15,5 +15,21 @@
     "pitcher": {"name": "hot3d/pitcher"},
     "plasticpail_a02": {"name": "vomp/plasticpail_a02"},
     "apple_01": {"name": "objaverse/apple_01"}
+  },
+  "robolab_canned_food_in_bin": {
+    "table": {"name": "fixtures/table_oak"},
+    "franka_table": {"name": "fixtures/franka_table"},
+    "grey_bin": {"name": "fixtures/grey_bin"},
+    "mug": {"name": "ycb/mug"},
+    "mustard": {"name": "ycb/mustard"},
+    "bowl": {"name": "ycb/bowl"},
+    "ranch_dressing": {"name": "hope/ranch_dressing"},
+    "bbq_sauce_bottle": {"name": "hope/bbq_sauce_bottle"},
+    "oatmeal_raisin_cookies": {"name": "hope/oatmeal_raisin_cookies"},
+    "canned_tuna": {"name": "hope/canned_tuna"},
+    "soft_scrub": {"name": "ycb/soft_scrub"},
+    "wood_block": {"name": "ycb/wood_block"},
+    "coffee_pot": {"name": "hot3d/coffee_pot"},
+    "bbq_sauce_bottle_01": {"name": "hot3d/bbq_sauce_bottle"}
   }
 }
