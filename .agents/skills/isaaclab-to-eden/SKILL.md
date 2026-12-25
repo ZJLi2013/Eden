@@ -35,20 +35,22 @@ the single gripper body that predicates mean by `"gripper"`.
 
 ```
 eden/tasks/robolab/
-    __init__.py          # imports every task module so TASK_REGISTRY sees it
+    __init__.py          # docstring only; tests/tasks/test_init.py forbids imports here
     base.py              # shared base config + DROID scene (create once, reuse)
     terms.py             # shared predicate terms (create once, extend)
     object_map.json      # RoboLab object name -> Eden ROBOLAB_REGISTRY name, per task
-    <task_snake>.py      # one file per task
+    <task_snake>/config.py   # one directory per task, no __init__.py (see eden/tasks/robosuite/)
 ```
+
+`TASK_REGISTRY` discovers tasks by scanning `config.py` modules, and
+`tests/tasks/test_init.py` rejects a task config anywhere else. Add a row for each
+task to `docs/tasks/index.md`; a test requires every task to be listed there.
 
 - Class name `Robolab<TaskName>Config` registers as `robolab_<task_snake>`
   (`TASK_REGISTRY` snake-cases the class name and drops `Config`). Drop a trailing
   `Task` from the RoboLab name: `AppleAndYogurtInBowlTask` →
   `RobolabAppleAndYogurtInBowlConfig` → `robolab_apple_and_yogurt_in_bowl`.
 - Register with `@TASK_REGISTRY.register(tags=("manipulation", "benchmarks"))`.
-- Make `eden/tasks/robolab` discoverable the way the other task packages are
-  (check how `eden/tasks/__init__.py` imports `libero` and `polaris`).
 - If `base.py` / `terms.py` already exist, reuse and extend them; do not fork a
   second copy for your task.
 
@@ -113,6 +115,12 @@ def "apple_01" (
   ```
 
   Pass a ratio other than 1 as the entity's `scale=`.
+- **Rotation on the asset root.** The same replacement applies to `xformOp:orient`:
+  if the asset's root prim authors a rotation, the URDF already contains it, so
+  `default_root_quat = scene orient ⊗ inverse(asset root orient)` (same snippet
+  as above shows it).
+- Whether an object is fixed follows the source: a prim with `RigidBodyAPI` (and not
+  kinematic) is free (`is_fixed_base=False`), including tables.
 - Read poses from the task's `.usda`, not from any recorded episode.
 - Nested prims (`table/table_01`) compose transforms parent-first; the entity pose
   is the composed world pose.
@@ -233,6 +241,8 @@ following the `writing-eden-terms` skill: resolve names and cache meshes in
 ## 6. Checks before handing over
 
 - [ ] `eden smoke --task robolab_<task_snake>` passes.
+- [ ] The config is `eden/tasks/robolab/<task_snake>/config.py` and the task has a
+      row in `docs/tasks/index.md`.
 - [ ] Every prim under the stage's world root appears as an entity with the same name.
 - [ ] `object_map.json` has an entry for every object of the task.
 - [ ] Every entity's size (catalog `dims` × your `scale`) matches the source scene's
