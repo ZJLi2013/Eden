@@ -7,6 +7,7 @@ authored frame, the frame RoboLab's ``WorldState.get_pose`` reports for the same
 
 from __future__ import annotations
 
+import itertools
 from typing import TYPE_CHECKING, Literal
 
 import numpy as np
@@ -125,3 +126,67 @@ class ObjectOutsideOf(ObjectInContainer):
         # conditionals.object_outside_of: _not(in_opentop_container(...)), the centroid test of
         # _obj_centroid_in_container; its docstring's "frac_inside < 0.5" vertex fraction is not what the body runs.
         return ~in_hull
+
+
+@TERMINATION_TERM_REGISTRY.register()
+class Stacked(TerminationTerm):
+    """RoboLab ``stacked`` with ``order=None``: the objects, sorted by height, form one tower.
+
+    Each object rests on the next lower one: the two touch (a geometric contact pair), and the upper one is
+    ``above_top`` or ``above_bottom`` of the lower one, both read on the objects' local bounding boxes.
+    """
+
+    objects: list[str] = []
+    tolerance: float = 0.01
+
+    def build(self) -> None:
+        if len(self.objects) < 2:
+            raise ValueError(f"{type(self).__name__} needs at least two objects, got {self.objects!r}.")
+        # WorldState.get_bbox: the box is the prim's local AABB at world scale, its centroid the box centre.
+        corners, centres = [], []
+        for name in self.objects:
+            points = _visual_points_in_user_frame(self.resolve_entity(name))
+            lo, hi = points.min(axis=0), points.max(axis=0)
+            corners.append(np.array(list(itertools.product(*zip(lo, hi)))))
+            centres.append((lo + hi) / 2)
+        self._corners = torch.tensor(np.stack(corners), dtype=torch.float32, device=self.device)  # (K, 8, 3)
+        self._centres = torch.tensor(np.stack(centres), dtype=torch.float32, device=self.device)  # (K, 3)
+
+    def compute(self) -> torch.Tensor:
+        entities = [self.resolve_entity(name) for name in self.objects]
+        pos = torch.stack([e.get_pos(relative=True) for e in entities], dim=1)  # (N, K, 3)
+        quat = torch.stack([e.get_quat(relative=True) for e in entities], dim=1)  # (N, K, 4)
+        n, k = pos.shape[:2]
+        corners = pos.unsqueeze(2) + gu.transform_by_quat(
+            self._corners.expand(n, k, 8, 3).reshape(-1, 3), quat.unsqueeze(2).expand(n, k, 8, 4).reshape(-1, 4)
+        ).reshape(n, k, 8, 3)
+        centres = pos + gu.transform_by_quat(self._centres.expand(n, k, 3).reshape(-1, 3), quat.reshape(-1, 4)).reshape(
+            n, k, 3
+        )
+        # predicate_logic._bbox_min_max: the reference object's world AABB of its oriented box corners.
+        box_min, box_max = corners.amin(dim=2), corners.amax(dim=2)
+        # Contacts are symmetric; the matrix is filled for i < j and mirrored.
+        touching = torch.zeros(n, k, k, dtype=torch.bool, device=self.device)
+        for i in range(k):
+            for j in range(i + 1, k):
+                contacts = entities[i].get_contacts(with_entity=entities[j], is_padded=True)
+                touching[:, i, j] = touching[:, j, i] = contacts["valid_mask"].any(dim=-1)
+        # check_stacked (order None): sort by root z, highest first; Python's stable sort keeps ties in list order.
+        order = torch.sort(pos[..., 2], dim=1, descending=True, stable=True).indices  # (N, K)
+        env = torch.arange(n, device=self.device)
+        result = torch.ones(n, dtype=torch.bool, device=self.device)
+        for j in range(k - 1):
+            upper, lower = order[:, j], order[:, j + 1]
+            xy = centres[env, upper, :2]
+            lo, hi = box_min[env, lower], box_max[env, lower]
+            bottom_z = corners[env, upper, :, 2].amin(dim=-1)
+            # _vertical_check bbox mode: centroid xy within the lower box's xy (± tolerance), every corner of the
+            # upper box at or above the reference z. above_top uses `tolerance` and the top; check_stacked calls
+            # above_bottom with tolerance=0 against the bottom.
+            on_top = ((xy >= lo[:, :2] - self.tolerance) & (xy <= hi[:, :2] + self.tolerance)).all(dim=-1) & (
+                bottom_z >= hi[:, 2]
+            )
+            on_bottom = ((xy >= lo[:, :2]) & (xy <= hi[:, :2])).all(dim=-1) & (bottom_z >= lo[:, 2])
+            # world.in_contact(upper, lower): contact between the two bodies, here a contact pair, not a force.
+            result &= touching[env, upper, lower] & (on_top | on_bottom)
+        return result

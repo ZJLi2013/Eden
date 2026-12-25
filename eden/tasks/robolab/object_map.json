@@ -41,5 +41,13 @@
     "banana_02": {"name": "ycb/banana"},
     "banana_03": {"name": "ycb/banana"},
     "banana_04": {"name": "ycb/banana"}
+  },
+  "robolab_block_stacking_order_agnostic": {
+    "table": {"name": "fixtures/table_oak"},
+    "franka_table": {"name": "fixtures/franka_table"},
+    "blue_block": {"name": "basic/blue_block"},
+    "green_block": {"name": "basic/green_block"},
+    "red_block": {"name": "basic/red_block"},
+    "yellow_block": {"name": "basic/yellow_block"}
   }
 }
