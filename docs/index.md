@@ -63,8 +63,9 @@ onto an arm. Robot and object assets download on first use.
 ### Physics and sensing
 
 The Genesis solvers (rigid, PBD, MPM, SPH, FEM) are set through `EnvOptions`, plus Mochi, an implicit solver that
-couples rigid, soft, cloth and rod bodies. Cameras render through a rasterizer, a batch renderer or the Nyx path
-tracer, next to depth, lidar, tactile, IMU, contact and audio sensors.
+couples rigid, soft, cloth, rod and articulated soft-skin bodies, and AERO for coupled aerodynamics. Cameras render
+through a rasterizer, a batch renderer or the Nyx path tracer, next to depth, lidar, tactile, IMU, contact and audio
+sensors.
 
 </div>
 

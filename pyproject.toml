@@ -31,7 +31,7 @@ flashsac-git = [
 # The distribution, not the import name (`import eden`): PyPI's `eden` is an unrelated Kivy project. Runtime code
 # reads this as eden.utils.distribution.DISTRIBUTION_NAME, which tests/test_pyproject.py pins to it.
 name = "eden-world"
-version = "0.1.3"
+version = "0.1.4"
 description = "Eden: Embodied-AI Development Environments Nexus"
 readme = "README.md"
 # <3.14: Eden has not been run on Python 3.14. genesis-world admits it since 1.4.6 (`<3.15`), so widening this is
