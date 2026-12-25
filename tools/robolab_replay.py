@@ -30,14 +30,16 @@ import torch
 
 ARM_DOFS = [f"joint{i}" for i in range(1, 8)]
 # RoboLab DROID joint vector: panda_joint1..7, then finger_joint and its five mimic joints (+/- finger_joint).
+# Eden's Robotiq follower joints turn the opposite way to RoboLab's (mimic -1 there): with +theta the
+# pads close parallel to a 3 mm gap at theta=0.785; with -theta they cross at theta=0.4.
 FINGER_COL = 7
 GRIPPER_DOFS_SIGN = {
     "left_driver_joint": 1.0,
     "right_driver_joint": 1.0,
     "left_spring_link_joint": 1.0,
     "right_spring_link_joint": 1.0,
-    "left_follower": -1.0,
-    "right_follower_joint": -1.0,
+    "left_follower": 1.0,
+    "right_follower_joint": 1.0,
 }
 GRAB_RE = re.compile(r"object_grabbed\(object=(\w+)\)")
 
