@@ -129,6 +129,9 @@ def make_config(**overrides):
         "has_elasto_plastic_friction": False,
         "max_friction_anchors_per_sample": 4,
         "has_spherical_joints": False,
+        "has_skinned": False,
+        "has_nested_soft": False,
+        "has_blended_skin": False,
     }
     config.update(overrides)
     return MochiConfig(**config)

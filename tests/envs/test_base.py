@@ -1895,7 +1895,12 @@ def test_every_class_of_error_codes_of_genesis_and_eden_is_sorted_deliberately()
             "OVERFLOW_RAW_CONTACTS",
             "UNSUPPORTED_COLLISION_PAIR",
         ],
-        "MochiErrorCode": ["MOCHI_DIVERGED", "OVERFLOW_MOCHI_CONTACTS", "OVERFLOW_MOCHI_CONTACT_PAIRS"],
+        "MochiErrorCode": [
+            "MOCHI_DIVERGED",
+            "OVERFLOW_MOCHI_CONTACTS",
+            "OVERFLOW_MOCHI_CONTACT_PAIRS",
+            "OVERFLOW_MOCHI_FRICTION_ANCHORS",
+        ],
         "FEM_ERROR_CODE": ["INVALID_VERTEX_NAN"],
         "MPM_ERROR_CODE": ["INVALID_VELOCITY_NAN"],
         "SAP_ERROR_CODE": ["INVALID_SOLVE", "OVERFLOW_BROAD_PAIRS", "OVERFLOW_CONTACTS", "OVERFLOW_CONTACT_CANDIDATES"],
@@ -1930,8 +1935,15 @@ def test_each_class_of_error_codes_sorts_its_own_errors_and_an_unknown_class_is_
         RIGID_ERROR_CODE.OVERFLOW_CONTACTS, RIGID_ERROR_CODE.INVALID_FORCE_NAN, BACKWARD_ERROR_CODE.INVALID_GRAD_NAN
     )
     assert _misconfiguration_errors(rigid) == RIGID_ERROR_CODE.OVERFLOW_CONTACTS | BACKWARD_ERROR_CODE.INVALID_GRAD_NAN
-    mochi = system(MochiErrorCode.OVERFLOW_MOCHI_CONTACTS, MochiErrorCode.MOCHI_DIVERGED)
-    assert _misconfiguration_errors(mochi) == MochiErrorCode.OVERFLOW_MOCHI_CONTACTS
+    mochi = system(
+        MochiErrorCode.OVERFLOW_MOCHI_CONTACTS,
+        MochiErrorCode.OVERFLOW_MOCHI_FRICTION_ANCHORS,
+        MochiErrorCode.MOCHI_DIVERGED,
+    )
+    assert (
+        _misconfiguration_errors(mochi)
+        == MochiErrorCode.OVERFLOW_MOCHI_CONTACTS | MochiErrorCode.OVERFLOW_MOCHI_FRICTION_ANCHORS
+    )
     sap = system(SAP_ERROR_CODE.OVERFLOW_CONTACTS, SAP_ERROR_CODE.INVALID_SOLVE)
     assert _misconfiguration_errors(sap) == SAP_ERROR_CODE.OVERFLOW_CONTACTS
     assert _misconfiguration_errors(system(UnknownErrorCode.INVALID_STATE_NAN)) == UnknownErrorCode.INVALID_STATE_NAN

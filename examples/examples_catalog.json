@@ -1192,6 +1192,18 @@
     ]
   },
   {
+    "key": "recipes/mochi/wuji_hand_soft_glove",
+    "path": "examples/recipes/mochi/wuji_hand_soft_glove.py",
+    "tier": "recipe",
+    "purpose": "Mochi nested soft pads + blended outer glove: realistic Wuji Hand 2.2 soft-glove cylinder power grasp.",
+    "capabilities": [
+      "solver.mochi"
+    ],
+    "hardware": "gpu-fp64",
+    "run": "uv run python examples/recipes/mochi/wuji_hand_soft_glove.py -v",
+    "optional_deps": []
+  },
+  {
     "key": "recipes/motion_optimization/tcrs/adapt_clip",
     "path": "examples/recipes/motion_optimization/tcrs/adapt_clip.py",
     "tier": "recipe",

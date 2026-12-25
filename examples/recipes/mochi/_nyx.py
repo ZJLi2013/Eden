@@ -23,7 +23,7 @@ reaches the meshes inside it and every link Genesis merged is one Nyx cannot pla
 own instance carrying its own material, placed from the pose the solver reports, which is the path the plugin already
 uses for an MJCF.
 
-This is a shim over plugin internals, written against ``gs-nyx-plugin`` 0.1.12. It belongs upstream in
+This is a shim over plugin internals, written against ``gs-nyx-plugin`` 0.2.1. It belongs upstream in
 ``nyx-for-genesis`` once the plugin learns about the Mochi solver. Call :func:`install` once, after ``eden.init()``
 and before the scene is built.
 """

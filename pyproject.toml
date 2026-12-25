@@ -125,23 +125,22 @@ onnx-gpu = [
 ]
 # The Nyx renderer bridge (gs-nyx-plugin) reads the rigid solver's private state, so the plugin
 # and Genesis are a matched pair: each plugin release caps the Genesis minor it was built
-# against. Capped below 0.2 because that coupling has already broken once. gs-nyx 0.1.12 ships
-# macOS arm64 wheels for macOS 26 only, and the extra has not been tried on macOS, hence the
-# platform gate.
+# against. Capped below 0.3 because that coupling has already broken across minors. gs-nyx 0.2.1
+# ships macOS arm64 wheels for macOS 26 only, and the extra has not been tried on macOS, hence
+# the platform gate.
 #
-# The plugin floor is 0.1.13, the first release that admits genesis-world 1.6 (`~=1.6.0`): it reads
-# the solvers' visual data through the render context that 1.5.0 introduced
-# (https://github.com/Genesis-Embodied-AI/genesis-world/pull/3849). It pins `gs-nyx==0.1.12` and builds
-# its scene through `BridgeSceneDesc`, the name gs-nyx 0.1.10 gave `BridgeUpdateDesc`. The Mochi recipes' bridge
-# (`examples/recipes/mochi/_nyx.py`) patches the plugin's internals as of 0.1.12. The plugin takes the
+# The plugin floor is 0.2.1, the first release that admits genesis-world 1.7 (`~=1.7.0`): it
+# matches Genesis 1.7's camera-sensor API and pins `gs-nyx==0.2.1`. The Mochi recipes' bridge
+# (`examples/recipes/mochi/_nyx.py`) patches the plugin's internals by name. The plugin takes the
 # tone mapper and exposure from a camera-profile file, which `NyxSplatEnvBase` writes.
 #
-# The renderer floor is the release the plugin pins. Every earlier renderer is admitted only by plugin
-# releases capped below genesis-world 1.6, and 0.1.4 and 0.1.5 also light surfaces from an environment
-# map with more energy than the map holds (a matte 0.25-albedo sphere renders brighter than the sky).
+# The renderer floor is the release the plugin pins. Every earlier renderer is admitted only by
+# plugin releases capped below genesis-world 1.7, and 0.1.4 and 0.1.5 also light surfaces from an
+# environment map with more energy than the map holds (a matte 0.25-albedo sphere renders
+# brighter than the sky).
 nyx = [
-  "gs-nyx>=0.1.12,<0.2; platform_system != 'Darwin'",
-  "gs-nyx-plugin>=0.1.13,<0.2; platform_system != 'Darwin'"
+  "gs-nyx>=0.2.1,<0.3; platform_system != 'Darwin'",
+  "gs-nyx-plugin>=0.2.1,<0.3; platform_system != 'Darwin'"
 ]
 # The rl_games PPO backend (`eden train --runner rl_games`). rsl_rl is a core
 # dependency because it is the default runner; rl_games is opt-in, and
@@ -545,13 +544,9 @@ include = ["eden"]
 # override replaces every requirement on trimesh, extras and bounds included, so it keeps the `easy`
 # extra yourdfpy asks for (shapely for eden.utils.mesh, pycollada for .dae meshes) and viser's `<6`
 # cap. Drop it once an eden-soma-retargeter release admits trimesh 5.
-# genesis-world==1.7.0: gs-nyx-plugin 0.1.13 (the newest release so far) declares `genesis-world~=1.6.0`,
-# which makes uv's universal lockfile unsatisfiable for every user (nyx or not). Override it here until a
-# gs-nyx-plugin release admits genesis-world 1.7; drop this override and raise the nyx floor together then.
 override-dependencies = [
   "pymeshlab<2025.7",
-  "trimesh[easy]>=5.0.0,<6",
-  "genesis-world==1.7.0"
+  "trimesh[easy]>=5.0.0,<6"
 ]
 # Resolution must stay installable on every supported platform: Linux x86_64
 # (primary) plus macOS arm64 and Windows AMD64 (best-effort). Guards against a
