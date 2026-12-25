@@ -258,8 +258,10 @@ following the `writing-eden-terms` skill: resolve names and cache meshes in
 ## 6. Checks before handing over
 
 - [ ] `eden smoke --task robolab_<task_snake>` passes.
-- [ ] The config is `eden/tasks/robolab/<task_snake>/config.py` and the task has a
-      row in `docs/tasks/index.md`.
+- [ ] The config is `eden/tasks/robolab/<task_snake>/config.py` and the task is
+      listed in `docs/tasks/index.md`.
+- [ ] Every fixture's Eden bounds, placed at your root pose, match the source stage's
+      composed bounds (table top under the objects, legs on the ground plane).
 - [ ] Every prim under the stage's world root appears as an entity with the same name.
 - [ ] `object_map.json` has an entry for every object of the task.
 - [ ] Every entity's size (catalog `dims` × your `scale`) matches the source scene's
