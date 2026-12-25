@@ -1,0 +1,19 @@
+{
+  "robolab_apple_and_yogurt_in_bowl": {
+    "table": {"name": "fixtures/table_oak"},
+    "franka_table": {"name": "fixtures/franka_table"},
+    "ceramic_mug": {"name": "hot3d/ceramic_mug"},
+    "glasses": {"name": "hot3d/glasses"},
+    "keyboard": {"name": "hot3d/keyboard"},
+    "marker": {"name": "ycb/dry_erase_marker"},
+    "remote_control": {"name": "hot3d/remote_control"},
+    "smartphone": {"name": "hot3d/smartphone"},
+    "wooden_bowl": {"name": "hot3d/wooden_bowl", "scale": 0.5},
+    "spoon_big": {"name": "vomp/spoon_big"},
+    "computer_mouse": {"name": "hot3d/computer_mouse"},
+    "yogurt_cup": {"name": "hope/yogurt_cup"},
+    "pitcher": {"name": "hot3d/pitcher"},
+    "plasticpail_a02": {"name": "vomp/plasticpail_a02"},
+    "apple_01": {"name": "objaverse/apple_01"}
+  }
+}
