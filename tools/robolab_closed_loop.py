@@ -132,16 +132,15 @@ def hold_reset_pose(env, n: int) -> None:
     env.reset()
     q = robot.get_dofs_pos(dofs_idx_local=arm_idx).clone()
     term = env.action_manager.get_term("ee_controller")
-    print("reset", _list(q[0]), "dt", env.dt)
-    print("term", type(term).__name__, "dofs", _list(term.genesis_dofs_idx), "arm", _list(arm_idx))
-    print("scale", term.effective_scale, "offset", _list(term.effective_offset))
-    print("kp", _list(robot.get_dofs_kp(dofs_idx_local=arm_idx)), "kd", _list(robot.get_dofs_kd(dofs_idx_local=arm_idx)))
+    print("reset", _list(q[0]), "dt", env.dt, "term", type(term).__name__)
+    zero_ik = torch.zeros(1, 6, device=q.device)
     for i in range(n):
-        env.step({"ee_controller": q, "gripper_controller": torch.zeros(1, 1, device=q.device)})
+        arm_cmd = q if type(term).__name__ == "ImplicitPDController" else zero_ik
+        env.step({"ee_controller": arm_cmd, "gripper_controller": torch.zeros(1, 1, device=q.device)})
         print(i, "target", _list(term._processed_action[0]), "arm", _list(robot.get_dofs_pos(dofs_idx_local=arm_idx)[0]))
 
 
-def build_env(task: str, wrist_link: str, port_timing: bool = False):
+def build_env(task: str, wrist_link: str, port_timing: bool = False, task_actions: bool = False):
     import eden as en
     import genesis as gs
 
@@ -162,7 +161,10 @@ def build_env(task: str, wrist_link: str, port_timing: bool = False):
             policy_setup=setup, camera_name="exterior", wrist_camera_name="wrist", gripper_entity_name="gripper"
         )
     )
-    cfg.action_options = ActionManagerOptions(**PiPolicy.action_options(policy_setup=setup, gripper_entity_name="gripper"))
+    if not task_actions:
+        cfg.action_options = ActionManagerOptions(
+            **PiPolicy.action_options(policy_setup=setup, gripper_entity_name="gripper")
+        )
     env = env_class_for_config(cfg).from_config(cfg, show_viewer=False, eval_mode=True)
     env.build()
     route_cameras_to_hiprt(env)
@@ -262,8 +264,9 @@ def main() -> None:
     p.add_argument("--list-links", action="store_true", help="print the gripper's links and exit")
     p.add_argument("--hold", type=int, default=0, help="diagnose: hold the reset joints this many steps and exit")
     p.add_argument("--port-timing", action="store_true", help="diagnose: keep the task's own sim timing")
+    p.add_argument("--task-actions", action="store_true", help="diagnose: keep the task's own action terms")
     args = p.parse_args()
-    env, cfg = build_env(args.task, args.wrist_link, args.port_timing)
+    env, cfg = build_env(args.task, args.wrist_link, args.port_timing, args.task_actions)
     if args.hold:
         hold_reset_pose(env, args.hold)
         return
