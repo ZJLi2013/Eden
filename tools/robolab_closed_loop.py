@@ -85,6 +85,26 @@ def _list(t) -> list:
 _SETUP = "droid_jointpos"
 
 
+def hip_outputs_as_tensors() -> bool:
+    """Genesis 1.7's rasterizer returns torch tensors, which Eden's camera term concatenates; hipPhysics' routed
+    Rasterizer (written against Genesis 1.4) returns numpy. Convert its outputs; False when the cameras are not routed."""
+    import genesis as gs
+    import genesis.vis.visualizer as gv
+
+    cls = gv.Rasterizer
+    if not hasattr(cls, "hip_cameras") or getattr(cls, "_tensor_outputs", False):
+        return hasattr(cls, "hip_cameras")
+    routed = cls.render_camera
+
+    def render_camera(self, *args, **kwargs):
+        out = routed(self, *args, **kwargs)
+        return tuple(torch.as_tensor(x, device=gs.device) if isinstance(x, np.ndarray) else x for x in out)
+
+    cls.render_camera = render_camera
+    cls._tensor_outputs = True
+    return True
+
+
 def build_env(task: str, wrist_link: str):
     import eden as en
     import genesis as gs
@@ -96,6 +116,7 @@ def build_env(task: str, wrist_link: str):
     from eden.tasks import TASK_REGISTRY
 
     en.init(backend=gs.gpu)
+    hip_outputs_as_tensors()
     setup = _SETUP
     cfg = TASK_REGISTRY.build(task)
     cfg.env_options = cfg.env_options.model_copy(update={"sim_dt": 1 / 120, "decimation": 8, "sim_substeps": 9})
