@@ -6,8 +6,9 @@ RoboLab's 15 Hz (sim dt 1/120, decimation 8). Each episode ends on the task's ``
 The cameras are drawn on the GPU by HIPRT_Render's Genesis frontend (``instinct_render`` on ``PYTHONPATH``).
 
 Writes ``<out>/<Task>/`` with ``steps.jsonl`` (per control step: commanded and measured joints and gripper),
-``requests.jsonl`` (per request: step, state, image hashes, returned chunk), ``frames/`` (the policy's 224x224 inputs
-at the first two requests) and ``episode.json`` (termination and timing).
+``requests.jsonl`` (per request: step, state, image hashes, returned chunk), ``frames.jsonl`` (per rendered frame: the
+control step it observes, camera, hash), ``frames/`` (the policy's 224x224 inputs at every request) and
+``episode.json`` (termination and timing).
 
 Usage::
 
@@ -103,6 +104,10 @@ _SETUP = "droid_jointpos"
 
 
 _HIPRT_STATS = {"frames": 0, "render_s": 0.0, "devices": set()}
+# The control step whose observation is being rendered (0 at reset, s + 1 after the step-s action), and one
+# {"step", "camera", "hash"} row per rendered frame.
+_STEP = [0]
+_FRAME_LOG: list[dict] = []
 
 
 def route_cameras_to_hiprt(env):
@@ -116,6 +121,7 @@ def route_cameras_to_hiprt(env):
     from instinct_render.genesis import HiprtRenderer
 
     cams = list(env.cameras.values())
+    names = {id(c): key for key, c in env.cameras.items()}
     res = {tuple(c._cam.res) for c in cams}
     assert len(res) == 1, f"one shared HIPRT renderer needs one resolution, got {res}"
     first = cams[0]._cam
@@ -136,40 +142,15 @@ def route_cameras_to_hiprt(env):
         _HIPRT_STATS["render_s"] += time.time() - t
         _HIPRT_STATS["frames"] += 1
         _HIPRT_STATS["devices"].add(str(image.device))
-        return (image * 255).round_().to(torch.uint8), None, None, None
+        rgb = (image * 255).round_().to(torch.uint8)
+        _FRAME_LOG.append({"step": _STEP[0], "camera": names[id(self)], "hash": _hash(rgb)})
+        return rgb, None, None, None
 
     Camera._render = _render
     return renderer
 
 
-def hold_reset_pose(env, n: int) -> None:
-    """Command the reset joints for ``n`` steps without a policy and print the measured arm after each."""
-    robot, gripper = env.entities["robot"], env.entities["gripper"]
-    arm_idx = robot.find_named_dofs([f"joint{i}" for i in range(1, 8)]).dofs_idx_local
-    env.reset()
-    q = robot.get_dofs_pos(dofs_idx_local=arm_idx).clone()
-    term = env.action_manager.get_term("ee_controller")
-    print("reset", _list(q[0]), "dt", env.dt, "term", type(term).__name__)
-    base = gripper.get_link("base")
-    print("gripper base pos", _list(base.get_pos()), "quat", _list(base.get_quat()))
-    zero_ik = torch.zeros(1, 6, device=q.device)
-    for i in range(n):
-        arm_cmd = q if type(term).__name__ == "ImplicitPDController" else zero_ik
-        env.step({"ee_controller": arm_cmd, "gripper_controller": torch.zeros(1, 1, device=q.device)})
-        print(i, "target", _list(term._processed_action[0]), "arm", _list(robot.get_dofs_pos(dofs_idx_local=arm_idx)[0]))
-        c = robot.get_contacts()
-        links = env.scene.sim.rigid_solver.links
-        pairs = {}
-        valid = c["valid_mask"].reshape(-1) if "valid_mask" in c else torch.ones_like(c["link_a"].reshape(-1), dtype=bool)
-        la, lb = c["link_a"].reshape(-1)[valid], c["link_b"].reshape(-1)[valid]
-        fa = c["force_a"].reshape(-1, 3)[valid].norm(dim=-1)
-        for a, b, f in zip(la.tolist(), lb.tolist(), fa.tolist()):
-            key = f"{links[a].entity.idx}:{links[a].name}-{links[b].entity.idx}:{links[b].name}"
-            pairs[key] = round(max(pairs.get(key, 0.0), f), 1)
-        print("  contacts", pairs)
-
-
-def build_env(task: str, wrist_link: str, port_timing: bool = False, task_actions: bool = False):
+def build_env(task: str, wrist_link: str):
     import eden as en
     import genesis as gs
 
@@ -182,18 +163,14 @@ def build_env(task: str, wrist_link: str, port_timing: bool = False, task_action
     en.init(backend=gs.gpu)
     setup = _SETUP
     cfg = TASK_REGISTRY.build(task)
-    if not port_timing:
-        cfg.env_options = cfg.env_options.model_copy(update={"sim_dt": 1 / 120, "decimation": 8, "sim_substeps": 9})
+    cfg.env_options = cfg.env_options.model_copy(update={"sim_dt": 1 / 120, "decimation": 8, "sim_substeps": 9})
     cfg.cameras_options = robolab_cameras(wrist_link)
     cfg.observation_options = ObservationManagerOptions(
         **PiPolicy.observation_options(
             policy_setup=setup, camera_name="exterior", wrist_camera_name="wrist", gripper_entity_name="gripper"
         )
     )
-    if not task_actions:
-        cfg.action_options = ActionManagerOptions(
-            **PiPolicy.action_options(policy_setup=setup, gripper_entity_name="gripper")
-        )
+    cfg.action_options = ActionManagerOptions(**PiPolicy.action_options(policy_setup=setup, gripper_entity_name="gripper"))
     env = env_class_for_config(cfg).from_config(cfg, show_viewer=False, eval_mode=True)
     env.build()
     route_cameras_to_hiprt(env)
@@ -227,6 +204,8 @@ def run_episode(env, policy, out: pathlib.Path, max_steps: int | None = None) ->
     grip_idx = gripper.find_named_dofs(["left_driver_joint"]).dofs_idx_local
     (out / "frames").mkdir(parents=True, exist_ok=True)
     steps_f, req_f = open(out / "steps.jsonl", "w"), open(out / "requests.jsonl", "w")
+    _STEP[0] = 0
+    _FRAME_LOG.clear()
     obs, _ = env.reset()
     policy.reset_server()
     t_infer = t_env = 0.0
@@ -249,12 +228,12 @@ def run_episode(env, policy, out: pathlib.Path, max_steps: int | None = None) ->
                 "payload_hash": {"exterior": _hash(ext), "wrist": _hash(wri)},
                 "chunk": _list(np.asarray(chunk).reshape(-1, 8)),
             }) + "\n")
-            if n_req < 2:
-                Image.fromarray(np.asarray(ext)).save(out / "frames" / f"req{n_req}_exterior.png")
-                Image.fromarray(np.asarray(wri)).save(out / "frames" / f"req{n_req}_wrist.png")
+            Image.fromarray(np.asarray(ext)).save(out / "frames" / f"req{n_req}_exterior.png")
+            Image.fromarray(np.asarray(wri)).save(out / "frames" / f"req{n_req}_wrist.png")
             n_req += 1
             policy.accept_chunk(chunk)
         action = policy.pop_action()
+        _STEP[0] = step + 1
         t = time.time()
         obs, _, terminated, truncated, _ = env.step(action)
         t_env += time.time() - t
@@ -272,6 +251,7 @@ def run_episode(env, policy, out: pathlib.Path, max_steps: int | None = None) ->
             break
     steps_f.close()
     req_f.close()
+    (out / "frames.jsonl").write_text("".join(json.dumps(r) + "\n" for r in _FRAME_LOG))
     return {
         "termination": termination,
         "steps": step + 1,
@@ -290,19 +270,8 @@ def main() -> None:
     p.add_argument("--host", default="localhost")
     p.add_argument("--port", type=int, default=8000)
     p.add_argument("--max-steps", type=int, default=None, help="stop earlier than the task's time limit (smoke runs)")
-    p.add_argument("--list-links", action="store_true", help="print the gripper's links and exit")
-    p.add_argument("--hold", type=int, default=0, help="diagnose: hold the reset joints this many steps and exit")
-    p.add_argument("--port-timing", action="store_true", help="diagnose: keep the task's own sim timing")
-    p.add_argument("--task-actions", action="store_true", help="diagnose: keep the task's own action terms")
     args = p.parse_args()
-    env, cfg = build_env(args.task, args.wrist_link, args.port_timing, args.task_actions)
-    if args.hold:
-        hold_reset_pose(env, args.hold)
-        return
-    if args.list_links:
-        gripper = env.entities["gripper"]
-        print([link.name for link in getattr(gripper, "links", None) or gripper._entity.links])
-        return
+    env, cfg = build_env(args.task, args.wrist_link)
     policy = make_policy(env, cfg, args.host, args.port)
     out = pathlib.Path(args.out) / args.task
     episode = run_episode(env, policy, out, args.max_steps)
