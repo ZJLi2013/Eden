@@ -21,6 +21,7 @@ import json
 import math
 import pathlib
 import time
+import warnings
 
 import numpy as np
 import torch
@@ -120,7 +121,18 @@ def make_policy(env, cfg, host: str, port: int):
     return policy
 
 
-def run_episode(env, policy, out: pathlib.Path) -> dict:
+def render_route(env, caught) -> dict:
+    """Which renderer drew the cameras: hipPhysics' routed Rasterizer keeps ``hip_cameras`` and warns on a fallback."""
+    vis = env.scene.visualizer
+    rast = getattr(vis, "rasterizer", None) or getattr(vis, "_rasterizer", None)
+    return {
+        "rasterizer": f"{type(rast).__module__}.{type(rast).__qualname__}",
+        "hip_cameras": len(getattr(rast, "hip_cameras", {}) or {}),
+        "fallbacks": sorted({str(w.message) for w in caught if "stays on Genesis" in str(w.message)}),
+    }
+
+
+def run_episode(env, policy, out: pathlib.Path, max_steps: int | None = None) -> dict:
     from PIL import Image
 
     robot, gripper = env.entities["robot"], env.entities["gripper"]
@@ -132,7 +144,7 @@ def run_episode(env, policy, out: pathlib.Path) -> dict:
     policy.reset_server()
     t_infer = t_env = 0.0
     n_req, termination, step = 0, "timeout", 0
-    max_steps = int(env.max_episode_length)
+    max_steps = min(int(env.max_episode_length), max_steps or int(env.max_episode_length))
     t0 = time.time()
     for step in range(max_steps):
         policy.observe(obs)
@@ -173,7 +185,7 @@ def run_episode(env, policy, out: pathlib.Path) -> dict:
             break
     steps_f.close()
     req_f.close()
-    episode = {
+    return {
         "termination": termination,
         "steps": step + 1,
         "requests": n_req,
@@ -181,8 +193,6 @@ def run_episode(env, policy, out: pathlib.Path) -> dict:
         "infer_s": round(t_infer, 1),
         "env_s": round(t_env, 1),
     }
-    (out / "episode.json").write_text(json.dumps(episode, indent=1))
-    return episode
 
 
 def main() -> None:
@@ -192,6 +202,7 @@ def main() -> None:
     p.add_argument("--wrist-link", default="base")
     p.add_argument("--host", default="localhost")
     p.add_argument("--port", type=int, default=8000)
+    p.add_argument("--max-steps", type=int, default=None, help="stop earlier than the task's time limit (smoke runs)")
     p.add_argument("--list-links", action="store_true", help="print the gripper's links and exit")
     args = p.parse_args()
     env, cfg = build_env(args.task, args.wrist_link)
@@ -201,7 +212,11 @@ def main() -> None:
         return
     policy = make_policy(env, cfg, args.host, args.port)
     out = pathlib.Path(args.out) / args.task
-    episode = run_episode(env, policy, out)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        episode = run_episode(env, policy, out, args.max_steps)
+        episode["render_route"] = render_route(env, caught)
+    (out / "episode.json").write_text(json.dumps(episode, indent=1))
     print(json.dumps({"task": args.task, "instruction": cfg.language_instructions[0], **episode}))
 
 
