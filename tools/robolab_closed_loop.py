@@ -133,6 +133,8 @@ def hold_reset_pose(env, n: int) -> None:
     q = robot.get_dofs_pos(dofs_idx_local=arm_idx).clone()
     term = env.action_manager.get_term("ee_controller")
     print("reset", _list(q[0]), "dt", env.dt, "term", type(term).__name__)
+    base = gripper.get_link("base")
+    print("gripper base pos", _list(base.get_pos()), "quat", _list(base.get_quat()))
     zero_ik = torch.zeros(1, 6, device=q.device)
     for i in range(n):
         arm_cmd = q if type(term).__name__ == "ImplicitPDController" else zero_ik
