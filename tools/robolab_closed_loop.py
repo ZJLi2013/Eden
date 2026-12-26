@@ -3,6 +3,7 @@
 Matches RoboLab's ``Pi0DroidJointposClient``: the left over-shoulder and wrist cameras at 1280x720 (poses from
 ``robolab/variations/camera.py`` and ``robolab/robots/droid.py``), 15-row joint-position chunks executed in full, at
 RoboLab's 15 Hz (sim dt 1/120, decimation 8). Each episode ends on the task's ``success`` term or its time limit.
+The cameras are drawn on the GPU by HIPRT_Render's Genesis frontend (``instinct_render`` on ``PYTHONPATH``).
 
 Writes ``<out>/<Task>/`` with ``steps.jsonl`` (per control step: commanded and measured joints and gripper),
 ``requests.jsonl`` (per request: step, state, image hashes, returned chunk), ``frames/`` (the policy's 224x224 inputs
@@ -10,7 +11,7 @@ at the first two requests) and ``episode.json`` (termination and timing).
 
 Usage::
 
-    hipphysics-genesis run tools/robolab_closed_loop.py --task robolab_bananas_out_of_bin --out runs/cl
+    python tools/robolab_closed_loop.py --task robolab_bananas_out_of_bin --out runs/cl
 """
 
 from __future__ import annotations
@@ -21,7 +22,6 @@ import json
 import math
 import pathlib
 import time
-import warnings
 
 import numpy as np
 import torch
@@ -85,28 +85,44 @@ def _list(t) -> list:
 _SETUP = "droid_jointpos"
 
 
-RAW_FRAME_TYPES: set[str] = set()
+_HIPRT_STATS = {"frames": 0, "render_s": 0.0, "devices": set()}
 
 
-def camera_outputs_as_tensors() -> None:
-    """Eden's camera term concatenates torch frames, but the legacy camera hands back numpy here. Convert at Eden's
-    raw render pass and note the type that came back."""
+def route_cameras_to_hiprt(env):
+    """Draw every Eden camera with HIPRT_Render's Genesis frontend instead of Genesis' rasterizer.
+
+    One renderer is bound to the built scene and shared by the cameras (same resolution, fov set per call); each raw
+    render pass traces the camera's current Genesis pose. Genesis 1.7 refreshes vgeom poses on read, so the frontend's
+    ``update_vgeoms`` call (absent in 1.7) has nothing to do.
+    """
     from eden.entities.camera import Camera
+    from instinct_render.genesis import HiprtRenderer
 
-    if getattr(Camera, "_tensor_outputs", False):
-        return
-    raw = Camera._render
+    cams = list(env.cameras.values())
+    res = {tuple(c._cam.res) for c in cams}
+    assert len(res) == 1, f"one shared HIPRT renderer needs one resolution, got {res}"
+    first = cams[0]._cam
+    renderer = HiprtRenderer(eye=first.pos, lookat=first.lookat, up=first.up, fovy_deg=first.fov, resolution=res.pop())
+    solver = type(env.scene.sim.rigid_solver)
+    if not hasattr(solver, "update_vgeoms"):
+        solver.update_vgeoms = lambda self: None
+    renderer.bind(env.scene)
 
-    def _render(self, *args, **kwargs):
-        out = raw(self, *args, **kwargs)
-        RAW_FRAME_TYPES.update(type(x).__name__ for x in out if x is not None)
-        return tuple(
-            torch.as_tensor(np.ascontiguousarray(x), device=self._env.device) if isinstance(x, np.ndarray) else x
-            for x in out
-        )
+    def _render(self, rgb=True, depth=False, segmentation=False, colorize_seg=False, normal=False):
+        assert not (depth or segmentation or normal), "the HIPRT route draws RGB only"
+        cam = self._cam
+        if cam._attached_link is not None:
+            cam.move_to_attach()
+        renderer.fovy_deg = float(cam.fov)
+        t = time.time()
+        image = renderer.render_views([(cam.pos, cam.lookat, cam.up)])[0]
+        _HIPRT_STATS["render_s"] += time.time() - t
+        _HIPRT_STATS["frames"] += 1
+        _HIPRT_STATS["devices"].add(str(image.device))
+        return (image * 255).round_().to(torch.uint8), None, None, None
 
     Camera._render = _render
-    Camera._tensor_outputs = True
+    return renderer
 
 
 def build_env(task: str, wrist_link: str):
@@ -120,7 +136,6 @@ def build_env(task: str, wrist_link: str):
     from eden.tasks import TASK_REGISTRY
 
     en.init(backend=gs.gpu)
-    camera_outputs_as_tensors()
     setup = _SETUP
     cfg = TASK_REGISTRY.build(task)
     cfg.env_options = cfg.env_options.model_copy(update={"sim_dt": 1 / 120, "decimation": 8, "sim_substeps": 9})
@@ -133,6 +148,7 @@ def build_env(task: str, wrist_link: str):
     cfg.action_options = ActionManagerOptions(**PiPolicy.action_options(policy_setup=setup, gripper_entity_name="gripper"))
     env = env_class_for_config(cfg).from_config(cfg, show_viewer=False, eval_mode=True)
     env.build()
+    route_cameras_to_hiprt(env)
     return env, cfg
 
 
@@ -146,15 +162,12 @@ def make_policy(env, cfg, host: str, port: int):
     return policy
 
 
-def render_route(env, caught) -> dict:
-    """Which renderer drew the cameras: hipPhysics' routed Rasterizer keeps ``hip_cameras`` and warns on a fallback."""
-    vis = env.scene.visualizer
-    rast = getattr(vis, "rasterizer", None) or getattr(vis, "_rasterizer", None)
+def render_route() -> dict:
     return {
-        "rasterizer": f"{type(rast).__module__}.{type(rast).__qualname__}",
-        "hip_cameras": len(getattr(rast, "hip_cameras", {}) or {}),
-        "fallbacks": sorted({str(w.message) for w in caught if "stays on Genesis" in str(w.message)}),
-        "raw_frame_types": sorted(RAW_FRAME_TYPES),
+        "renderer": "instinct_render.genesis.HiprtRenderer",
+        "frames": _HIPRT_STATS["frames"],
+        "render_s": round(_HIPRT_STATS["render_s"], 1),
+        "devices": sorted(_HIPRT_STATS["devices"]),
     }
 
 
@@ -238,10 +251,8 @@ def main() -> None:
         return
     policy = make_policy(env, cfg, args.host, args.port)
     out = pathlib.Path(args.out) / args.task
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        episode = run_episode(env, policy, out, args.max_steps)
-        episode["render_route"] = render_route(env, caught)
+    episode = run_episode(env, policy, out, args.max_steps)
+    episode["render_route"] = render_route()
     (out / "episode.json").write_text(json.dumps(episode, indent=1))
     print(json.dumps({"task": args.task, "instruction": cfg.language_instructions[0], **episode}))
 
