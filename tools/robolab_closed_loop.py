@@ -141,7 +141,10 @@ def hold_reset_pose(env, n: int) -> None:
         c = robot.get_contacts()
         links = env.scene.sim.rigid_solver.links
         pairs = {}
-        for a, b, f in zip(c["link_a"].tolist(), c["link_b"].tolist(), c["force_a"].norm(dim=-1).tolist()):
+        valid = c["valid_mask"].reshape(-1) if "valid_mask" in c else torch.ones_like(c["link_a"].reshape(-1), dtype=bool)
+        la, lb = c["link_a"].reshape(-1)[valid], c["link_b"].reshape(-1)[valid]
+        fa = c["force_a"].reshape(-1, 3)[valid].norm(dim=-1)
+        for a, b, f in zip(la.tolist(), lb.tolist(), fa.tolist()):
             key = f"{links[a].entity.idx}:{links[a].name}-{links[b].entity.idx}:{links[b].name}"
             pairs[key] = round(max(pairs.get(key, 0.0), f), 1)
         print("  contacts", pairs)
