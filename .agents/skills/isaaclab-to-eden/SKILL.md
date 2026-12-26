@@ -239,6 +239,14 @@ Do **not** threshold `force_a` / `force_b`. After a collision detection without 
 physics step (what a state checker does) Genesis returns `None` for forces, and on
 a real step the forces of a resting contact are solver-dependent anyway.
 
+The two readings part on transient frames, in both directions. PhysX reports force
+inside its contact offset for shapes still approaching, so a block a few millimetres
+above the one below already counts as stacked; a pad that just opened and still
+touches carries no force, so the object already counts as released. A geometric pair
+says the opposite on those frames. Keep the predicate geometric anyway; when a port
+is checked against recorded source episodes, expect disagreements there and judge
+them against a transliteration of the source predicate, not by tuning the port.
+
 `"gripper"` in a predicate means the robot's `contact_gripper` body. Map the source
 link to the Eden link that carries the same contact surface, and keep its scope: if
 the source names one finger, check that finger's pad only, even if the other finger
