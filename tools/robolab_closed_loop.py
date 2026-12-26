@@ -100,7 +100,10 @@ def camera_outputs_as_tensors() -> None:
     def _render(self, *args, **kwargs):
         out = raw(self, *args, **kwargs)
         RAW_FRAME_TYPES.update(type(x).__name__ for x in out if x is not None)
-        return tuple(torch.as_tensor(x, device=self._env.device) if isinstance(x, np.ndarray) else x for x in out)
+        return tuple(
+            torch.as_tensor(np.ascontiguousarray(x), device=self._env.device) if isinstance(x, np.ndarray) else x
+            for x in out
+        )
 
     Camera._render = _render
     Camera._tensor_outputs = True
