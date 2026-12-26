@@ -85,24 +85,25 @@ def _list(t) -> list:
 _SETUP = "droid_jointpos"
 
 
-def hip_outputs_as_tensors() -> bool:
-    """Genesis 1.7's rasterizer returns torch tensors, which Eden's camera term concatenates; hipPhysics' routed
-    Rasterizer (written against Genesis 1.4) returns numpy. Convert its outputs; False when the cameras are not routed."""
-    import genesis as gs
-    import genesis.vis.visualizer as gv
+RAW_FRAME_TYPES: set[str] = set()
 
-    cls = gv.Rasterizer
-    if not hasattr(cls, "hip_cameras") or getattr(cls, "_tensor_outputs", False):
-        return hasattr(cls, "hip_cameras")
-    routed = cls.render_camera
 
-    def render_camera(self, *args, **kwargs):
-        out = routed(self, *args, **kwargs)
-        return tuple(torch.as_tensor(x, device=gs.device) if isinstance(x, np.ndarray) else x for x in out)
+def camera_outputs_as_tensors() -> None:
+    """Eden's camera term concatenates torch frames, but the legacy camera hands back numpy here. Convert at Eden's
+    raw render pass and note the type that came back."""
+    from eden.entities.camera import Camera
 
-    cls.render_camera = render_camera
-    cls._tensor_outputs = True
-    return True
+    if getattr(Camera, "_tensor_outputs", False):
+        return
+    raw = Camera._render
+
+    def _render(self, *args, **kwargs):
+        out = raw(self, *args, **kwargs)
+        RAW_FRAME_TYPES.update(type(x).__name__ for x in out if x is not None)
+        return tuple(torch.as_tensor(x, device=self._env.device) if isinstance(x, np.ndarray) else x for x in out)
+
+    Camera._render = _render
+    Camera._tensor_outputs = True
 
 
 def build_env(task: str, wrist_link: str):
@@ -116,7 +117,7 @@ def build_env(task: str, wrist_link: str):
     from eden.tasks import TASK_REGISTRY
 
     en.init(backend=gs.gpu)
-    hip_outputs_as_tensors()
+    camera_outputs_as_tensors()
     setup = _SETUP
     cfg = TASK_REGISTRY.build(task)
     cfg.env_options = cfg.env_options.model_copy(update={"sim_dt": 1 / 120, "decimation": 8, "sim_substeps": 9})
@@ -150,6 +151,7 @@ def render_route(env, caught) -> dict:
         "rasterizer": f"{type(rast).__module__}.{type(rast).__qualname__}",
         "hip_cameras": len(getattr(rast, "hip_cameras", {}) or {}),
         "fallbacks": sorted({str(w.message) for w in caught if "stays on Genesis" in str(w.message)}),
+        "raw_frame_types": sorted(RAW_FRAME_TYPES),
     }
 
 
