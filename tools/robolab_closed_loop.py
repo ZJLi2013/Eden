@@ -200,8 +200,8 @@ def run_episode(env, policy, out: pathlib.Path, max_steps: int | None = None) ->
         steps_f.write(json.dumps({
             "step": step,
             "command": {k: _list(v[0]) for k, v in action.items()},
-            "arm": _list(robot.get_dofs_position(dofs_idx_local=arm_idx)[0]),
-            "gripper": _list(gripper.get_dofs_position(dofs_idx_local=grip_idx)[0]),
+            "arm": _list(robot.get_dofs_pos(dofs_idx_local=arm_idx)[0]),
+            "gripper": _list(gripper.get_dofs_pos(dofs_idx_local=grip_idx)[0]),
         }) + "\n")
         tm = env.termination_manager
         if bool(tm.get_term_dones("success")[0]):
