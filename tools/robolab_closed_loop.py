@@ -31,22 +31,37 @@ _V_APERTURE = 3.024
 # (pos, quat wxyz, focal length mm), OpenGL camera convention (looks along -z, +y up), as Genesis cameras use.
 _OVER_SHOULDER_LEFT = ((0.05, 0.57, 0.66), (-0.393, -0.195, 0.399, 0.805), 2.1)
 _WRIST = ((0.011, -0.031, -0.074), (-0.420, 0.570, 0.576, -0.409), 2.8)
+# Columns: RoboLab's Robotiq ``base_link`` axes in Eden's gripper ``base`` frame. Isaac's fingers point along +x, Eden's
+# along +z, 45 deg apart about that axis; from the two links' world orientations at the home pose (RoboLab ``ee_pose``
+# (0.708, 0, 0.706, 0) vs Eden (0, 0.924, -0.383, 0)).
+_S = math.sqrt(0.5)
+_ISAAC_TO_EDEN_BASE = np.array([[0.0, -_S, _S], [0.0, -_S, -_S], [1.0, 0.0, 0.0]])
 
 
 def _vfov(focal: float) -> float:
     return math.degrees(2 * math.atan(_V_APERTURE / 2 / focal))
 
 
-def _rotate(q, v):
+def _rotation(q) -> np.ndarray:
     w, x, y, z = q
-    r = np.array(
+    return np.array(
         [
             [1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)],
             [2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)],
             [2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)],
         ]
     )
-    return r @ np.asarray(v, dtype=np.float64)
+
+
+def _rotate(q, v):
+    return _rotation(q) @ np.asarray(v, dtype=np.float64)
+
+
+def _quat(r: np.ndarray) -> tuple[float, float, float, float]:
+    from scipy.spatial.transform import Rotation
+
+    x, y, z, w = Rotation.from_matrix(r).as_quat()
+    return (float(w), float(x), float(y), float(z))
 
 
 def robolab_cameras(wrist_link: str):
@@ -62,11 +77,13 @@ def robolab_cameras(wrist_link: str):
         cam_resolution=(1280, 720),
     )
     pos, quat, focal = _WRIST
+    m = _ISAAC_TO_EDEN_BASE
+    r = m @ _rotation(np.asarray(quat) / np.linalg.norm(quat))
     wrist = CameraOptions(
         attach_entity_name="gripper",
         attach_link_name=wrist_link,
-        attach_offset=pos,
-        attach_quat=tuple(np.asarray(quat) / np.linalg.norm(quat)),
+        attach_offset=tuple(m @ np.asarray(pos)),
+        attach_quat=_quat(r),
         cam_fov=_vfov(focal),
         cam_resolution=(1280, 720),
     )
