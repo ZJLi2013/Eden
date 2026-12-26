@@ -138,6 +138,13 @@ def hold_reset_pose(env, n: int) -> None:
         arm_cmd = q if type(term).__name__ == "ImplicitPDController" else zero_ik
         env.step({"ee_controller": arm_cmd, "gripper_controller": torch.zeros(1, 1, device=q.device)})
         print(i, "target", _list(term._processed_action[0]), "arm", _list(robot.get_dofs_pos(dofs_idx_local=arm_idx)[0]))
+        c = robot.get_contacts()
+        links = env.scene.sim.rigid_solver.links
+        pairs = {}
+        for a, b, f in zip(c["link_a"].tolist(), c["link_b"].tolist(), c["force_a"].norm(dim=-1).tolist()):
+            key = f"{links[a].entity.idx}:{links[a].name}-{links[b].entity.idx}:{links[b].name}"
+            pairs[key] = round(max(pairs.get(key, 0.0), f), 1)
+        print("  contacts", pairs)
 
 
 def build_env(task: str, wrist_link: str, port_timing: bool = False, task_actions: bool = False):
