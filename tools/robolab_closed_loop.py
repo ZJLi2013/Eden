@@ -131,10 +131,14 @@ def hold_reset_pose(env, n: int) -> None:
     arm_idx = robot.find_named_dofs([f"joint{i}" for i in range(1, 8)]).dofs_idx_local
     env.reset()
     q = robot.get_dofs_pos(dofs_idx_local=arm_idx).clone()
+    term = env.action_manager.get_term("ee_controller")
     print("reset", _list(q[0]), "dt", env.dt)
+    print("term", type(term).__name__, "dofs", _list(term.genesis_dofs_idx), "arm", _list(arm_idx))
+    print("scale", term.effective_scale, "offset", _list(term.effective_offset))
+    print("kp", _list(robot.get_dofs_kp(dofs_idx_local=arm_idx)), "kd", _list(robot.get_dofs_kd(dofs_idx_local=arm_idx)))
     for i in range(n):
         env.step({"ee_controller": q, "gripper_controller": torch.zeros(1, 1, device=q.device)})
-        print(i, _list(robot.get_dofs_pos(dofs_idx_local=arm_idx)[0]))
+        print(i, "target", _list(term._processed_action[0]), "arm", _list(robot.get_dofs_pos(dofs_idx_local=arm_idx)[0]))
 
 
 def build_env(task: str, wrist_link: str, port_timing: bool = False):
