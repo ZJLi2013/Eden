@@ -125,7 +125,19 @@ def route_cameras_to_hiprt(env):
     return renderer
 
 
-def build_env(task: str, wrist_link: str):
+def hold_reset_pose(env, n: int) -> None:
+    """Command the reset joints for ``n`` steps without a policy and print the measured arm after each."""
+    robot, gripper = env.entities["robot"], env.entities["gripper"]
+    arm_idx = robot.find_named_dofs([f"joint{i}" for i in range(1, 8)]).dofs_idx_local
+    env.reset()
+    q = robot.get_dofs_pos(dofs_idx_local=arm_idx).clone()
+    print("reset", _list(q[0]), "dt", env.dt)
+    for i in range(n):
+        env.step({"ee_controller": q, "gripper_controller": torch.zeros(1, 1, device=q.device)})
+        print(i, _list(robot.get_dofs_pos(dofs_idx_local=arm_idx)[0]))
+
+
+def build_env(task: str, wrist_link: str, port_timing: bool = False):
     import eden as en
     import genesis as gs
 
@@ -138,7 +150,8 @@ def build_env(task: str, wrist_link: str):
     en.init(backend=gs.gpu)
     setup = _SETUP
     cfg = TASK_REGISTRY.build(task)
-    cfg.env_options = cfg.env_options.model_copy(update={"sim_dt": 1 / 120, "decimation": 8, "sim_substeps": 9})
+    if not port_timing:
+        cfg.env_options = cfg.env_options.model_copy(update={"sim_dt": 1 / 120, "decimation": 8, "sim_substeps": 9})
     cfg.cameras_options = robolab_cameras(wrist_link)
     cfg.observation_options = ObservationManagerOptions(
         **PiPolicy.observation_options(
@@ -243,8 +256,13 @@ def main() -> None:
     p.add_argument("--port", type=int, default=8000)
     p.add_argument("--max-steps", type=int, default=None, help="stop earlier than the task's time limit (smoke runs)")
     p.add_argument("--list-links", action="store_true", help="print the gripper's links and exit")
+    p.add_argument("--hold", type=int, default=0, help="diagnose: hold the reset joints this many steps and exit")
+    p.add_argument("--port-timing", action="store_true", help="diagnose: keep the task's own sim timing")
     args = p.parse_args()
-    env, cfg = build_env(args.task, args.wrist_link)
+    env, cfg = build_env(args.task, args.wrist_link, args.port_timing)
+    if args.hold:
+        hold_reset_pose(env, args.hold)
+        return
     if args.list_links:
         gripper = env.entities["gripper"]
         print([link.name for link in getattr(gripper, "links", None) or gripper._entity.links])
