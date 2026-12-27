@@ -59,8 +59,10 @@ class RobolabSceneOptions(SceneOptions):
     """
 
     GroundPlane: PlaneOptions = PlaneOptions(default_root_pos=(0.0, 0.0, -0.697))
+    # Prim translate z 0 - 0.7947: the franka_table USD hangs below its root (top at z = 0, where the DROID stands),
+    # while the URDF origin is the table's bottom, 0.7947 m below the top.
     franka_table: RoboLabFixtureFrankaTable = RoboLabFixtureFrankaTable(
-        default_root_pos=(-0.087, 0.0, 0.0), default_root_quat=(0.0, 0.0, 0.0, 1.0)
+        default_root_pos=(-0.087, 0.0, -0.7947), default_root_quat=(0.0, 0.0, 0.0, 1.0)
     )
     robot: Droid = Field(default_factory=_robolab_droid)
 
