@@ -11,6 +11,7 @@ from eden.options.entities import PlaneOptions, SceneOptions
 from eden.options.envs import EnvOptions
 from eden.options.managers.actions import ActionManagerOptions
 from eden.options.materials import RigidMaterialOptions
+from eden.options.objects.robolab.base import RoboLabObjectOptions
 from eden.options.objects.robolab.fixtures import RoboLabFixtureFrankaTable
 from eden.options.robots import Droid
 from eden.options.robots.franka_emika_panda import FrankaEmikaPandaNoHand
@@ -58,7 +59,13 @@ class RobolabSceneOptions(SceneOptions):
     objects as extra keywords.
     """
 
-    GroundPlane: PlaneOptions = PlaneOptions(default_root_pos=(0.0, 0.0, -0.697))
+    # Keep the collision plane invisible so cameras see the panorama below the horizon.
+    GroundPlane: PlaneOptions = PlaneOptions(default_root_pos=(0.0, 0.0, -0.697), visualization=False)
+    env_sphere: RoboLabObjectOptions = RoboLabObjectOptions(
+        file="backgrounds/home_office/sphere.obj",
+        is_fixed_base=True,
+        collision=False,
+    )
     # Prim translate z 0 - 0.7947: the franka_table USD hangs below its root (top at z = 0, where the DROID stands),
     # while the URDF origin is the table's bottom, 0.7947 m below the top.
     franka_table: RoboLabFixtureFrankaTable = RoboLabFixtureFrankaTable(

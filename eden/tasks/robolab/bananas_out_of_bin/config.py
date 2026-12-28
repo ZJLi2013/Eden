@@ -33,7 +33,7 @@ class RobolabBananasOutOfBinConfig(RobolabBaseConfig):
     env_options: EnvOptions = Field(default_factory=lambda: robolab_env_options(episode_length_s=90))
 
     scene_options: RobolabSceneOptions = RobolabSceneOptions(
-        GroundPlane=PlaneOptions(default_root_pos=(0.0, 0.0, -0.65)),
+        GroundPlane=PlaneOptions(default_root_pos=(0.0, 0.0, -0.65), visualization=False),
         # A dynamic rigid body in the scene (PhysicsRigidBodyAPI, not kinematic), standing on the ground plane.
         # Prim translate (0.19861, 0.02207, 0.05000) + (0.35, 0, -0.70) from table_01's frame to the URDF origin.
         table=_object(
