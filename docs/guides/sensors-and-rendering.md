@@ -137,6 +137,10 @@ is constructed.
 
 ### Rasterizer
 
+`EnvOptions.ambient_light` sets the RGB fill light (default `(0.1, 0.1, 0.1)`). Set `EnvOptions.rasterizer_lights`
+to a list of Genesis directional, point or spot lights to replace the default directional light. An empty list
+leaves only ambient illumination. RoboLab uses a point light and brighter fill to approximate its dome lighting.
+
 The rasterizer draws shadows when `EnvOptions.rasterizer_shadows` is on (the default); Eden applies the switch to
 rasterizer camera sensors too. `EnvOptions.background_color` (default `(0.04, 0.08, 0.12)`) is the empty-space
 colour. Shadows need a GPU-backed OpenGL context: a software renderer (llvmpipe) draws none.

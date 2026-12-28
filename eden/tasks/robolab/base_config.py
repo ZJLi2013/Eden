@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import numpy as np
+from genesis.options.vis import PointLight
 from pydantic import Field
 
 from eden.managers.terms.actions.binary_actions import BinaryJointController
@@ -49,6 +50,10 @@ def robolab_env_options(*, episode_length_s: float) -> EnvOptions:
         num_envs=1,
         episode_length_s=episode_length_s,
         noslip_iterations=5,
+        # The panorama supplies the visible background but does not illuminate the scene like an Isaac dome.
+        ambient_light=(0.72, 0.72, 0.72),
+        # Approximate RoboLab's sphere light at its authored position with a rasterizer point light.
+        rasterizer_lights=[PointLight(pos=(0.0, -0.6, 0.7), color=(1.0, 1.0, 1.0), intensity=1.25)],
     )
 
 
@@ -62,7 +67,7 @@ class RobolabSceneOptions(SceneOptions):
     # Keep the collision plane invisible so cameras see the panorama below the horizon.
     GroundPlane: PlaneOptions = PlaneOptions(default_root_pos=(0.0, 0.0, -0.697), visualization=False)
     env_sphere: RoboLabObjectOptions = RoboLabObjectOptions(
-        file="backgrounds/home_office/sphere.obj",
+        file="backgrounds/home_office/sphere_latlong.obj",
         is_fixed_base=True,
         collision=False,
     )

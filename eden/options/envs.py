@@ -3,7 +3,8 @@
 from typing import ClassVar, Literal
 
 import genesis as gs
-from genesis.typing import Vec2FType, Vec3FType
+from genesis.options.vis import DirectionalLight, PointLight, SpotLight
+from genesis.typing import UnitIntervalVec3Type, Vec2FType, Vec3FType
 from pydantic import NonNegativeInt, PositiveFloat, PositiveInt
 
 from eden.engine.solvers.mochi.options import MochiOptions
@@ -190,6 +191,10 @@ class EnvOptions(ConfigurableOptions):
         Whether to enable the default viewer keyboard shortcuts. Defaults to True.
     background_color: array-like[float, float, float]
         RGB background color (each component in [0, 1]) for the viewer/renderer. Defaults to (0.04, 0.08, 0.12).
+    ambient_light: array-like[float, float, float]
+        RGB ambient illumination for the rasterizer. Defaults to the Genesis value (0.1, 0.1, 0.1).
+    rasterizer_lights: list, optional
+        Genesis directional, point or spot lights. None keeps the Genesis default. An empty list gives ambient only.
     rasterizer_shadows: bool
         Whether Rasterizer viewers and camera sensors render shadows. Defaults to True.
     update_sensors_every_substep: bool
@@ -321,6 +326,8 @@ class EnvOptions(ConfigurableOptions):
     show_FPS: bool = False
     enable_default_keybinds: bool = True
     background_color: Vec3FType = (0.04, 0.08, 0.12)
+    ambient_light: UnitIntervalVec3Type = (0.1, 0.1, 0.1)
+    rasterizer_lights: list[DirectionalLight | PointLight | SpotLight] | None = None
     rasterizer_shadows: bool = True
 
     record_final_observations: bool = False

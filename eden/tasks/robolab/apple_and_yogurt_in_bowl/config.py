@@ -33,6 +33,7 @@ class RobolabAppleAndYogurtInBowlConfig(RobolabBaseConfig):
             # asset root once table_01 keeps its authored (-0.35, 0, 0.35) offset.
             (0.547195315361023, -0.000057022596593014896, -0.6970000624656677),
             (1.0, 1.41381165e-8, 3.2602415e-8, 8.334496e-9),
+            file="fixtures/table_oak_visual/table.urdf",
             is_fixed_base=False,
         ),
         ceramic_mug=_object(
@@ -98,6 +99,8 @@ class RobolabAppleAndYogurtInBowlConfig(RobolabBaseConfig):
             "vomp/plasticpail_a02",
             (0.3327648341655731, 0.375302791595459, 0.0030000433325767517),
             (1.0, 1.3380857e-8, -4.463633e-7, -0.0000013746994),
+            # workdesk_snacks.usda binds Black_Matte to the pail body and handle.
+            color=(0.035, 0.035, 0.035),
         ),
         apple_01=_object(
             "objaverse/apple_01",

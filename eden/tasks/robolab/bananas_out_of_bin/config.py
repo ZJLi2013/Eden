@@ -40,6 +40,7 @@ class RobolabBananasOutOfBinConfig(RobolabBaseConfig):
             "fixtures/table_oak",
             (0.5486086070537567, 0.02207084558904171, -0.6499978497624397),
             (1.0, 1.2831386e-7, 0.0000066197404, -1.9700627e-7),
+            file="fixtures/table_black_matte_visual/table.urdf",
             is_fixed_base=False,
         ),
         # The bin asset is a dynamic rigid body too, so it can be pushed or tipped.

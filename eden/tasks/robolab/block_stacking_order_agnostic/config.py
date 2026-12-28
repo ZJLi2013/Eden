@@ -34,6 +34,7 @@ class RobolabBlockStackingOrderAgnosticConfig(RobolabBaseConfig):
             # asset root once table_01 keeps its authored (-0.35, 0, 0.35) offset.
             (0.5471952557563782, -0.00005710670302505605, -0.6970016121864319),
             (1.0, -6.443819e-7, 6.376373e-7, 0.00000234526),
+            file="fixtures/table_oak_visual/table.urdf",
             is_fixed_base=False,
         ),
         blue_block=_object(

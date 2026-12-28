@@ -485,7 +485,13 @@ class EnvBase(DrawDebugMixin, RBC, Generic[TConfig]):
                 show_cameras=self.env_options.show_camera_frustums,
                 segmentation_level=self.env_options.segmentation_level,
                 background_color=self.env_options.background_color,
+                ambient_light=self.env_options.ambient_light,
                 shadow=self.env_options.rasterizer_shadows,
+                **(
+                    {"lights": self.env_options.rasterizer_lights}
+                    if self.env_options.rasterizer_lights is not None
+                    else {}
+                ),
             ),
             rigid_options=gs.options.RigidOptions(
                 # No ``dt=`` here: a solver dt is now an *authored* integration interval, and

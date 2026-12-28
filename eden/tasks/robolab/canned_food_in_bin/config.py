@@ -35,6 +35,7 @@ class RobolabCannedFoodInBinConfig(RobolabBaseConfig):
             # asset root once table_01 keeps its authored (-0.35, 0, 0.35) offset.
             (0.547142744064331, 0.0000015474630572498427, -0.6949999988079071),
             (1.0, -1.1263119e-8, 1.0618574e-7, -1.2002102e-8),
+            file="fixtures/table_black_matte_visual/table.urdf",
             is_fixed_base=False,
         ),
         # The bin asset is a dynamic rigid body too, so it can be pushed or tipped.
