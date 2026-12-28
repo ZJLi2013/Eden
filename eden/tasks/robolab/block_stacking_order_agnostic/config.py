@@ -12,8 +12,8 @@ from eden import terminations
 from eden.options.envs import EnvOptions
 from eden.options.objects.robolab import ROBOLAB_REGISTRY
 from eden.tasks import TASK_REGISTRY
-from eden.tasks.robolab import terms
-from eden.tasks.robolab.base import RobolabBaseConfig, RobolabSceneOptions, robolab_env_options
+from eden.tasks.robolab import custom_terms
+from eden.tasks.robolab.base_config import RobolabBaseConfig, RobolabSceneOptions, robolab_env_options
 from eden.terms import DoneTerm
 from eden.utils.configs import TerminationManagerOptions
 
@@ -66,5 +66,5 @@ class RobolabBlockStackingOrderAgnosticConfig(RobolabBaseConfig):
 
     termination_options: TerminationManagerOptions = TerminationManagerOptions(
         timeout=DoneTerm.configure(func=terminations.time_out, time_out=True),
-        success=terms.Stacked.configure(objects=["red_block", "blue_block", "green_block", "yellow_block"]),
+        success=custom_terms.Stacked.configure(objects=["red_block", "blue_block", "green_block", "yellow_block"]),
     )

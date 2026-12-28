@@ -36,9 +36,8 @@ the single gripper body that predicates mean by `"gripper"`.
 ```
 eden/tasks/robolab/
     __init__.py          # docstring only; tests/tasks/test_init.py forbids imports here
-    base.py              # shared base config + DROID scene (create once, reuse)
-    terms.py             # shared predicate terms (create once, extend)
-    object_map.json      # RoboLab object name -> Eden ROBOLAB_REGISTRY name, per task
+    base_config.py       # shared base config + DROID scene (create once, reuse)
+    custom_terms.py      # shared predicate terms (create once, extend)
     <task_snake>/config.py   # one directory per task, no __init__.py (see eden/tasks/robosuite/)
 ```
 
@@ -52,7 +51,7 @@ appear there.
   `Task` from the RoboLab name: `AppleAndYogurtInBowlTask` →
   `RobolabAppleAndYogurtInBowlConfig` → `robolab_apple_and_yogurt_in_bowl`.
 - Register with `@TASK_REGISTRY.register(tags=("manipulation", "benchmarks"))`.
-- If `base.py` / `terms.py` already exist, reuse and extend them; do not fork a
+- If `base_config.py` / `custom_terms.py` already exist, reuse and extend them; do not fork a
   second copy for your task.
 
 ---
@@ -88,7 +87,7 @@ def "apple_01" (
 - Fixtures (tables, bins, stands) live under `fixtures/` (`fixtures/grey_bin`,
   `fixtures/table_maple`, ...). A fixture that the task moves (a bin you take things
   out of) needs `is_fixed_base=False` only if the source makes it a rigid body.
-- Record every mapping in `object_map.json` under the task's Eden name.
+- Map each prim name to its registry entry directly in the scene config.
 
 ### 3.3 Poses and scale
 
@@ -111,7 +110,8 @@ def "apple_01" (
 
   ```python
   from pxr import Usd, UsdGeom
-  prim = Usd.Stage.Open("assets/objects/hot3d/wooden_bowl.usd").GetDefaultPrim()
+  stage = Usd.Stage.Open("assets/objects/hot3d/wooden_bowl.usd")
+  prim = stage.GetDefaultPrim()
   print([(op.GetOpName(), op.Get()) for op in UsdGeom.Xformable(prim).GetOrderedXformOps()])
   ```
 
@@ -167,7 +167,7 @@ contact surface is that finger's pad; §5.3 covers the translation.
 
 ```python
 @TASK_REGISTRY.register(tags=("manipulation", "benchmarks"))
-class RobolabAppleAndYogurtInBowlConfig(RobolabBaseConfig):   # base.py: an EdenRLConfig
+class RobolabAppleAndYogurtInBowlConfig(RobolabBaseConfig):
     env_options: EnvOptions = Field(default_factory=lambda: robolab_env_options(episode_length_s=120))
     scene_options: RobolabSceneOptions = RobolabSceneOptions(
         table=RoboLabFixtureTableMaple(default_root_pos=(...)),
@@ -177,7 +177,7 @@ class RobolabAppleAndYogurtInBowlConfig(RobolabBaseConfig):   # base.py: an Eden
     language_instructions: list[str] = ["Put the apple and yogurt in the bowl", ...]
     termination_options: TerminationManagerOptions = TerminationManagerOptions(
         timeout=DoneTerm.configure(func=terminations.time_out, time_out=True),
-        success=terms.ObjectInContainer.configure(objects=["apple_01", "yogurt_cup"], container="wooden_bowl", ...),
+        success=custom_terms.ObjectInContainer.configure(objects=["apple_01", "yogurt_cup"], container="wooden_bowl", ...),
     )
 ```
 
@@ -257,7 +257,7 @@ predicate.
 
 ### 5.4 Where to put the term
 
-Class terms in `terms.py`, registered with `@TERMINATION_TERM_REGISTRY.register()`,
+Class terms in `custom_terms.py`, registered with `@TERMINATION_TERM_REGISTRY.register()`,
 following the `writing-eden-terms` skill: resolve names and cache meshes in
 `build()`, resolve entity handles in `compute()`, return a `(num_envs,)` bool tensor.
 
@@ -271,7 +271,7 @@ following the `writing-eden-terms` skill: resolve names and cache meshes in
 - [ ] Every fixture's Eden bounds, placed at your root pose, match the source stage's
       composed bounds (table top under the objects, legs on the ground plane).
 - [ ] Every prim under the stage's world root appears as an entity with the same name.
-- [ ] `object_map.json` has an entry for every object of the task.
+- [ ] Each scene object uses the registry entry for its source asset.
 - [ ] Every entity's size (catalog `dims` × your `scale`) matches the source scene's
       effective size for that object.
 - [ ] The success term key is `success`, evaluates on any state, and uses no forces.

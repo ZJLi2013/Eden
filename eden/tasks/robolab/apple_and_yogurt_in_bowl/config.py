@@ -11,8 +11,8 @@ from eden import terminations
 from eden.options.envs import EnvOptions
 from eden.options.objects.robolab import ROBOLAB_REGISTRY
 from eden.tasks import TASK_REGISTRY
-from eden.tasks.robolab import terms
-from eden.tasks.robolab.base import RobolabBaseConfig, RobolabSceneOptions, robolab_env_options
+from eden.tasks.robolab import custom_terms
+from eden.tasks.robolab.base_config import RobolabBaseConfig, RobolabSceneOptions, robolab_env_options
 from eden.terms import DoneTerm
 from eden.utils.configs import TerminationManagerOptions
 
@@ -114,7 +114,7 @@ class RobolabAppleAndYogurtInBowlConfig(RobolabBaseConfig):
 
     termination_options: TerminationManagerOptions = TerminationManagerOptions(
         timeout=DoneTerm.configure(func=terminations.time_out, time_out=True),
-        success=terms.ObjectInContainer.configure(
+        success=custom_terms.ObjectInContainer.configure(
             objects=["apple_01", "yogurt_cup"],
             container="wooden_bowl",
             logical="all",
