@@ -127,6 +127,9 @@ EXCLUDE = frozenset(
     {
         "examples/projects/mimic/beyondmimic/config.py",
         "examples/projects/sysid/xhand1/sim_twin_config.py",
+        "examples/recipes/nedo/_cuda.py",
+        "examples/recipes/nedo/_garments.py",
+        "examples/recipes/nedo/_metrics.py",
         "examples/recipes/physics/_aero_video.py",
         "examples/recipes/physics/_open_flow_video.py",
         "examples/recipes/physics/_benchmark_video.py",

@@ -1247,6 +1247,18 @@
     "optional_deps": []
   },
   {
+    "key": "recipes/nedo/standalone",
+    "path": "examples/recipes/nedo/standalone.py",
+    "tier": "recipe",
+    "purpose": "Run a NeDO simulation from a standalone YAML plan and export its trajectory.",
+    "capabilities": [
+      "solver.nedo"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/nedo/standalone.py --config ../nedo/examples/configs/beam-stiffness-ratio.yaml --weights ../nedo/checkpoints/2026-12-05.pt -o outputs/beam -s 1",
+    "optional_deps": []
+  },
+  {
     "key": "recipes/physics/aero_benchmarks",
     "path": "examples/recipes/physics/aero_benchmarks.py",
     "tier": "recipe",

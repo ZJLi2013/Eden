@@ -8,7 +8,8 @@ repos:
     rev: v1.5.0
     hooks:
       - id: ty
-        args: [--isolated, --no-default-groups]
+        # uv check requests metadata for all extras together, including incompatible Warp pins.
+        entry: uv run --isolated --no-default-groups --with ty==1.5.0 ty check
   - repo: https://github.com/google/yamlfmt
     rev: v0.16.0
     hooks:

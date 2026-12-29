@@ -10,6 +10,8 @@ Almost everything here is a field of [`EnvOptions`](../api/options/envs.md), whi
 (mass, armature, friction, contact softness, gains) live on the entity options instead: see
 [Entities](entities.md).
 
+To run the standalone cloth and solid examples on Quadrants, see [Standalone NeDO inference](nedo.md).
+
 ## Time stepping
 
 Three fields decide how simulated time advances:

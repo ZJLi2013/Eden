@@ -1,6 +1,6 @@
 # Engine add-ons
 
-`eden/engine/` holds Genesis components that stock Genesis does not ship: the audio sensors and the MochiSolver.
+`eden/engine/` hosts audio sensors, the MochiSolver and the [NeDO solver](nedo.md) on stock Genesis.
 They are Genesis code (they subclass Genesis engine classes and run inside `scene.step()`), but they live in Eden so
 that Eden runs on the released Genesis pin. This page is for two readers: users of the audio sensors, and
 contributors adding a sensor or a solver. It also says which components cannot live here and where they go instead.
