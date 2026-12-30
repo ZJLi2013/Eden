@@ -341,6 +341,7 @@ eden = "eden.__main__:main"
 Homepage = "https://github.com/embodied-ai-nexus/Eden"
 Documentation = "https://embodied-ai-nexus.github.io/Eden"
 Repository = "https://github.com/embodied-ai-nexus/Eden"
+Source = "https://github.com/embodied-ai-nexus/Eden"
 Issues = "https://github.com/embodied-ai-nexus/Eden/issues"
 
 [tool.pytest.ini_options]
