@@ -272,6 +272,20 @@ def test_rigid_reruns_give_the_same_bits(rigid_checkpoint, precision):  # noqa: 
             assert all(torch.equal(a, b) for a, b in zip(first, again))
 
 
+@pytest.mark.parametrize("envs", [1, 23, 256])
+def test_parallel_rigid_mlp_matches_the_fused_network_bit_for_bit(rigid_checkpoint, envs):  # noqa: F811
+    """Cover both product tile sizes and a partially filled final row tile."""
+    for topology in (grasp_topology(), chain_topology()):
+        features, log_scale = rigid_inputs(topology, envs, seed=37)
+        network = NedoTritonNetwork(rigid_checkpoint, topology, envs, precision="tf32")
+        assert network.mlp_input is not None
+        parallel = run_triton(network, features, log_scale)
+        network.mlp_input = network.mlp_hidden = None
+        fused = run_triton(network, features, log_scale)
+        for a, b in zip(parallel, fused, strict=True):
+            assert torch.equal(a, b)
+
+
 def valid_envs_per_program(network) -> list[int]:
     """Every count of environments per block program the network accepts: the fewest that fill a 16-row product,
     doubling up to the most that fit the shared memory; IEEE float32 takes the fewest only.

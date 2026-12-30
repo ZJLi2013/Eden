@@ -377,7 +377,13 @@ class MotionStepper(NedoLearnedStepper):
         return stitched_topology(model, threshold, self.constraints.seams, self.constraints.ratios)
 
     def build(self, solver):
-        if solver.n_envs or solver.n_colliders or solver.options.subcycles != 1 or solver._sim.substeps != 1:
+        if (
+            solver.n_envs
+            or solver.n_bodies
+            or solver.n_colliders
+            or solver.options.subcycles != 1
+            or solver._sim.substeps != 1
+        ):
             raise ValueError(
                 "Recorded NeDO motion needs one unbatched scene, one substep, one subcycle and no other colliders."
             )

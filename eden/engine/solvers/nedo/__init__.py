@@ -2,9 +2,9 @@
 
 The optional standalone inference runner is documented in docs/guides/nedo.md.
 
-A port to quadrants of the particle side of ``SolverNeDO`` from newton-physics/newton-neural pull request 8 (head
-``64911417``, Apache-2.0): the step of Newton's ``SolverVBD`` whose iterations are a force pass and a learned
-optimizer (NeDO deformable) for cloth and tetrahedral solids, coupled one way to Genesis' rigid bodies.
+A Quadrants port of ``SolverNeDO`` from newton-physics/newton-neural pull request 8 (head ``64911417``, Apache-2.0).
+The learned optimizers couple cloth and tetrahedral solids to NeDO rigid bodies in both directions. Particles
+can also collide one way with Genesis' rigid bodies.
 
 **Provenance.** The core Quadrants solver is written anew against newton-neural PR 8 and Newton 1.8.0. The optional
 CUDA garment acceleration under :mod:`eden.engine.solvers.nedo.garment` adapts operators from ``zhojyu/nedo`` at
@@ -13,9 +13,10 @@ CUDA garment acceleration under :mod:`eden.engine.solvers.nedo.garment` adapts o
 RigidSolver and sits ahead of it in the simulator's solvers (see :mod:`.hosting`).
 
 - :mod:`.options`: ``NedoOptions`` and the per-collider contact parameters ``NedoColliderContact``;
-- :mod:`.materials`, :mod:`.specs`: the ``NedoCloth`` and ``NedoElastic`` materials, their specs, and
+- :mod:`.materials`, :mod:`.specs`: the ``NedoCloth``, ``NedoElastic`` and ``NedoRigid`` materials, their specs, and
   the grid morphs ``NedoClothGrid`` and ``NedoSoftGrid``;
-- :mod:`.entity`: the cloth and solid entities, which turn a morph into the input of :mod:`.model`;
+- :mod:`.entity`: the cloth and solid entities, which turn a morph into the input of :mod:`.model`, and the rigid
+  entity (NeDO bodies), whose description :mod:`.rigid.model` turns into Newton's body and joint arrays;
 - :mod:`.data`: the solver's arrays, environment last, each with its ``DataKind``;
 - :mod:`.solver`: the Genesis solver, its substep hooks, state and render context;
 - :mod:`.hosting`: installing the solver on one scene.
@@ -37,6 +38,9 @@ _LAZY_NAMES = {
     "NedoElastic": "eden.engine.solvers.nedo.materials",
     "NedoEntity": "eden.engine.solvers.nedo.entity",
     "NedoOptions": "eden.engine.solvers.nedo.options",
+    "NedoRigid": "eden.engine.solvers.nedo.materials",
+    "NedoRigidEntity": "eden.engine.solvers.nedo.entity",
+    "NedoRigidSpec": "eden.engine.solvers.nedo.specs",
     "NedoSolidEntity": "eden.engine.solvers.nedo.entity",
     "NedoSoftGrid": "eden.engine.solvers.nedo.specs",
     "NedoSolidSpec": "eden.engine.solvers.nedo.specs",

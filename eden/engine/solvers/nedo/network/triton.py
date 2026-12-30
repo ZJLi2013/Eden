@@ -31,7 +31,7 @@ them, pass zero-copy torch views of the same memory, ``genesis.utils.misc.qd_to_
 ndarrays, built once at solver build. Zero-copy views of the optimizer's arrays are untested: check once at build
 that each view is contiguous with the shape above and shares memory with its array (write through one, read through
 the other). A copy in place of a view would make the network read stale features and leave ``direction`` unwritten
-in the optimizer's array. The network reads nothing back to the host, so its three launches can go in the step's
+in the optimizer's array. The network reads nothing back to the host, so its launches can go in the step's
 CUDA stream or a CUDA graph; a captured replay gives the bits of the eager call.
 
 The FP32 and TF32 paths are deterministic and batch-invariant: two calls on the same inputs give the same bits, and environment
@@ -60,7 +60,7 @@ channels (W = 192, the rigid width: 128 and 64), and every product over the widt
 weight then the WB rows. Padding the row to 128 channels (S1.7) spent a quarter of the products on zeros; the split is
 1.35 times faster per row at 1,024 environments of 1,089 nodes.
 
-A call is three kernels:
+A call has three stages:
 
 1. ``_encode`` per (tile, env): ``h = L2(SiLU(L1(x)))``, writes ``h`` and ``LN1(h)``.
 2. ``_block`` per (tile, E envs): neighbour mean, projection, MLP, output norm, each env's pool partial, direction head.
@@ -71,7 +71,12 @@ its tile's nodes for E environments (:func:`envs_per_program_for`), each environ
 block it loads serves E times the rows: 1.17 times faster per call at 1,024 environments of 1,089 nodes in TF32. A
 row reads only its own environment.
 
-Every pair of Linear layers runs over its hidden layer :data:`CHUNK` (32) channels at a time: ``u_k = act(x @ A[:, k])``
+The TF32 rigid network's 192-to-768-to-192 MLP is expensive when only a few programs are active.
+For small grids we split the block at the MLP and distribute each product over both rows and output
+channels. The two products keep the same K order, GELU and TF32 rounding. Reusing the normalized
+encoder buffer for the second product is safe once every program has finished gathering neighbours.
+
+Otherwise each pair of Linear layers runs over its hidden layer :data:`CHUNK` (32) channels at a time: ``u_k = act(x @ A[:, k])``
 then ``y += u_k @ B[k, :]``, the chunks in order. The neighbour mean gathers both parts of a source row per edge, so
 each edge index is read once. In TF32 an activation is rounded once per layer, before the products that read it.
 
@@ -415,7 +420,37 @@ def _encode(
 
 
 @triton.jit
+def _wide_linear(
+    x,
+    weight,
+    bias,
+    y,
+    rows,
+    K: tl.constexpr,
+    N: tl.constexpr,
+    M: tl.constexpr,
+    C: tl.constexpr,
+    BK: tl.constexpr,
+    UP: tl.constexpr,
+):
+    """One TF32 MLP product. Each program owns M consecutive (node, env) rows and C outputs."""
+    row = tl.program_id(0) * M + tl.arange(0, M)
+    col = tl.program_id(1) * C + tl.arange(0, C)
+    acc = tl.zeros((M, C), dtype=tl.float32)
+    for i in range(K // BK):
+        k = i * BK + tl.arange(0, BK)
+        a = tl.load(x + row[:, None] * K + k[None, :], mask=row[:, None] < rows, other=0.0)
+        b = tl.load(weight + k[:, None] * N + col[None, :])
+        acc = tl.dot(a, b, acc, input_precision="tf32")
+    if UP:
+        acc = _round_tf32(_gelu(acc + tl.load(bias + col)[None, :]))
+    tl.store(y + row[:, None] * N + col[None, :], acc, mask=row[:, None] < rows)
+
+
+@triton.jit
 def _block(
+    stage,
+    PHASE: tl.constexpr,
     hidden,
     normed,
     direction,
@@ -454,76 +489,94 @@ def _block(
     PRECISION: tl.constexpr,
     EPS: tl.constexpr,
 ):
+    """Run the full block, or its projection and readout separately around the channel-parallel MLP."""
     T: tl.constexpr = TN * E
     node, valid, row, b = _tile_rows(pool_nodes, tile_start, tile_count, B, TN, E)
     ca = tl.arange(0, WA)
     cb = WA + tl.arange(0, WB)
 
-    # neighbour mean of LN1(h): each row sums its CSR row in order, both parts of a source row per edge
-    first = tl.load(row_ptr + node, mask=valid, other=0)
-    last = tl.load(row_ptr + node + 1, mask=valid, other=0)
-    ma = tl.zeros((T, WA), dtype=tl.float32)
-    mb = tl.zeros((T, WB), dtype=tl.float32)
-    for e in range(DEGREE):
-        live = valid & (first + e < last)
-        s = tl.load(source + first + e, mask=live, other=0)
-        at = (s.to(tl.int64) * B + b)[:, None] * W
-        ma += tl.load(normed + at + ca[None, :], mask=live[:, None], other=0.0)
-        mb += tl.load(normed + at + cb[None, :], mask=live[:, None], other=0.0)
-    inv = tl.load(inv_degree + node, mask=valid, other=0.0)[:, None]
-    ma = _tf32(ma * inv, PRECISION)
-    mb = _tf32(mb * inv, PRECISION)
-    # h + P(mean)
-    pa = _linear(ma, mb, proj_wt, proj_b, 0, W, WA, PRECISION)
-    pb = _linear(ma, mb, proj_wt, proj_b, WA, W, WB, PRECISION)
-    ha = tl.load(hidden + row[:, None] * W + ca[None, :], mask=valid[:, None], other=0.0)
-    hb = tl.load(hidden + row[:, None] * W + cb[None, :], mask=valid[:, None], other=0.0)
-    ha = ha + pa
-    hb = hb + pb
+    if PHASE != "readout":
+        # neighbour mean of LN1(h): each row sums its CSR row in order, both parts of a source row per edge
+        first = tl.load(row_ptr + node, mask=valid, other=0)
+        last = tl.load(row_ptr + node + 1, mask=valid, other=0)
+        ma = tl.zeros((T, WA), dtype=tl.float32)
+        mb = tl.zeros((T, WB), dtype=tl.float32)
+        for e in range(DEGREE):
+            live = valid & (first + e < last)
+            s = tl.load(source + first + e, mask=live, other=0)
+            at = (s.to(tl.int64) * B + b)[:, None] * W
+            ma += tl.load(normed + at + ca[None, :], mask=live[:, None], other=0.0)
+            mb += tl.load(normed + at + cb[None, :], mask=live[:, None], other=0.0)
+        inv = tl.load(inv_degree + node, mask=valid, other=0.0)[:, None]
+        ma = _tf32(ma * inv, PRECISION)
+        mb = _tf32(mb * inv, PRECISION)
+        # h + P(mean)
+        pa = _linear(ma, mb, proj_wt, proj_b, 0, W, WA, PRECISION)
+        pb = _linear(ma, mb, proj_wt, proj_b, WA, W, WB, PRECISION)
+        ha = tl.load(hidden + row[:, None] * W + ca[None, :], mask=valid[:, None], other=0.0)
+        hb = tl.load(hidden + row[:, None] * W + cb[None, :], mask=valid[:, None], other=0.0)
+        ha = ha + pa
+        hb = hb + pb
 
-    # h += M2(GELU(M1(LN2(h)))), the 4W hidden channels in BC-wide chunks summed in chunk order
-    if PRECISION == "tf32":
-        xa, xb = _layer_norm_parts(ha, hb, norm2_g, norm2_b, ca, cb, W, EPS)
-    else:
-        xa, xb = _layer_norm_free(ha, hb, norm2_g, norm2_b, ca, cb, W, EPS)
-    xa = _tf32(xa, PRECISION)
-    xb = _tf32(xb, PRECISION)
-    ya, yb = _mlp(xa, xb, mlp1_wt, mlp1_b, mlp2_wt, BC, PRECISION)
-    ha = ha + (ya + tl.load(mlp2_b + ca)[None, :])
-    hb = hb + (yb + tl.load(mlp2_b + cb)[None, :])
-    tile = tl.program_id(0).to(tl.int64)
-    if PRECISION == "tf32":
-        za, zb = _layer_norm_parts(ha, hb, out_g, out_b, ca, cb, W, EPS)
-    else:
-        za, zb = _layer_norm_free(ha, hb, out_g, out_b, ca, cb, W, EPS)
-    if PRECISION == "tf32" or E > 1:
-        # each environment's share of its group's pool: an IEEE product with a 0/1 selector sums the rows in row
-        # order, whatever the layout, while isolating NaN/Inf per environment
-        e = tl.arange(0, 16)
-        select = tl.where(((tl.arange(0, T)[None, :] // TN) == e[:, None]) & valid[None, :], 1.0, 0.0)
-        env = tl.program_id(1).to(tl.int64) * E + e
-        at = ((tile * B + env) * WP)[:, None]
-        keep = ((e < E) & (env < B))[:, None]
-        tl.store(partial + at + ca[None, :], _pool_dot(select, za, valid), mask=keep)
-        tl.store(partial + at + cb[None, :], _pool_dot(select, zb, valid), mask=keep)
-    else:
-        # IEEE float32 with one environment per program: the layout is the tile's alone, S2.4's kernel
-        at = (tile * B + tl.program_id(1).to(tl.int64)) * WP
-        tl.store(partial + at + ca, tl.sum(tl.where(valid[:, None], za, 0.0), axis=0))
-        tl.store(partial + at + cb, tl.sum(tl.where(valid[:, None], zb, 0.0), axis=0))
+        # h += M2(GELU(M1(LN2(h)))), the 4W hidden channels in BC-wide chunks summed in chunk order
+        if PRECISION == "tf32":
+            xa, xb = _layer_norm_parts(ha, hb, norm2_g, norm2_b, ca, cb, W, EPS)
+        else:
+            xa, xb = _layer_norm_free(ha, hb, norm2_g, norm2_b, ca, cb, W, EPS)
+        xa = _tf32(xa, PRECISION)
+        xb = _tf32(xb, PRECISION)
+    if PHASE == "project":
+        ia = row[:, None] * W + ca[None, :]
+        ib = row[:, None] * W + cb[None, :]
+        tl.store(hidden + ia, ha, mask=valid[:, None])
+        tl.store(hidden + ib, hb, mask=valid[:, None])
+        tl.store(stage + ia, xa, mask=valid[:, None])
+        tl.store(stage + ib, xb, mask=valid[:, None])
+    if PHASE == "readout":
+        ia = row[:, None] * W + ca[None, :]
+        ib = row[:, None] * W + cb[None, :]
+        ha = tl.load(hidden + ia, mask=valid[:, None], other=0.0)
+        hb = tl.load(hidden + ib, mask=valid[:, None], other=0.0)
+        ya = tl.load(normed + ia, mask=valid[:, None], other=0.0)
+        yb = tl.load(normed + ib, mask=valid[:, None], other=0.0)
+    if PHASE == "all":
+        ya, yb = _mlp(xa, xb, mlp1_wt, mlp1_b, mlp2_wt, BC, PRECISION)
+    if PHASE != "project":
+        ha = ha + (ya + tl.load(mlp2_b + ca)[None, :])
+        hb = hb + (yb + tl.load(mlp2_b + cb)[None, :])
+        tile = tl.program_id(0).to(tl.int64)
+        if PRECISION == "tf32":
+            za, zb = _layer_norm_parts(ha, hb, out_g, out_b, ca, cb, W, EPS)
+        else:
+            za, zb = _layer_norm_free(ha, hb, out_g, out_b, ca, cb, W, EPS)
+        if PRECISION == "tf32" or E > 1:
+            # each environment's share of its group's pool: an IEEE product with a 0/1 selector sums the rows in row
+            # order, whatever the layout, while isolating NaN/Inf per environment
+            e = tl.arange(0, 16)
+            select = tl.where(((tl.arange(0, T)[None, :] // TN) == e[:, None]) & valid[None, :], 1.0, 0.0)
+            env = tl.program_id(1).to(tl.int64) * E + e
+            at = ((tile * B + env) * WP)[:, None]
+            keep = ((e < E) & (env < B))[:, None]
+            tl.store(partial + at + ca[None, :], _pool_dot(select, za, valid), mask=keep)
+            tl.store(partial + at + cb[None, :], _pool_dot(select, zb, valid), mask=keep)
+        else:
+            # IEEE float32 with one environment per program: the layout is the tile's alone, S2.4's kernel
+            at = (tile * B + tl.program_id(1).to(tl.int64)) * WP
+            tl.store(partial + at + ca, tl.sum(tl.where(valid[:, None], za, 0.0), axis=0))
+            tl.store(partial + at + cb, tl.sum(tl.where(valid[:, None], zb, 0.0), axis=0))
 
-    # direction head, its hidden layer in BC-wide chunks
-    za = _tf32(za, PRECISION)
-    zb = _tf32(zb, PRECISION)
-    o = tl.arange(0, VP)
-    d = tl.zeros((T, VP), dtype=tl.float32)
-    for chunk in range(W // BC):
-        col = chunk * BC
-        v = _linear(za, zb, dir1_wt, dir1_b, col, W, BC, PRECISION)
-        v = _tf32(_silu(v), PRECISION)
-        d = _product(v, _weights(dir2_wt, col, BC, 0, VP, VP), d, PRECISION)
-    d = libdevice.tanh(d + tl.load(dir2_b + o)[None, :])
-    tl.store(direction + row[:, None] * V + o[None, :], d, mask=valid[:, None] & (o[None, :] < V))
+        # direction head, its hidden layer in BC-wide chunks
+        za = _tf32(za, PRECISION)
+        zb = _tf32(zb, PRECISION)
+        o = tl.arange(0, VP)
+        d = tl.zeros((T, VP), dtype=tl.float32)
+        for chunk in range(W // BC):
+            col = chunk * BC
+            v = _linear(za, zb, dir1_wt, dir1_b, col, W, BC, PRECISION)
+            v = _tf32(_silu(v), PRECISION)
+            d = _product(v, _weights(dir2_wt, col, BC, 0, VP, VP), d, PRECISION)
+        d = libdevice.tanh(d + tl.load(dir2_b + o)[None, :])
+        tl.store(direction + row[:, None] * V + o[None, :], d, mask=valid[:, None] & (o[None, :] < V))
 
 
 @triton.jit
@@ -544,19 +597,24 @@ def _finish(
     BLOCK: tl.constexpr,
     SC: tl.constexpr,
     LOG_RECIPROCAL: tl.constexpr,
+    W: tl.constexpr,
 ):
     g = tl.program_id(0).to(tl.int64)
     b = tl.program_id(1).to(tl.int64)
     c = tl.arange(0, WP)
-    first = tl.load(group_tile_ptr + g)
-    last = tl.load(group_tile_ptr + g + 1)
-    pooled = tl.zeros((WP,), dtype=tl.float32)
-    for start in range(first, last, BLOCK):
-        tile = start + tl.arange(0, BLOCK)
-        block = tl.load(
-            partial + (tile.to(tl.int64) * B + b)[:, None] * WP + c[None, :], mask=(tile < last)[:, None], other=0.0
-        )
-        pooled += tl.sum(block, axis=0)
+    # Every group is nonempty. One tile per group needs no prefix lookup or reduction.
+    if BLOCK == 1:
+        pooled = tl.load(partial + (g * B + b) * WP + c)
+    else:
+        first = tl.load(group_tile_ptr + g)
+        last = tl.load(group_tile_ptr + g + 1)
+        pooled = tl.zeros((WP,), dtype=tl.float32)
+        for start in range(first, last, BLOCK):
+            tile = start + tl.arange(0, BLOCK)
+            block = tl.load(
+                partial + (tile.to(tl.int64) * B + b)[:, None] * WP + c[None, :], mask=(tile < last)[:, None], other=0.0
+            )
+            pooled += tl.sum(block, axis=0)
     pooled = pooled * tl.load(inv_group_size + g)
     o = tl.arange(0, SP)
     if SC == WP:
@@ -567,7 +625,8 @@ def _finish(
     else:
         # the hidden layer SC channels at a time, each chunk's share of the output summed in chunk order
         control = tl.zeros((SP,), dtype=tl.float32)
-        for chunk in tl.static_range(WP // SC):
+        # The last WP - W columns are padding with zero output weights.
+        for chunk in tl.static_range(W // SC):
             j = chunk * SC + tl.arange(0, SC)
             wt = tl.load(sc1_wt + c[:, None] * WP + j[None, :])
             s1 = _silu(tl.sum(pooled[:, None] * wt, axis=0) + tl.load(sc1_b + j))
@@ -873,6 +932,12 @@ class NedoTritonNetwork:
             (nodes, envs, width), dtype=torch.float16 if precision == "fp16" else torch.float32, device=device
         )
         self.normed = torch.zeros_like(self.hidden)
+        # Bound the extra TF32 workspace to 60 MiB. Larger grids have enough independent
+        # row tiles to keep the fused kernel busy. Other precisions keep their own layouts.
+        self.mlp_input = self.mlp_hidden = None
+        if width == 192 and precision == "tf32" and self.tile_rows <= 16 and nodes * envs <= 16384:
+            self.mlp_input = torch.empty_like(self.hidden)
+            self.mlp_hidden = torch.empty((nodes * envs, 4 * width), dtype=torch.float32, device=device)
         self.partial = torch.zeros((max(self.tile_count, 1), envs, wp), dtype=torch.float32, device=device)
 
     def forward(
@@ -935,41 +1000,75 @@ class NedoTritonNetwork:
             WB=s["WB"],
             **{**common, "E": self.encode_envs_per_program},
         )
-        _block[grid](
-            self.hidden,
-            self.normed,
-            direction,
-            self.partial,
-            g["pool_nodes"],
-            g["tile_start"],
-            g["tile_count"],
-            g["source"],
-            g["row_ptr"],
-            g["inv_degree"],
-            w["proj_wt"],
-            w["proj_b"],
-            w["norm2_g"],
-            w["norm2_b"],
-            w["mlp1_wt"],
-            w["mlp1_b"],
-            w["mlp2_wt"],
-            w["mlp2_b"],
-            w["out_g"],
-            w["out_b"],
-            w["dir1_wt"],
-            w["dir1_b"],
-            w["dir2_wt"],
-            w["dir2_b"],
-            envs,
-            W=s["W"],
-            WA=s["WA"],
-            WB=s["WB"],
-            WP=s["WP"],
-            V=s["V"],
-            VP=s["VP"],
-            DEGREE=max(top.max_degree, 1),
-            **common,
-        )
+
+        def block(phase):
+            _block[grid](
+                self.mlp_input,
+                phase,
+                self.hidden,
+                self.normed,
+                direction,
+                self.partial,
+                g["pool_nodes"],
+                g["tile_start"],
+                g["tile_count"],
+                g["source"],
+                g["row_ptr"],
+                g["inv_degree"],
+                w["proj_wt"],
+                w["proj_b"],
+                w["norm2_g"],
+                w["norm2_b"],
+                w["mlp1_wt"],
+                w["mlp1_b"],
+                w["mlp2_wt"],
+                w["mlp2_b"],
+                w["out_g"],
+                w["out_b"],
+                w["dir1_wt"],
+                w["dir1_b"],
+                w["dir2_wt"],
+                w["dir2_b"],
+                envs,
+                W=s["W"],
+                WA=s["WA"],
+                WB=s["WB"],
+                WP=s["WP"],
+                V=s["V"],
+                VP=s["VP"],
+                DEGREE=max(top.max_degree, 1),
+                **common,
+            )
+
+        if self.mlp_input is None:
+            block("all")
+        else:
+            block("project")
+            rows, width = top.node_count * envs, s["W"]
+            # Narrow tiles expose more programs on small batches. Larger tiles reuse
+            # each loaded weight across more bodies on the batched path.
+            m, c = (16, 32) if rows < 128 else (64, 64)
+            launch = {"num_warps": 4, "num_stages": 3, "enable_fp_fusion": True}
+            _wide_linear[(triton.cdiv(rows, m), 4 * width // c)](
+                self.mlp_input,
+                w["mlp1_wt"],
+                w["mlp1_b"],
+                self.mlp_hidden,
+                rows,
+                width,
+                4 * width,
+                m,
+                c,
+                CHUNK,
+                True,
+                **launch,
+            )
+            _wide_linear[(triton.cdiv(rows, m), width // c)](
+                self.mlp_hidden, w["mlp2_wt"], None, self.normed, rows, 4 * width, width, m, c, CHUNK, False, **launch
+            )
+            block("readout")
+
+        pool_block = POOL_BLOCK * min(s["WP"], FINISH_WIDTH) // s["WP"]
         _finish[(top.group_count, envs)](
             self.partial,
             log_scale,
@@ -984,7 +1083,8 @@ class NedoTritonNetwork:
             WP=s["WP"],
             S=s["S"],
             SP=s["SP"],
-            BLOCK=POOL_BLOCK if s["WP"] <= FINISH_WIDTH else POOL_BLOCK * FINISH_WIDTH // s["WP"],
+            W=s["W"],
+            BLOCK=1 if self.tile_count == top.group_count else pool_block,
             SC=s["WP"] if s["WP"] <= FINISH_WIDTH else CHUNK,
             LOG_RECIPROCAL=s["LOG_RECIPROCAL"],
             num_warps=4,

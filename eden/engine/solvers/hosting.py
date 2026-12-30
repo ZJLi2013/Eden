@@ -136,7 +136,7 @@ def bind_hosted_add_entity(
     *,
     route_fn: Callable,
     spec_classes: tuple[type, ...],
-    material_base: type,
+    material_base: type | tuple[type, ...],
     on_wrong_spec: Callable | None = None,
 ) -> None:
     """Route materials of ``material_base`` and specs of ``spec_classes`` given to ``scene.add_entity`` to ``route_fn``."""

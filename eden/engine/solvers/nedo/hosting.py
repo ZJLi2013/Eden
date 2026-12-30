@@ -52,9 +52,10 @@ if TYPE_CHECKING:
     from genesis.options.morphs import Morph
     from genesis.options.surfaces import Surface
 
-    from eden.engine.solvers.nedo.entity import NedoEntity
+    from eden.engine.solvers.nedo.entity import NedoEntity, NedoRigidEntity
 
 _SOLVER_NAME = "NeDO solver"
+_NEDO_MATERIAL_BASES = (nedo_materials.NedoMaterial, nedo_materials.NedoRigid)
 
 
 def find_nedo_solver(scene: Scene) -> NedoSolver | None:
@@ -118,7 +119,8 @@ def install_nedo_solver(scene: Scene, options: NedoOptions | None = None) -> Ned
         scene,
         route_fn=add_nedo_entity,
         spec_classes=nedo_specs.NEDO_SPEC_CLASSES,
-        material_base=nedo_materials.NedoMaterial,
+        material_base=_NEDO_MATERIAL_BASES,
+        on_wrong_spec=_refuse_genesis_spec_with_nedo_rigid,
     )
     bind_hosted_scene_files(
         scene,
@@ -138,14 +140,14 @@ def create_nedo_scene(nedo_options: NedoOptions | None = None, **scene_kwargs) -
 def add_nedo_entity(
     scene: Scene,
     morph: "Morph | None" = None,
-    material: "nedo_materials.NedoMaterial | None" = None,
+    material: "nedo_materials.NedoMaterial | nedo_materials.NedoRigid | None" = None,
     surface: "Surface | None" = None,
     visualize_contact: bool | None = None,
     vis_mode: str | None = None,
     name: str | None = None,
     *,
-    spec: "nedo_specs.NedoClothSpec | nedo_specs.NedoSolidSpec | None" = None,
-) -> "NedoEntity":
+    spec: "nedo_specs.NedoClothSpec | nedo_specs.NedoSolidSpec | nedo_specs.NedoRigidSpec | None" = None,
+) -> "NedoEntity | NedoRigidEntity":
     """``Scene.add_entity`` for a NeDO material or spec, on a scene :func:`install_nedo_solver` was called on.
 
     The upstream ``Scene.add_entity`` cannot take one: it finds no Genesis solver for a NeDO material, and picks the
@@ -157,8 +159,8 @@ def add_nedo_entity(
     if scene.is_built:
         gs.raise_exception("Entities can be added only before the scene is built.")
     if spec is None:
-        if not isinstance(material, nedo_materials.NedoMaterial):
-            names = [cls.__name__ for cls in nedo_materials.NEDO_MATERIALS]
+        if not isinstance(material, _NEDO_MATERIAL_BASES):
+            names = [cls.__name__ for cls in (*nedo_materials.NEDO_MATERIALS, nedo_materials.NedoRigid)]
             gs.raise_exception(
                 f"`add_nedo_entity` takes a NeDO material ({', '.join(names)}), got {type(material).__name__}."
             )
@@ -169,8 +171,8 @@ def add_nedo_entity(
         gs.raise_exception("Pass either an entity spec or individual entity arguments, never both.")
     elif not isinstance(spec, nedo_specs.NEDO_SPEC_CLASSES):
         gs.raise_exception(
-            "`add_nedo_entity` takes a spec of `eden.engine.solvers.nedo.specs` (NedoClothSpec or NedoSolidSpec), "
-            f"got {type(spec).__name__}."
+            "`add_nedo_entity` takes a spec of `eden.engine.solvers.nedo.specs` (NedoClothSpec, NedoSolidSpec or "
+            f"NedoRigidSpec), got {type(spec).__name__}."
         )
     if spec.morph is None:
         gs.raise_exception("Entity construction requires a morph.")
@@ -182,3 +184,13 @@ def add_nedo_entity(
         solver_name=_SOLVER_NAME,
     )
     return scene.sim.add_entity(surface, spec)
+
+
+def _refuse_genesis_spec_with_nedo_rigid(spec: object) -> None:
+    if isinstance(getattr(spec, "material", None), nedo_materials.NedoRigid):
+        # A gs.entities.Rigid admits NedoRigid, a gs.materials.Rigid, and would hand it to the RigidSolver.
+        gs.raise_exception(
+            f"{type(spec).__name__} was given the material NedoRigid, which would make a RigidSolver entity, not a "
+            "NeDO body. Pass `NedoRigidSpec(morph=..., material=NedoRigid())`, or `material=NedoRigid()` to "
+            "`scene.add_entity`."
+        )

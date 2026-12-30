@@ -446,3 +446,17 @@ def test_network_stays_float32_under_genesis_double_precision(checkpoint):
         en.init(debug=True)
     assert torch.equal(dir32, dir64)
     assert torch.equal(scale32, scale64)
+
+
+def test_single_rigid_body_matches_float64(rigid_checkpoint):
+    from eden.engine.solvers.nedo.network.single_body import SingleBodyNetwork
+
+    topology = NetworkTopology.from_pairs(np.empty((0, 2), dtype=int), 1, np.zeros(1, dtype=int))
+    network = SingleBodyNetwork(rigid_checkpoint, "cpu")
+    for seed in range(5):
+        features, scale = rigid_inputs(topology, 1, seed)
+        direction = torch.empty(1, 1, 6)
+        new_scale = torch.empty_like(scale)
+        network.forward(features, scale, direction, new_scale)
+        expected = torch_forward(rigid_checkpoint, topology, features[:, 0], scale[:, 0])
+        assert output_error(direction[:, 0], new_scale[:, 0], *expected, scale[:, 0]) < 1.0e-5

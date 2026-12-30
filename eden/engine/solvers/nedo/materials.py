@@ -119,3 +119,45 @@ class NedoElastic(NedoMaterial):
 
 #: The materials of the NeDO solver, which the error messages list.
 NEDO_MATERIALS = (NedoCloth, NedoElastic)
+
+
+class NedoRigid(gs.materials.Rigid):
+    """
+    A rigid body NeDO moves itself, with its joints (spec section 12): Genesis' rigid material, whose ``rho`` and
+    ``friction`` give the mass and the contact friction of the body (Newton's ``density`` and ``mu``), with Newton's
+    contact and joint-limit parameters.
+
+    A NeDO body is a ``NedoRigidSpec`` entity, which ``scene.add_entity(morph, material=NedoRigid())`` makes. The
+    other fields of ``gs.materials.Rigid`` (coupling, SDF, gravity compensation, ...) belong to Genesis' RigidSolver and
+    are ignored.
+
+    Parameters
+    ----------
+    rho : float, optional
+        Density in kg/m^3 of the geoms that set no mass of their own. Defaults to 1000, Newton's default shape density.
+    friction : float | None, optional
+        Contact friction coefficient ``mu`` of every collision geom; None keeps each geom's (an MJCF geom's
+        ``friction``, else Genesis' default 1.0). Defaults to None.
+    contact_ke : float, optional
+        Contact stiffness of the body's shapes in N/m (Newton's ``ShapeConfig.ke``). Defaults to 3e4.
+    contact_kd : float, optional
+        Contact damping of the body's shapes (``ShapeConfig.kd``). Defaults to 0.
+    contact_margin : float, optional
+        Contact margin of the body's shapes in m (``ShapeConfig.margin``). Defaults to 0.0025.
+    contact_gap : float, optional
+        Contact gap of the body's shapes in m (``ShapeConfig.gap``): two shapes closer than the sum of their gaps hold
+        contact records. Defaults to 0.1, Newton's ``ModelBuilder.rigid_gap``.
+    joint_limit_ke : float, optional
+        Stiffness of the joint limits of the body, every DOF but a free joint's (``ModelBuilder.default_joint_limit_ke``).
+        Defaults to 1e4.
+    joint_limit_kd : float, optional
+        Damping of the joint limits (``default_joint_limit_kd``). Defaults to 10.
+    """
+
+    rho: PositiveFloat = 1000.0
+    contact_ke: NonNegativeFloat = 3.0e4
+    contact_kd: NonNegativeFloat = 0.0
+    contact_margin: NonNegativeFloat = 0.0025
+    contact_gap: NonNegativeFloat = 0.1
+    joint_limit_ke: NonNegativeFloat = 1.0e4
+    joint_limit_kd: NonNegativeFloat = 10.0

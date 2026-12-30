@@ -24,7 +24,8 @@ from eden.engine.solvers.nedo import (
     find_nedo_solver,
     install_nedo_solver,
 )
-from eden.engine.solvers.nedo.specs import NedoClothGrid, NedoSoftGrid
+from eden.engine.solvers.nedo.materials import NedoRigid
+from eden.engine.solvers.nedo.specs import NedoClothGrid, NedoRigidSpec, NedoSoftGrid
 from tests.engine.solvers.nedo.free_fall import NedoFreeFallStepper
 
 DT = 1.0 / 60.0
@@ -591,3 +592,282 @@ def test_the_rasterizer_draws_the_cloth_where_its_particles_are():
     scene.step()
     fallen = _red_pixels(cam)
     assert fallen.sum() > 100 and not np.array_equal(moved, fallen)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# NeDO bodies
+# ---------------------------------------------------------------------------------------------------------------------
+
+#: Two boxes and a ball the NeDO solver owns, above a fixed ground, and a cloth over them.
+BODY_BOXES = ((0.0, 0.0, 0.3), (0.3, 0.0, 0.5))
+
+
+def _bodies(n_envs=0, camera=False, cloth=False, body_color=(0.2, 0.2, 0.9)):
+    scene = _scene()
+    scene.add_entity(gs.morphs.Plane(), name="ground")
+    surface = gs.surfaces.Default(color=body_color)
+    boxes = [
+        scene.add_entity(
+            gs.morphs.Box(size=(0.2, 0.2, 0.1), pos=pos, euler=(0.0, 0.0, 20.0 * i)),
+            material=NedoRigid(),
+            surface=surface,
+            name=f"body{i}",
+        )
+        for i, pos in enumerate(BODY_BOXES)
+    ]
+    sheet = None
+    if cloth:
+        sheet = scene.add_entity(
+            NedoClothGrid(**GRID), material=NedoCloth(), surface=gs.surfaces.Default(color=(1.0, 0.0, 0.0))
+        )
+    cam = None
+    if camera:
+        cam = scene.add_camera(res=(96, 72), pos=(1.2, -1.2, 1.0), lookat=(0.15, 0.0, 0.3), GUI=False)
+    scene.build(n_envs=n_envs)
+    return scene, boxes, sheet, cam
+
+
+def test_a_scene_of_particles_alone_builds_no_body_array_and_launches_no_body_kernel():
+    scene, _, _, _ = _cloth_and_box()
+    solver = scene.nedo_solver
+    assert solver.n_bodies == 0
+    assert solver.nedo_bodies is None and solver.nedo_rigid_info is None and solver.rigid_sizes is None
+    assert not any("rigid" in item.name or "bodies" in item.name for item in solver.data)
+
+
+def test_nedo_bodies_alone_make_the_solver_active_and_fall_under_the_free_fall_stand_in():
+    scene, boxes, _, _ = _bodies()
+    solver = scene.nedo_solver
+    assert solver.is_active and solver.n_particles == 0 and solver.n_bodies == 2
+    assert [box.body_start for box in boxes] == [0, 1]
+    pos = boxes[1].get_links_pos()
+    scene.step()
+    vel = boxes[1].get_links_vel()
+    torch.testing.assert_close(vel, torch.tensor([[0.0, 0.0, GRAVITY[2] * DT]]), rtol=1e-6, atol=0.0)
+    torch.testing.assert_close(boxes[1].get_links_pos(), pos + vel * DT, rtol=0.0, atol=1e-7)
+
+
+def test_a_kinematic_body_stays_where_its_pose_is_set():
+    scene = _scene()
+    spec = NedoRigidSpec(morph=gs.morphs.Box(size=(0.1, 0.1, 0.1), pos=(0.0, 0.0, 0.5)), kinematic=True)
+    body = scene.add_entity(spec=spec)
+    scene.build()
+    body.set_links_pose(pos=[[0.2, 0.0, 0.4]], quat=[[0.0, 0.0, 0.0, 1.0]])
+    scene.step()
+    torch.testing.assert_close(body.get_links_pos(), torch.tensor([[0.2, 0.0, 0.4]]), rtol=0.0, atol=0.0)
+    torch.testing.assert_close(body.get_links_quat(), torch.tensor([[0.0, 0.0, 0.0, 1.0]]), rtol=0.0, atol=0.0)
+
+
+def test_the_joint_drive_targets_follow_the_entity_and_start_at_zero(tmp_path):
+    file = tmp_path / "slider.xml"
+    file.write_text(
+        '<mujoco model="slider"><worldbody><body name="carriage" pos="0 0 0.5">'
+        '<joint name="x" type="slide" axis="1 0 0"/><geom type="box" size="0.05 0.05 0.05"/></body></worldbody>'
+        '<actuator><position joint="x" kp="100" kv="10"/></actuator></mujoco>'
+    )
+    scene = _scene()
+    slider = scene.add_entity(gs.morphs.MJCF(file=str(file)), material=NedoRigid())
+    scene.build(n_envs=2)
+    assert slider.n_dofs == 1
+    torch.testing.assert_close(slider.get_dofs_position_target(), torch.zeros(2, 1))
+    slider.control_dofs_position(torch.tensor([[0.1], [-0.2]]))
+    torch.testing.assert_close(slider.get_dofs_position_target(), torch.tensor([[0.1], [-0.2]]))
+    assert scene.nedo_solver.rigid_model.joint_target_ke[0] == 100.0
+
+
+def test_particle_owners_use_solver_indices_while_the_optimizer_uses_compact_objects():
+    scene = _scene()
+    for i in range(2):
+        scene.add_entity(gs.morphs.Box(size=(0.1, 0.1, 0.1)), material=NedoRigid(), name=f"box{i}")
+        scene.add_entity(NedoClothGrid(**GRID), material=NedoCloth(), name=f"cloth{i}")
+    scene.build()
+    try:
+        solver = scene.nedo_solver
+        owners = solver.nedo_info.particles.entity_idx.to_numpy()
+        for obj, cloth in enumerate((solver.entities[1], solver.entities[3])):
+            particles = slice(cloth.particle_start, cloth.particle_end)
+            np.testing.assert_array_equal(owners[particles], cloth.idx_in_solver)
+            np.testing.assert_array_equal(solver.model.particle_object[particles], obj)
+    finally:
+        scene.destroy()
+
+
+def test_setting_a_body_pose_preserves_pending_particle_errors():
+    scene, boxes, cloth, _ = _bodies(n_envs=2, cloth=True)
+    try:
+        pos = cloth.get_particles_pos(envs_idx=[1])
+        pos[0, 1, 0] = float("nan")
+        cloth.set_particles_pos(pos, envs_idx=[1])
+        scene.step()
+        boxes[0].set_links_pose(pos=[[0.1, 0.0, 0.5]], envs_idx=[1])
+        assert scene.get_error_envs_mask().tolist() == [False, True]
+        with pytest.raises(
+            gs.GenesisException, match=r"particle position became non-finite.*Failing environments: \[1\]"
+        ):
+            scene.step()
+        scene.reset(envs_idx=[1])
+        assert not scene.get_error_envs_mask().any()
+    finally:
+        scene.destroy()
+
+
+def test_a_saved_state_of_bodies_and_particles_replays_bit_for_bit():
+    scene, boxes, cloth, _ = _bodies(n_envs=2, cloth=True)
+    boxes[0].set_links_vel(vel=[[[0.2, 0.0, 1.0]], [[0.0, -0.3, 0.5]]], ang=[[[0.0, 0.0, 3.0]], [[1.0, 0.0, 0.0]]])
+    scene.step()
+    state = scene.get_state()
+    for _ in range(4):
+        scene.step()
+    solver = scene.nedo_solver
+    first = solver.nedo_bodies.q.to_numpy(), solver.nedo_bodies.vel.to_numpy(), cloth.get_particles_pos()
+    scene.reset(state)
+    for _ in range(4):
+        scene.step()
+    np.testing.assert_array_equal(solver.nedo_bodies.q.to_numpy(), first[0])
+    np.testing.assert_array_equal(solver.nedo_bodies.vel.to_numpy(), first[1])
+    torch.testing.assert_close(cloth.get_particles_pos(), first[2], rtol=0.0, atol=0.0)
+
+
+def test_resetting_one_environment_restores_its_bodies_and_leaves_the_others_stepping():
+    scene, boxes, _, _ = _bodies(n_envs=3)
+    init = scene.get_state()
+    boxes[1].set_links_vel(ang=torch.tensor([0.0, 2.0, 0.0]).expand(3, 1, 3))
+    for _ in range(3):
+        scene.step()
+    solver = scene.nedo_solver
+    stepped = solver.nedo_bodies.q.to_numpy(), solver.nedo_bodies.vel.to_numpy()
+    scene.reset(init, envs_idx=[1])
+    q, vel = solver.nedo_bodies.q.to_numpy(), solver.nedo_bodies.vel.to_numpy()
+    np.testing.assert_array_equal(q[:, 1], solver.rigid_model.body_q)
+    assert np.all(vel[:, 1] == 0.0)
+    np.testing.assert_array_equal(q[:, [0, 2]], stepped[0][:, [0, 2]])
+    np.testing.assert_array_equal(vel[:, [0, 2]], stepped[1][:, [0, 2]])
+
+
+def test_the_rasterizer_draws_the_bodies_where_they_are():
+    scene, boxes, _, cam = _bodies(camera=True, body_color=(1.0, 0.0, 0.0))
+    red = _red_pixels(cam)
+    assert red.sum() > 100
+    boxes[1].set_links_pose(pos=[[0.3, 0.0, 5.0]])
+    scene.visualizer.update()
+    moved = _red_pixels(cam)
+    assert 0 < moved.sum() < red.sum()
+    # A step redraws them as well
+    scene.step()
+    assert not np.array_equal(_red_pixels(cam), moved)
+
+
+def test_the_collider_poses_follow_a_fixed_rigid_geom_moved_per_environment_in_a_scene_with_bodies():
+    """Body contact reads a static shape's pose per environment from the colliders (``shape.collider``), which a
+    scene with NeDO bodies refreshes every substep as a scene of particles does.
+    """
+    scene = _scene()
+    table = scene.add_entity(gs.morphs.Box(size=(0.4, 0.4, 0.1), pos=(0.0, 0.0, 0.05), fixed=True), name="table")
+    scene.add_entity(gs.morphs.Box(size=(0.1, 0.1, 0.1), pos=(0.0, 0.0, 0.5)), material=NedoRigid(), name="body")
+    scene.build(n_envs=2)
+    solver = scene.nedo_solver
+    assert solver.rigid_model.shape_collider.tolist() == [0, -1]
+    table.set_pos(torch.tensor([[0.0, 0.0, 0.05], [0.3, -0.2, 0.1]]))
+    scene.step()
+    pos, _ = solver.get_colliders_pose("step")
+    torch.testing.assert_close(pos[:, 0], torch.tensor([[0.0, 0.0, 0.05], [0.3, -0.2, 0.1]]), rtol=0.0, atol=1e-7)
+
+
+def test_bodies_pose_and_vel_setters_non_zerocopy_broadcast_and_validation(monkeypatch):
+    """``set_bodies_pose`` / ``set_bodies_vel`` work when ``gs.use_zerocopy`` is False, broadcast ``(M, 3)`` for scalar
+    ``bodies_idx``, reject zero-norm quaternions, and reject ``envs_idx`` on ``n_envs=0``.
+    """
+    scene, boxes, _, _ = _bodies(n_envs=2)
+    try:
+        solver = scene.nedo_solver
+        # Box NedoRigid morphs default to flat shading like Genesis Rigid
+        assert boxes[0].surface.smooth is False
+
+        # Scalar bodies_idx with (M, 3) pos and vel
+        target_pos = torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
+        target_vel = torch.tensor([[0.1, 0.2, 0.3], [0.4, 0.5, 0.6]])
+        solver.set_bodies_pose(pos=target_pos, bodies_idx=0)
+        solver.set_bodies_vel(vel=target_vel, bodies_idx=0)
+        got_pos, _ = solver.get_bodies_pose(bodies_idx=0)
+        got_vel, _ = solver.get_bodies_vel(bodies_idx=0)
+        torch.testing.assert_close(got_pos[:, 0], target_pos, atol=1e-6, rtol=0.0)
+        torch.testing.assert_close(got_vel[:, 0], target_vel, atol=1e-6, rtol=0.0)
+
+        # Non-zerocopy write path (Vulkan / GS_ENABLE_ZEROCOPY=0)
+        monkeypatch.setattr(gs.use_zerocopy, "_is_disabled", True)
+        assert not gs.use_zerocopy
+        alt_pos = torch.tensor([[7.0, 8.0, 9.0], [-1.0, -2.0, -3.0]])
+        alt_vel = torch.tensor([[1.1, 1.2, 1.3], [-0.4, -0.5, -0.6]])
+        solver.set_bodies_pose(pos=alt_pos, bodies_idx=0)
+        solver.set_bodies_vel(vel=alt_vel, bodies_idx=0)
+        got_pos2, _ = solver.get_bodies_pose(bodies_idx=0)
+        got_vel2, _ = solver.get_bodies_vel(bodies_idx=0)
+        torch.testing.assert_close(got_pos2[:, 0], alt_pos, atol=1e-6, rtol=0.0)
+        torch.testing.assert_close(got_vel2[:, 0], alt_vel, atol=1e-6, rtol=0.0)
+
+        # Zero-norm quaternion rejected
+        with pytest.raises(gs.GenesisException, match="zero-norm quaternion"):
+            solver.set_bodies_pose(quat=torch.zeros((2, 1, 4)), bodies_idx=0)
+    finally:
+        sim = scene.sim
+        scene.destroy()
+        # Repeated simulator destroy (e.g. atexit after explicit destroy) must be idempotent
+        sim.destroy()
+    assert solver._stepper is None
+
+    # n_envs=0 rejects envs_idx cleanly on both getters and setters
+    single, _, _, _ = _bodies(n_envs=0)
+    try:
+        with pytest.raises(gs.GenesisException, match="envs_idx"):
+            single.nedo_solver.get_bodies_pose(bodies_idx=0, envs_idx=0)
+        with pytest.raises(gs.GenesisException, match="envs_idx"):
+            single.nedo_solver.set_bodies_pose(pos=[0.0, 0.0, 1.0], bodies_idx=0, envs_idx=0)
+    finally:
+        single.destroy()
+
+
+def test_from_young_and_boolean_particle_idx_rejected():
+    with pytest.raises(gs.GenesisException, match="0 <= nu < 0.5"):
+        NedoElastic.from_young(1.0e4, -0.2)
+    with pytest.raises(gs.GenesisException, match="finite E > 0"):
+        NedoElastic.from_young(float("inf"), 0.3)
+
+    scene, cloth, _, _ = _cloth_and_box(n_envs=0)
+    try:
+        mask = torch.zeros(cloth.n_particles, dtype=torch.bool)
+        with pytest.raises(gs.GenesisException, match="integer indices"):
+            cloth.get_pin_targets(mask)
+    finally:
+        scene.destroy()
+
+
+def test_rigid_contact_pairs_respect_both_directions_of_genesis_masks():
+    scene = _scene()
+    try:
+        scene.add_entity(gs.morphs.Plane(contype=1, conaffinity=1))
+        for contype, conaffinity in ((2, 2), (4, 1), (2, 4)):
+            scene.add_entity(
+                gs.morphs.Box(size=(0.2, 0.2, 0.2), contype=contype, conaffinity=conaffinity), material=NedoRigid()
+            )
+        scene.build()
+        # Plane -> second box, third box -> first box, second box -> third box.
+        np.testing.assert_array_equal(scene.nedo_solver.rigid_model.shape_contact_pairs, [[0, 2], [1, 3], [2, 3]])
+    finally:
+        scene.destroy()
+
+
+def test_small_integer_pin_indices_do_not_wrap_into_another_cloth():
+    scene = _scene()
+    try:
+        first, second = [
+            scene.add_entity(NedoClothGrid(dim_x=19, dim_y=9, cell_x=0.1, cell_y=0.1), material=NedoCloth())
+            for _ in range(2)
+        ]
+        scene.build()
+        before = first.get_pin_targets()
+        target = torch.tensor([[2.0, 3.0, 4.0]])
+        second.set_pin_targets(target, particle_idx=np.array([100], dtype=np.uint8))
+        torch.testing.assert_close(second.get_pin_targets([100]), target)
+        torch.testing.assert_close(first.get_pin_targets(), before)
+    finally:
+        scene.destroy()
