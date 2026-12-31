@@ -15,10 +15,9 @@ from eden.extensions.policies.adapters import (
 from eden.extensions.policies.base import POLICY_REGISTRY, PolicyBase
 from eden.extensions.policies.client import ClientMixin
 from eden.managers.terms.observations.camera import rgb_image
-from eden.options.extensions.policies import RemotePolicyOptions
+from eden.options.extensions.policies import ChunkMode, RemotePolicyOptions
 from eden.options.managers.observations import ObservationGroupOptions
 from eden.terms import ObsTerm
-from eden.utils.common import ConfigurableMixin
 from eden.utils.image import to_uint8_hwc
 
 if TYPE_CHECKING:
@@ -26,7 +25,7 @@ if TYPE_CHECKING:
 
 
 @POLICY_REGISTRY.register()
-class OctoPolicy(ClientMixin, PolicyBase, ConfigurableMixin[RemotePolicyOptions]):
+class OctoPolicy(ClientMixin[RemotePolicyOptions], PolicyBase[RemotePolicyOptions]):
     """
     Octo: A transformer-based robot manipulation policy.
 
@@ -55,7 +54,7 @@ class OctoPolicy(ClientMixin, PolicyBase, ConfigurableMixin[RemotePolicyOptions]
     # The Octo server returns one action per request and expects the task as a URL
     # query parameter on /set_task and a bare POST on /reset (RobotArena server_octo.py;
     # /reset calls model.reset(task), clearing the observation history).
-    chunk_mode: str = "single"
+    chunk_mode: ChunkMode = "single"
     set_task_endpoint: str | None = "/set_task"
     reset_endpoint: str | None = "/reset"
     set_task_as_query: bool = True

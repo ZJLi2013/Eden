@@ -149,8 +149,9 @@ of the asset root, and its files download on first use (see [Assets](../getting-
     [Which frame?](entities.md#which-frame-relativefalse-vs-relativetrue)). The gap is largest for tools and
     long objects whose centre of mass sits far from the mesh origin (2.9 to 14.8 cm on the DexToolBench tools).
 
-Primitives (`BoxOptions`, `SphereOptions`, `CylinderOptions`, `PlaneOptions`) need no asset. A primitive's mass
-comes from its volume and `material.rho` (`RigidMaterialOptions` defaults to `rho=200.0`).
+Primitives (`BoxOptions`, `SphereOptions`, `CylinderOptions`, `CapsuleOptions`, `EllipsoidOptions`, `PlaneOptions`)
+need no asset. A primitive's mass comes from its volume and `material.rho` (`RigidMaterialOptions` defaults to
+`rho=200.0`).
 
 ### Finding an asset
 

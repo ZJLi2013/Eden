@@ -45,7 +45,7 @@ from eden.managers.terms.commands.oracle import UniformT3Command
 from eden.managers.terms.curricula.rewards import StageRewardWeightCurriculum
 from eden.managers.terms.events.state_buffer import ResetFromStateBuffer
 from eden.managers.modifiers.observations.noise import UniformNoise
-from eden.options import ObservationGroupOptions
+from eden.options import CudaGraphOptions, ObservationGroupOptions
 from eden.options.entities import BoxOptions, SphereOptions
 from eden.options.materials import KinematicMaterialOptions, RigidMaterialOptions
 from eden.options.learning.rsl_rl import (
@@ -255,6 +255,7 @@ def _lift_env_options(num_envs: int = 4096) -> EnvOptions:
         max_collision_pairs=30,
         multiplier_collision_broad_phase=12,
         enable_multi_contact=True,
+        cuda_graph_options=CudaGraphOptions(require_cuda=False),
     )
 
 

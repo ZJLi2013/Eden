@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, ClassVar, cast
 
 import torch
 from genesis.utils.geom import inv_quat, inv_transform_by_quat, transform_by_quat, transform_quat_by_quat
@@ -18,6 +18,7 @@ from eden.utils.misc import sanitize_envs_idx
 
 if TYPE_CHECKING:
     from eden.entities.base import Entity
+    from eden.entities.rigid import RigidEntity
 
 
 @dataclass(frozen=True)
@@ -286,7 +287,7 @@ class LiberoFixedStateReset(EventTerm):
             if not runtime.is_root_pose_settable:
                 continue
             prefix = f"entity/{runtime.descriptor.semantic_name}"
-            entity = self.resolve_entity(runtime.descriptor.semantic_name)
+            entity = cast("RigidEntity", self.resolve_entity(runtime.descriptor.semantic_name))
             entity.set_quat(
                 self._arrays[f"{prefix}/root_quat_wxyz_world"][rows],
                 envs_idx=envs_idx,
@@ -428,7 +429,7 @@ class LiberoFixedStateReset(EventTerm):
 
     def _validate_restored_state(self, rows: torch.Tensor, envs_idx: torch.Tensor) -> None:
         for runtime in self._entity_runtimes:
-            entity = self.resolve_entity(runtime.descriptor.semantic_name)
+            entity = cast("RigidEntity", self.resolve_entity(runtime.descriptor.semantic_name))
             self._validate_root_state(
                 entity,
                 f"entity/{runtime.descriptor.semantic_name}",
@@ -526,7 +527,7 @@ class LiberoStoveBurnerVisualization(EventTerm):
         written &= self._shown != is_lit
         self._shown.copy_(torch.where(written, is_lit, self._shown))
 
-        indicator = self.resolve_entity(self.indicator_entity_name)
+        indicator = cast("RigidEntity", self.resolve_entity(self.indicator_entity_name))
         indicator.set_pos(target_pos, envs_idx=written, relative=False)
         indicator.set_quat(burner_quat, envs_idx=written, relative=False)
 

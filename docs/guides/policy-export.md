@@ -1,8 +1,8 @@
 # Exporting a Policy for Your Own Runtime
 
 `eden deploy` runs a checkpoint on a robot, but it needs Eden installed on the robot's computer. To run a trained
-policy on your own stack instead (ROS 2, a Jetson, a C++ controller), export it with `eden export`. The export is a
-graph that any ONNX or TorchScript runtime can load, plus a `policy_spec.json` that describes the observation the
+policy on your own stack instead (ROS 2, a Jetson, a C++ controller), export it with `eden export`. The export is an
+ONNX graph that any ONNX runtime can load, plus a `policy_spec.json` that describes the observation the
 graph expects, how its output becomes joint targets, and the control rate. This page explains the command, the
 graph's inputs and outputs, and every field of the spec.
 
@@ -13,7 +13,6 @@ eden export --task <task> --checkpoint logs/<task>/<run>/model_1500.pt
 ```text
 logs/<task>/<run>/exported/model_1500/
 ├── policy.onnx         # ONNX graph
-├── policy.pt           # TorchScript module
 └── policy_spec.json    # the contract around the graph
 ```
 
@@ -23,15 +22,15 @@ logs/<task>/<run>/exported/model_1500/
 |------|---------|--------------|
 | `--task TASK` | required | The task the checkpoint was trained on. |
 | `--checkpoint PATH` | required | An rsl_rl `model_<iteration>.pt`. |
-| `--format FORMATS` | `onnx,jit` | Comma-separated: `onnx` writes `policy.onnx`, `jit` writes `policy.pt` (TorchScript). |
-| `--out DIR` | `exported/<checkpoint name>/` beside the checkpoint | Where the files go. An earlier export there is replaced, including a graph of a format not exported this time. |
+| `--format FORMATS` | `onnx` | Comma-separated export format(s): `onnx` writes `policy.onnx`. |
+| `--out DIR` | `exported/<checkpoint name>/` beside the checkpoint | Where the files go. An earlier export there is replaced. |
 | `--no_verify` | off | Skip the parity check (below). |
 | `--config`, `--override`, `--cpu` | | As for every task command. |
 
 The ONNX graph needs the `onnx` package, and its parity check needs `onnxruntime`. Install both with the `onnx` extra:
 `pip install 'eden-world[onnx]'`, or `uv sync --inexact --extra onnx --reinstall-package onnxruntime` in a checkout
 (`eden export --help` prints the full command for your install, including the step that repairs an `onnxruntime`
-wheel the GPU extra overwrote). A missing package is reported before anything is built; `--format jit` needs neither.
+wheel the GPU extra overwrote). A missing package is reported before anything is built.
 
 How the env is built:
 
@@ -43,27 +42,26 @@ How the env is built:
 What exports:
 
 - Only **rsl_rl** checkpoints. An rl_games checkpoint is refused; export it with rl_games' own tooling.
-- Only under **rsl-rl-lib 4 or newer**, whose models have export hooks. A 3.x checkpoint loads into a 4.x to 6.x
-  runner, so upgrade rather than export under 3.x.
+- Legacy rsl-rl-lib 3.x MLP checkpoints load automatically into Eden's rsl-rl-lib >= 6.1 runner and export normally.
 
 ## The graph
 
-| | `policy.onnx` | `policy.pt` |
-|---|---|---|
-| input | `obs`, shape `(batch, obs_dim)` | `obs`, shape `(batch, obs_dim)` |
-| output | `actions`, shape `(batch, action_dim)` | the actions |
-| recurrent state | explicit: `h_in` → `h_out` (and `c_in` → `c_out` for an LSTM), shaped `(num_layers, batch, hidden)`; start from zeros and feed each output back as the next input | inside the module, batch 1; call `reset()` at the start of each episode |
+| | `policy.onnx` |
+|---|---|
+| input | `obs`, shape `(batch, obs_dim)` |
+| output | `actions`, shape `(batch, action_dim)` |
+| recurrent state | explicit: `h_in` → `h_out` (and `c_in` → `c_out` for an LSTM), shaped `(num_layers, batch, hidden)`; start from zeros and feed each output back as the next input |
 
 - **`obs` is raw.** It is the actor's observation groups concatenated in the order the spec lists them. The
   observation normalizer is baked into the graph, so do not normalize the input yourself.
 - **`actions` is the raw policy output**, before any action term scales it. The deterministic mean is exported, never
   a sample.
-- **The ONNX batch axis is dynamic.** TorchScript's is dynamic only for a non-recurrent policy.
+- **The batch axis is dynamic.**
 
 ### Parity check
 
 Before writing the spec, the export steps the env for a few control steps with the policy `eden inference` runs, then
-replays those observations through every exported graph, threading the recurrent state, and fails if any action
+replays those observations through the exported ONNX graph, threading the recurrent state, and fails if any action
 disagrees (tolerance `1e-4`, since the graph runs on the CPU and the reference on the env's device). This catches a
 learner whose export hook exports something other than what its model runs. The files are written to a staging
 directory and moved into `--out` only after the check passes, so a failed export leaves `--out` as it was. Keep the
@@ -71,13 +69,12 @@ check on unless you have no `onnxruntime`.
 
 ### Learners with their own graph
 
-The graph comes from the policy model's own `as_onnx()` and `as_jit()` hooks; rsl-rl-lib's `MLPModel` and `RNNModel`
-define them. (Before rsl-rl-lib 5.5.2 the ONNX hook was `as_onnx(verbose)`; the export passes `verbose=False` only to a
-hook that declares it, so a model written against either form exports.) A learner whose deployed policy is more than
-an MLP over the observation defines both hooks on its model, each returning a module that runs the deployed
+The graph comes from the policy model's own `as_onnx()` hook; rsl-rl-lib's `MLPModel` and `RNNModel`
+define it. A learner whose deployed policy is more than
+an MLP over the observation defines `as_onnx()` on its model, returning a module that runs the deployed
 composition on the flat observation, and sets `obs_groups` (the groups it concatenates). For an example see
 `RmaActorModel` in `eden/learning/wrappers/rsl_rl/rma/model.py`, which injects its estimator's prediction. A model
-with neither hook (HIMLoco's `HIMActorCritic`) is refused, and the error names what to define.
+without `as_onnx()` (HIMLoco's `HIMActorCritic`) is refused, and the error names what to define.
 
 ## `policy_spec.json`
 
@@ -88,13 +85,12 @@ it.
 
 ### `model`
 
-The exported files, with the ONNX graph's tensors as it declares them (a dynamic axis appears as `"batch"`):
+The exported ONNX graph with its tensors as it declares them (a dynamic axis appears as `"batch"`):
 
 ```json
 {"onnx": {"file": "policy.onnx",
           "inputs": [{"name": "obs", "shape": ["batch", 25]}],
-          "outputs": [{"name": "actions", "shape": ["batch", 6]}]},
- "jit": {"file": "policy.pt"}}
+          "outputs": [{"name": "actions", "shape": ["batch", 6]}]}}
 ```
 
 ### `observations`

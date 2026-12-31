@@ -12,6 +12,7 @@ def closest_point(
     sign: wp.array(dtype=float),
 ):
     i = wp.tid()
-    q = wp.mesh_query_point_sign_winding_number(mesh, pts[i], max_dist)
+    # Pass Warp's defaults explicitly: warp 1.12's .pyi stub omits the defaults from warp/_src/builtins.py.
+    q = wp.mesh_query_point_sign_winding_number(mesh, pts[i], max_dist, accuracy=2.0, threshold=0.5)
     closest[i] = wp.mesh_eval_position(mesh, q.face, q.u, q.v)
     sign[i] = q.sign

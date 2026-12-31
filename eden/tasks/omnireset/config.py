@@ -35,7 +35,7 @@ from eden.managers.terms.events.domain_rand import (
     RandomizeLinkMassScale,
     RandomizeMassShift,
 )
-from eden.options import EntityOptions, PlaneOptions
+from eden.options import CudaGraphOptions, EntityOptions, PlaneOptions
 from eden.options.learning.rsl_rl import (
     RslRlActorOptions,
     RslRlCriticOptions,
@@ -270,6 +270,7 @@ def _env_options(rig: C.Rig, num_envs: int) -> EnvOptions:
         decimation=C.DECIMATION,
         batch_dofs_info=True,  # per-env gripper gains
         batch_links_info=True,  # per-env masses
+        cuda_graph_options=CudaGraphOptions(require_cuda=False),
     )
 
 

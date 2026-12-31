@@ -588,6 +588,110 @@ def get_asset_path(
     return matched_file_path
 
 
+def inspect_asset_cache(
+    file: str,
+    registry: str | None = "Kashu7100",
+    dataset: str | None = "eden_assets",
+    local_dir: str | None = None,
+) -> dict[str, object]:
+    """Read-only check of whether ``file`` and its local dependencies are cached on disk.
+
+    Never downloads from Hugging Face and never creates directories. When the root file itself
+    is missing locally, its transitive mesh/texture dependencies cannot be parsed offline and
+    are explicitly reported as ``transitive_deps_status="unknown"``.
+    """
+    resolved_dir = resolve_local_dir(local_dir)
+    repo_id = f"{registry}/{dataset}" if registry is not None and dataset is not None else None
+
+    if repo_id is None:
+        exists = os.path.isfile(file)
+        return {
+            "status": "ok" if exists else "missing",
+            "file": file,
+            "repo_id": None,
+            "local_dir": resolved_dir,
+            "expected_path": os.path.abspath(file),
+            "missing_files": [] if exists else [os.path.abspath(file)],
+            "missing_dependencies": [],
+            "transitive_deps_status": "checked" if exists else "unknown",
+        }
+
+    local_dir_abs = os.path.abspath(resolved_dir)
+    file_abs = os.path.abspath(file)
+    if file_abs.startswith(local_dir_abs + os.sep) and not os.path.isdir(file_abs):
+        repo_file = os.path.relpath(file_abs, local_dir_abs)
+        expected_path = os.path.join(resolved_dir, repo_file)
+    elif os.path.isfile(file):
+        expected_path = file_abs
+        repo_file = None
+    elif os.path.isabs(file):
+        return {
+            "status": "missing",
+            "file": file,
+            "repo_id": repo_id,
+            "local_dir": resolved_dir,
+            "expected_path": file,
+            "missing_files": [file],
+            "missing_dependencies": [],
+            "transitive_deps_status": "unknown",
+        }
+    else:
+        repo_file = file
+        expected_path = os.path.join(resolved_dir, repo_file)
+
+    if not os.path.isfile(expected_path):
+        return {
+            "status": "missing",
+            "file": file,
+            "repo_id": repo_id,
+            "local_dir": resolved_dir,
+            "expected_path": expected_path,
+            "missing_files": [expected_path],
+            "missing_dependencies": [],
+            "transitive_deps_status": "unknown",
+        }
+
+    checked: set[str] = {expected_path}
+    layer: list[str] = [expected_path]
+    missing_deps: list[dict[str, object]] = []
+
+    while layer:
+        next_layer: list[str] = []
+        for current_file in layer:
+            dep_paths = _get_asset_dependencies(current_file)
+            if not dep_paths:
+                continue
+            file_dir = os.path.dirname(current_file)
+            file_dir_relative = os.path.relpath(file_dir, resolved_dir)
+            for dep_path in dep_paths:
+                candidates = _resolve_dep(dep_path, file_dir, file_dir_relative, resolved_dir)
+                matched = next((p for _, p in candidates if os.path.exists(p)), None)
+                if matched is not None:
+                    if matched not in checked and os.path.isfile(matched):
+                        checked.add(matched)
+                        next_layer.append(matched)
+                else:
+                    missing_deps.append(
+                        {
+                            "referrer": current_file,
+                            "ref": dep_path,
+                            "expected_paths": [p for _, p in candidates],
+                        }
+                    )
+        layer = next_layer
+
+    return {
+        "status": "missing_dependencies" if missing_deps else "ok",
+        "file": file,
+        "repo_id": repo_id,
+        "local_dir": resolved_dir,
+        "expected_path": expected_path,
+        "missing_files": [],
+        "missing_dependencies": missing_deps,
+        "transitive_deps_status": "checked",
+    }
+
+
 # The HuggingFace dataset repo holding the sample data the in-tree tasks default to, one
 # directory per task. A task's default clip cannot live under ``examples/``: that tree is not
 # packaged, so a checkout-relative default resolves inside ``site-packages/`` on a

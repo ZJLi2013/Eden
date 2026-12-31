@@ -93,3 +93,23 @@ def test_easy_center_is_required_of_options_that_skipped_configure(env):
     """A loaded ``config.json`` or an in-place edit never calls ``configure()``; the build still refuses it."""
     with pytest.raises(ValueError, match="easy_center is required"):
         GoalRangeCurriculum(env=env, options=CurriculumTermOptions(name="goal_range_curriculum"))
+
+
+def test_compute_runs_on_mps_without_float64(mps_goal_env):
+    """Apple Silicon MPS does not support float64; ``GoalRangeCurriculum.compute`` stays in float32 on MPS."""
+    term = GoalRangeCurriculum(
+        env=mps_goal_env,
+        options=CurriculumTermOptions(
+            name="goal_range_curriculum", advance_thresh=0.3, retreat_thresh=0.2, easy_center=(EASY_X, 0.0, 0.66)
+        ),
+    )
+    # Step 1: cube is at the goal (both zeros), episodes have not ended yet -> records reach.
+    mps_goal_env.episode_length_buf[:] = 1
+    term.compute()
+    # Step 2: all episodes end -> EMA rises to 1.0 and level advances by step_up (0.05).
+    mps_goal_env.episode_length_buf[:] = 0
+    state = term.compute()
+    assert state["level"].device.type == "mps"
+    torch.testing.assert_close(state["goal_ema"].cpu(), torch.tensor(1.0))
+    torch.testing.assert_close(state["level"].cpu(), torch.tensor(0.05))
+    assert bool(state["primed"])

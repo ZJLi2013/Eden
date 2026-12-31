@@ -151,6 +151,7 @@ class ClothMesh:
         velocity: Initial velocity [m/s], (3,) or (n, 3).
         tri_ke, tri_ka, tri_kd: Membrane stiffness ``mu`` and ``lambda`` [N/m] and damping.
         edge_ke, edge_kd: Bending stiffness and damping.
+        flat_bending_rest: Use zero rest dihedral angles, including for curved rest panels.
         add_springs: Add a spring per bending stencil pair, as ``add_cloth_mesh(add_springs=True)``.
         spring_ke, spring_kd: Spring stiffness and damping.
         label: Name of the object, for messages.
@@ -172,6 +173,7 @@ class ClothMesh:
     spring_ke: float = 100.0
     spring_kd: float = 0.0
     label: str = "cloth"
+    flat_bending_rest: bool = False
 
     def __post_init__(self) -> None:
         positions = _float_rows(f"{self.label}.positions", self.positions, 3)
@@ -323,7 +325,7 @@ def dihedral_angles(positions: np.ndarray, edges: np.ndarray) -> np.ndarray:
     return angle
 
 
-def bending_edges(triangles: np.ndarray, label: str = "mesh") -> np.ndarray:
+def bending_edges(triangles: np.ndarray, label: str = "mesh", *, contact_only: bool = False) -> np.ndarray:
     """Bending edges ``(o0, o1, v0, v1)`` of a triangle mesh in order of first appearance, as Newton's
     ``MeshAdjacency``: each triangle's local edges are ``(v0, v1 | v2)``, ``(v1, v2 | v0)``, ``(v2, v0 | v1)``; the
     first triangle of an edge gives ``o0, v0, v1``, the second ``o1``; ``o1 = -1`` on a boundary. (e, 4) int64.
@@ -342,7 +344,7 @@ def bending_edges(triangles: np.ndarray, label: str = "mesh") -> np.ndarray:
     entry_edge = remap[inverse]
     order = np.argsort(entry_edge, kind="stable")  # entries of each edge, in entry order
     counts = np.bincount(entry_edge, minlength=len(first))
-    if (counts > 2).any():
+    if not contact_only and (counts > 2).any():
         edge = int(np.nonzero(counts > 2)[0][0])
         entries = order[np.cumsum(counts)[edge] - counts[edge] :][: counts[edge]]
         raise ValueError(
@@ -354,7 +356,9 @@ def bending_edges(triangles: np.ndarray, label: str = "mesh") -> np.ndarray:
     rank = np.arange(len(order)) - np.repeat(np.cumsum(counts) - counts, counts)
     edges = np.full((len(first), 4), -1, dtype=np.int64)
     side0 = order[rank == 0]
-    side1 = order[rank == 1]
+    # A non-manifold contact edge has two endpoints but no unique pair of opposite vertices.
+    # Preserve a single collision edge without inventing a bending hinge.
+    side1 = order[(rank == 1) & (counts[entry_edge[order]] == 2)]
     edges[entry_edge[side0], 0] = entry_opposite[side0]
     edges[entry_edge[side0], 2] = entry_v0[side0]
     edges[entry_edge[side0], 3] = entry_v1[side0]
@@ -632,9 +636,10 @@ def build_model(objects, *, scale_by: ScaleBy = "object") -> NedoModel:
             return area
 
         def add_edges(local_tris: np.ndarray, ke: float, kd: float, *, obj=obj, x=x, offset=offset) -> np.ndarray:
-            local = bending_edges(local_tris, obj.label)
+            local = bending_edges(local_tris, obj.label, contact_only=isinstance(obj, SolidMesh) and ke == kd == 0)
             edge.append(np.where(local >= 0, local + offset, -1))
-            edge_angle.append(dihedral_angles(x, local))
+            flat = isinstance(obj, ClothMesh) and obj.flat_bending_rest
+            edge_angle.append(np.zeros(len(local)) if flat else dihedral_angles(x, local))
             edge_length.append(np.linalg.norm(x[local[:, 3]].astype(np.float64) - x[local[:, 2]], axis=1))
             edge_prop.append(np.tile(np.float32([ke, kd]), (len(local), 1)))
             counts["edge"] += len(local)

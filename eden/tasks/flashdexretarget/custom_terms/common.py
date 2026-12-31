@@ -380,7 +380,7 @@ class HandTermMixin(ConfigurableMixin):
     #: Whether the term queries the object SDF or surface points (loads them at build).
     _geometry_: ClassVar[bool] = False
 
-    def _build_state(self, n_points: int = 128) -> None:
+    def _build_state(self, n_points: int = 128, *, geometry: bool | None = None) -> None:
         self.state = HandObjectState(
             self._env,
             self.hand_model,
@@ -388,7 +388,7 @@ class HandTermMixin(ConfigurableMixin):
             self.objects,
             self.dataset,
             entity_name=self.entity_name,
-            geometry=self._geometry_,
+            geometry=self._geometry_ if geometry is None else geometry,
             n_points=n_points,
         )
 

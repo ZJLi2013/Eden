@@ -90,10 +90,10 @@ eden inference --task reacher --checkpoint <path/to/model_100.pt> --rec
 eden export --task reacher --checkpoint <path/to/model_100.pt>
 ```
 
-This writes the policy as ONNX and TorchScript, plus a `policy_spec.json` that describes its observations, actions
-and control rate, into `exported/<checkpoint name>/` next to the checkpoint. Each exported graph is checked
-against the policy on the environment's observations; the ONNX check needs the `onnx` extra, and `--no_verify`
-skips the checks. [Exporting a policy](../guides/policy-export.md) describes the files.
+This writes the policy as ONNX, plus a `policy_spec.json` that describes its observations, actions
+and control rate, into `exported/<checkpoint name>/` next to the checkpoint. The exported graph is checked
+against the policy on the environment's observations; exporting needs the `onnx` extra, and `--no_verify`
+skips the parity check. [Exporting a policy](../guides/policy-export.md) describes the files.
 
 ## 5. Check it against MuJoCo, then hardware
 

@@ -346,7 +346,7 @@ class TestThresholds:
 
 
 def test_genesis_still_keeps_its_collision_candidates_where_self_contact_reads_them(tmp_path):
-    """``self_contact`` diffs ``Collider._valid_collision_pairs`` across two builds; a rename upstream breaks it here.
+    """``self_contact`` diffs ``Collider._valid_geom_pairs`` across two builds; a rename upstream breaks it here.
 
     Built with the neutral filter, the sloppy arm keeps no candidate between its base and forearm; built without
     it, it does.

@@ -13,7 +13,7 @@ from eden.utils.configs import (
     ObservationManagerOptions,
     TerminationManagerOptions,
 )
-from eden.options import ObservationGroupOptions
+from eden.options import CudaGraphOptions, ObservationGroupOptions
 from eden.options.entities import TerrainOptions
 from eden.terms import DoneTerm
 from eden.managers.terms.observations.locomotion import GridScanDots
@@ -203,6 +203,7 @@ class VelocityTrackingTerrainConfig(VelocityTrackingBaseConfig):
         # restated here or the term raises at build.
         batch_links_info=True,
         enable_multi_contact=False,
+        cuda_graph_options=CudaGraphOptions(require_cuda=False),
     )
 
     observation_options: ObservationManagerOptions = ObservationManagerOptions(

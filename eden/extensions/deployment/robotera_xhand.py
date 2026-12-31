@@ -1,7 +1,7 @@
 """RobotEra XHand real-robot deployment backend."""
 
 from __future__ import annotations
-from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import time
 
@@ -113,7 +113,7 @@ class RoboTeraXHandDeployment(DeploymentBase):
     """
 
     # Firmware PD on gains programmed at connect: a command's kp/kd never reach the hand.
-    sends_command_gains: ClassVar[bool] = False
+    sends_command_gains: bool = False
 
     protocol: Literal["RS485", "EtherCAT"] = "RS485"
     serial_port: str = "/dev/ttyUSB0"
@@ -387,27 +387,6 @@ class RoboTeraXHandDeployment(DeploymentBase):
         if err.error_code != 0:
             raise RuntimeError(f"Failed to set hand ID from {self._active_hand_id} to {new_id}: {err.error_message}")
         self._active_hand_id = new_id
-
-    def _sdk_version(self) -> str:
-        if self._device is None:
-            raise RuntimeError("XHand deployment is not connected.")
-        return self._device.get_sdk_version()
-
-    def _serial_number(self) -> str:
-        if self._device is None:
-            raise RuntimeError("XHand deployment is not connected.")
-        err, serial_number = self._device.get_serial_number(self._active_hand_id)
-        if err.error_code != 0:
-            raise RuntimeError(f"Failed to get serial number: {err.error_message}")
-        return serial_number
-
-    def _hand_type(self) -> str:
-        if self._device is None:
-            raise RuntimeError("XHand deployment is not connected.")
-        err, hand_type = self._device.get_hand_type(self._active_hand_id)
-        if err.error_code != 0:
-            raise RuntimeError(f"Failed to get hand type: {err.error_message}")
-        return hand_type
 
 
 # Both hands (XHand1_L / XHand1_R), alone or as the hand of a composite rig (FrankaXHand, ...).

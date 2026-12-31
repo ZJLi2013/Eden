@@ -259,8 +259,7 @@ class Entity(ConfigurableMixin[EntityOptions]):
 
             # Override morph fixed property if needed (MJCF does not support fixed)
             if not isinstance(temp_entity.morph, gs.morphs.MJCF):
-                if hasattr(temp_entity.morph, "fixed"):
-                    temp_entity.morph.fixed = self._options.is_fixed_base
+                temp_entity.morph.fixed = self._options.is_fixed_base
 
             morphs_heterogeneous.append(temp_entity.morph)
 
@@ -352,23 +351,56 @@ class Entity(ConfigurableMixin[EntityOptions]):
         name = getattr(self, "_name", None)
         subject = f"entity {name!r}" if name is not None else f"a {type(self).__name__}"
         with collapse_repeated_genesis_warnings(subject):
+            use_visual_raycasting = bool(getattr(self.material, "use_visual_raycasting", False))
             material = self._parse_material()
             if isinstance(material, mochi_materials.Base):
                 # Genesis ships no MochiSolver: Eden hosts one (eden.engine.solvers.mochi), installed on the scene's
                 # first Mochi entity, after which the scene's `add_entity` takes Mochi materials.
                 self._env._install_mochi_solver(subject)
-            self._entity: GenesisEntity = self._env.scene.add_entity(
-                self.morph,
-                material=material,
-                surface=self._parse_surface(),
-                visualize_contact=self.visualize_contact,
-                # genesis-world 1.5.0 lets the material decide how an entity is drawn and deprecates `vis_mode`, so
-                # "visual" goes as unset. A debug representation ("collision", "sdf", "particle") stays on the surface,
-                # which Genesis keeps showing in every camera (with a deprecation warning), where its replacement,
-                # `EntityVisOptions(debug=True)`, shows it in the viewer and the debug cameras only.
-                vis_mode=None if self.vis_mode == "visual" else self.vis_mode,
-                name=name,
-            )
+            surface = self._parse_surface()
+            # genesis-world 1.5.0 lets the material decide how an entity is drawn and deprecates `vis_mode`, so
+            # "visual" goes as unset. A debug representation ("collision", "sdf", "particle") stays on the surface,
+            # which Genesis keeps showing in every camera (with a deprecation warning), where its replacement,
+            # `EntityVisOptions(debug=True)`, shows it in the viewer and the debug cameras only.
+            vis_mode = None if self.vis_mode == "visual" else self.vis_mode
+            # Genesis 1.5 moved `use_visual_raycasting` from the material onto the entity spec (`gs.entities.Rigid`,
+            # `gs.entities.Kinematic`, and `MochiRigidSpec`). Route through the matching spec when set so Genesis emits
+            # no deprecation warning while preserving `vis_mode`, `visualize_contact` validation, and Mochi dispatch.
+            if use_visual_raycasting and isinstance(material, mochi_materials.MochiRigid):
+                from eden.engine.solvers.mochi import specs as mochi_specs
+
+                mochi_surface = surface
+                if vis_mode is not None:
+                    mochi_surface = (gs.surfaces.Default() if surface is None else surface).model_copy(
+                        update={"vis_mode": vis_mode}
+                    )
+                spec = mochi_specs.mochi_spec(
+                    self.morph,
+                    material,
+                    surface=mochi_surface,
+                    visualize_contact=self.visualize_contact,
+                    name=name,
+                ).model_copy(update={"use_visual_raycasting": True})
+                self._entity: GenesisEntity = self._env.scene.add_entity(spec=spec)
+            elif use_visual_raycasting and isinstance(material, (gs.materials.Rigid, gs.materials.Kinematic)):
+                spec = gs.entities.get_entity_spec(
+                    self.morph,
+                    material=material,
+                    surface=surface,
+                    visualize_contact=self.visualize_contact,
+                    vis_mode=vis_mode,
+                    name=name,
+                ).model_copy(update={"use_visual_raycasting": True})
+                self._entity = self._env.scene.add_entity(spec=spec)
+            else:
+                self._entity = self._env.scene.add_entity(
+                    self.morph,
+                    material=material,
+                    surface=surface,
+                    visualize_contact=self.visualize_contact,
+                    vis_mode=vis_mode,
+                    name=name,
+                )
 
     def _parse_surface(self) -> Surface | None:
         """Resolve the configured surface to a Genesis surface (after ``gs.init()``).
@@ -491,7 +523,9 @@ class Entity(ConfigurableMixin[EntityOptions]):
         staleness = self._step_output_staleness
         return value if staleness is None else staleness.zero_stale(value, envs_idx)
 
-    def _query_contacts(self, query: Callable[[bool], dict[str, Any]], is_padded: bool) -> dict[str, Any]:
+    def _query_contacts(
+        self, query: Callable[[bool], dict[str, Any]], is_padded: bool, envs_idx: Any = None
+    ) -> dict[str, Any]:
         """Run a contact query, ``query(is_padded)``, in the form ``is_padded`` asks for or the env requires.
 
         The padded form (every contact slot of each env, ``valid_mask`` marking the live ones) is taken when
@@ -512,7 +546,7 @@ class Entity(ConfigurableMixin[EntityOptions]):
             contacts = query(padded)
         staleness = self._step_output_staleness
         if staleness is not None:
-            contacts = staleness.drop_stale_contacts(contacts)
+            contacts = staleness.drop_stale_contacts(contacts, envs_idx)
         elif not padded:
             return contacts
         valid = contacts["valid_mask"]

@@ -13,49 +13,46 @@ Genesis change; see :mod:`eden.engine.sensors.audio`.
 Deviations from upstream: ``enable_occlusion`` is dropped (upstream declares it and never reads it);
 ``attenuation`` is a ``Literal`` rather than a free ``str`` whose typos fell back to ``inverse``; the sample
 history lives on the context, not the microphone; and the link attachment goes through Genesis'
-``KinematicSensorMixin``, so ``pos_offset`` is link-local and ``set_pos_offset`` works as on any other sensor.
+``LinkPoseSensorMixin`` / ``KinematicSensorArrayMixin``, so ``pos_offset`` is link-local and ``set_pos_offset`` works as on any other sensor.
 
 Limitation: free-field propagation only — no occlusion, no reflections, no room response. A microphone behind a
 wall hears the source as if the wall were not there.
 """
 
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
+from typing import Literal
 
 import genesis as gs
 import torch
 from genesis.engine.render_context import Points, Shape
 from genesis.engine.sensors.base_sensor import (
-    KinematicSensorMetadataMixin,
-    KinematicSensorMixin,
+    FieldSpec,
+    KinematicSensorArrayMixin,
+    LinkPoseSensorMixin,
     SimpleSensor,
-    SimpleSensorMetadata,
+    SimpleSensorArray,
 )
 from genesis.engine.state_change import StateChange
 from genesis.options.sensors.options import KinematicSensorOptionsMixin, SimpleSensorOptions
 from genesis.typing import PositiveFloat, PositiveInt
 from genesis.utils.geom import transform_by_quat
-from genesis.utils.misc import concat_with_tensor, make_tensor_field
+from genesis.utils.misc import indices_to_mask, qd_to_torch
 from pydantic import StrictBool
 
 from eden.engine._surface import require_members
 from eden.engine.sensors.audio import AudioContext
 
-if TYPE_CHECKING:
-    from genesis.engine.sensors.sensor_manager import SensorManager
-
 require_members(
     __name__,
     {
-        SimpleSensor: (
+        SimpleSensorArray: (
             "_update_raw_data",
-            "_get_return_format",
-            "_get_cache_dtype",
+            "_get_field_specs",
             "reset",
             "build",
             "_update_markers",
         ),
-        KinematicSensorMixin: ("_register_link", "set_pos_offset"),
+        LinkPoseSensorMixin: ("set_pos_offset",),
+        KinematicSensorArrayMixin: ("build",),
     },
 )
 
@@ -67,12 +64,12 @@ class SpatialAudio(KinematicSensorOptionsMixin["SpatialAudioSensor"], SimpleSens
     environment. Sources are summed with ``ref_distance``-referenced distance attenuation and delayed
     by ``distance / speed_of_sound`` through a fractional delay line.
 
+    The microphone rides the link it is attached to (``attach_entity_name`` / ``attach_link_name`` on the enclosing
+    eden ``SensorOptions``, or ``link.add_sensor(SpatialAudio(...))`` in Genesis), and stays fixed in the world at
+    ``pos_offset`` when added as a static sensor.
+
     Parameters
     ----------
-    entity_idx : int
-        Global entity index the microphone rides. ``-1`` pins it in the world at ``pos_offset``.
-    link_idx_local : int
-        Local link index on that entity.
     pos_offset : array-like[float, float, float]
         Microphone position: in the link's frame when attached, world when static.
     euler_offset : array-like[float, float, float]
@@ -118,115 +115,52 @@ class SpatialAudio(KinematicSensorOptionsMixin["SpatialAudioSensor"], SimpleSens
     max_delay: PositiveFloat = 0.03
 
 
-@dataclass
-class SpatialAudioSensorMetadata(KinematicSensorMetadataMixin, SimpleSensorMetadata):
-    """Per-class state of every :class:`SpatialAudioSensor`, batched so one pass renders them all.
+class SpatialAudioSensorArray(KinematicSensorArrayMixin, SimpleSensorArray[SpatialAudio, torch.Tensor]):
+    """Array of all :class:`SpatialAudioSensor` instances, batched so one pass renders them all."""
 
-    The listener parameters are grown one column per sensor at build, alongside the link buckets and offsets of
-    ``KinematicSensorMetadataMixin``. ``prev_dist`` also depends on the source count, which is only final once
-    every source has registered, so it is allocated on the first render instead. The sample history itself is
-    not here: it belongs to :class:`~eden.engine.sensors.audio.AudioContext`, which advances it every
-    simulation step whether or not a microphone renders.
-    """
+    def build(self, n_envs: int) -> None:
+        super().build(n_envs)
+        self._context: AudioContext = self._manager.get_context(AudioContext)
+        # A microphone alone in the scene is valid (it renders silence), so activate rather than register.
+        self._context.activate()
 
-    # Per-listener parameters, shape (n_listeners,).
-    speed_of_sound: torch.Tensor = make_tensor_field((0,))
-    ref_distance: torch.Tensor = make_tensor_field((0,))
-    inverse_square: torch.Tensor = make_tensor_field((0,), dtype_factory=lambda: torch.bool)
-    doppler: torch.Tensor = make_tensor_field((0,), dtype_factory=lambda: torch.bool)
+        K = self._sensors[0].options.audio_substeps
+        for sensor in self._sensors:
+            self._context.require_audio_substeps(sensor.options.audio_substeps, type(sensor.options).__name__)
+            dt_sub = self._sim.dt / sensor.options.audio_substeps
+            delay_samples = int(sensor.options.max_delay / dt_sub) + 2
+            self._context.require_history(sensor.options.audio_substeps + delay_samples)
 
-    # Position of each sample within a block, shape (1, 1, 1, K): its ramp fraction and its age in samples.
-    ramp: torch.Tensor = make_tensor_field((0,))
-    age: torch.Tensor = make_tensor_field((0,))
+        self._speed_of_sound = torch.tensor(
+            [s.options.speed_of_sound for s in self._sensors], dtype=gs.tc_float, device=gs.device
+        )
+        self._ref_distance = torch.tensor(
+            [s.options.ref_distance for s in self._sensors], dtype=gs.tc_float, device=gs.device
+        )
+        self._inverse_square = torch.tensor(
+            [s.options.attenuation == "inverse_square" for s in self._sensors], dtype=torch.bool, device=gs.device
+        )
+        self._doppler = torch.tensor(
+            [s.options.enable_doppler for s in self._sensors], dtype=torch.bool, device=gs.device
+        )
+        self._ramp = (torch.arange(1, K + 1, device=gs.device, dtype=gs.tc_float) / K).view(1, 1, 1, K)
+        self._age = torch.arange(K - 1, -1, -1, device=gs.device, dtype=gs.tc_float).view(1, 1, 1, K)
+        self._prev_dist = torch.zeros((0, 0, 0), dtype=gs.tc_float, device=gs.device)
+        self._last_render: int = 0
 
-    prev_dist: torch.Tensor = make_tensor_field((0, 0, 0))  # (B, n_listeners, n_src) last render's distances
-    last_render: int = 0  # AudioContext.n_updates at the last render
+    def _get_field_specs(self, sensor: "SpatialAudioSensor") -> FieldSpec:
+        return FieldSpec((sensor.options.audio_substeps,), dtype=gs.tc_float)
 
+    def reset(self, envs_idx=None) -> None:
+        """Clear the Doppler history so a reset environment renders no spurious pitch sweep."""
+        super().reset(envs_idx)
+        if self._prev_dist.numel() > 0:
+            self._prev_dist[indices_to_mask(envs_idx)] = 0.0
 
-class SpatialAudioSensor(KinematicSensorMixin, SimpleSensor[SpatialAudio, AudioContext, SpatialAudioSensorMetadata]):
-    """Renders :class:`~eden.engine.sensors.audio.AudioContext` into one microphone signal per listener.
-
-    For each (listener, source) pair the current distance gives an attenuation and a delay in samples;
-    the delay indexes the per-source sample history with linear interpolation between the two
-    straddling samples, and the results are summed over sources. Interpolating the delay across the
-    block from its value one simulation step ago to its current one is what produces Doppler: a shrinking
-    delay reads the history faster than real time, raising the pitch.
-    """
-
-    def __init__(
-        self,
-        options: SpatialAudio,
-        idx: int,
-        shared_context: AudioContext,
-        shared_metadata: SpatialAudioSensorMetadata,
-        manager: "SensorManager",
-    ):
-        super().__init__(options, idx, shared_context, shared_metadata, manager)
-
-    def build(self):
-        """Claim the scene's sample rate and append this listener's column."""
-        super().build()
-
-        sm = self._shared_metadata
-        context = self._shared_context
-        # A microphone alone in the scene is valid (it renders silence), so activate rather than
-        # register: activation is what a *consumer* of the registry declares.
-        context.activate()
-        context.require_audio_substeps(self._options.audio_substeps, type(self._options).__name__)
-
-        sm.speed_of_sound = concat_with_tensor(sm.speed_of_sound, self._options.speed_of_sound)
-        sm.ref_distance = concat_with_tensor(sm.ref_distance, self._options.ref_distance)
-        sm.inverse_square = concat_with_tensor(sm.inverse_square, self._options.attenuation == "inverse_square")
-        sm.doppler = concat_with_tensor(sm.doppler, self._options.enable_doppler)
-
-        K = self._options.audio_substeps
-        if sm.ramp.numel() == 0:
-            sm.ramp = (torch.arange(1, K + 1, device=gs.device, dtype=gs.tc_float) / K).view(1, 1, 1, K)
-            sm.age = torch.arange(K - 1, -1, -1, device=gs.device, dtype=gs.tc_float).view(1, 1, 1, K)
-
-        # The delay line must span this listener's longest delay plus the block it renders.
-        dt_sub = self._manager.sim.dt / K
-        delay_samples = int(self._options.max_delay / dt_sub) + 2
-        context.require_history(K + delay_samples)
-
-    def _get_return_format(self) -> tuple[int, ...]:
-        return (self._options.audio_substeps,)
-
-    @classmethod
-    def _get_cache_dtype(cls) -> torch.dtype:
-        return gs.tc_float
-
-    @classmethod
-    def reset(cls, shared_metadata: SpatialAudioSensorMetadata, shared_ground_truth_cache: torch.Tensor, envs_idx):
-        """Clear the Doppler history so a reset environment renders no spurious pitch sweep.
-
-        Parameters
-        ----------
-        shared_metadata : SpatialAudioSensorMetadata
-            Per-class state to clear.
-        shared_ground_truth_cache : torch.Tensor
-            The class's ground-truth cache slice, handled by the base implementation.
-        envs_idx : array-like | None
-            Environments being reset.
-        """
-        super().reset(shared_metadata, shared_ground_truth_cache, envs_idx)
-        if shared_metadata.prev_dist.numel() > 0:
-            shared_metadata.prev_dist[envs_idx] = 0.0
-
-    @classmethod
-    def _listener_positions(cls, shared_metadata: SpatialAudioSensorMetadata) -> torch.Tensor:
-        """``(B, n_listeners, 3)`` world position of every microphone.
-
-        An attached microphone rides its link with ``pos_offset`` rotated into the link's frame; a static one sits
-        at ``pos_offset``. One bulk pose read per solver, over the listeners' links only.
-
-        Parameters
-        ----------
-        shared_metadata : SpatialAudioSensorMetadata
-            Per-class state holding the offsets and the per-solver link buckets.
-        """
-        pos = shared_metadata.offsets_pos.clone()
-        for group in shared_metadata.solver_groups:
+    def _listener_positions(self) -> torch.Tensor:
+        """``(B, n_listeners, 3)`` world position of every microphone."""
+        pos = qd_to_torch(self.attachment_info.offsets_pos, transpose=True).clone()
+        for group in self.solver_groups:
             links_pos = group.solver.get_links_pos(links_idx=group.links_idx)
             links_quat = group.solver.get_links_quat(links_idx=group.links_idx)
             if group.solver.n_envs == 0:
@@ -235,56 +169,36 @@ class SpatialAudioSensor(KinematicSensorMixin, SimpleSensor[SpatialAudio, AudioC
             pos[:, cols] = links_pos + transform_by_quat(pos[:, cols], links_quat)
         return pos
 
-    @classmethod
-    def _update_raw_data(
-        cls, shared_context: AudioContext, shared_metadata: SpatialAudioSensorMetadata, raw_data_T: torch.Tensor
-    ):
-        """Render every registered source into every listener's block for this step.
+    def _update_raw_data(self, raw_data: torch.Tensor) -> None:
+        """Render every registered source into every listener's block for this step."""
+        n_blocks = self._context.blocks_since(self._last_render, SpatialAudio.__name__)
+        self._last_render = self._context.n_updates
 
-        Parameters
-        ----------
-        shared_context : AudioContext
-            The source registry. Already refreshed for this step by ``SensorManager.step``.
-        shared_metadata : SpatialAudioSensorMetadata
-            Per-class listener parameters and propagation state.
-        raw_data_T : torch.Tensor
-            Transposed write target, ``(n_listeners * audio_substeps, B)``.
-        """
-        sm = shared_metadata
-        n_blocks = shared_context.blocks_since(sm.last_render, SpatialAudio.__name__)
-        sm.last_render = shared_context.n_updates
-
-        src_hist = shared_context.src_hist
+        src_hist = self._context.src_hist
         # Nothing radiating (no sources registered, or none with emission points): the mic is silent.
         if src_hist.numel() == 0:
-            raw_data_T[:] = 0.0
+            raw_data.zero_()
             return
-        K = shared_context.audio_substeps
+        K = self._context.audio_substeps
         B, n_src, H = src_hist.shape
-        n_listeners = sm.n_sensors
+        n_listeners = self.n_sensors
 
         # The source count is only final once every source has registered, so the Doppler history is
         # sized on first use rather than at build.
-        if sm.prev_dist.shape != (B, n_listeners, n_src):
-            sm.prev_dist = torch.zeros((B, n_listeners, n_src), dtype=gs.tc_float, device=gs.device)
+        if self._prev_dist.shape != (B, n_listeners, n_src):
+            self._prev_dist = torch.zeros((B, n_listeners, n_src), dtype=gs.tc_float, device=gs.device)
 
-        listener_pos = cls._listener_positions(sm)  # (B, nL, 3)
-        src_pos = shared_context.source_positions()  # (B, n_src, 3)
+        listener_pos = self._listener_positions()  # (B, nL, 3)
+        src_pos = self._context.source_positions()  # (B, n_src, 3)
         r = (listener_pos[:, :, None, :] - src_pos[:, None, :, :]).norm(dim=-1)  # (B, nL, n_src)
 
-        # Doppler ramps delay and gain across the block, from the distance one simulation step ago to the
-        # current one. The last render may be several steps back (Eden renders once per control step by
-        # default), so that distance is interpolated rather than taken from the last render as is — ramping a
-        # whole control step's travel across one block would exaggerate the pitch shift by the decimation.
-        # On the first render after a reset (prev_dist == 0) or with Doppler off, hold the current value so the
-        # block carries no spurious sweep.
-        hold = (sm.prev_dist <= 0) | ~sm.doppler.view(1, -1, 1)
-        r_start = torch.where(hold, r, r - (r - sm.prev_dist) / max(n_blocks, 1))
-        sm.prev_dist.copy_(r)
+        hold = (self._prev_dist <= 0) | ~self._doppler.view(1, -1, 1)
+        r_start = torch.where(hold, r, r - (r - self._prev_dist) / max(n_blocks, 1))
+        self._prev_dist.copy_(r)
 
-        ref = sm.ref_distance.view(1, -1, 1)
-        inverse_square = sm.inverse_square.view(1, -1, 1)
-        samples_per_meter = 1.0 / (sm.speed_of_sound.view(1, -1, 1) * (shared_context._sim.dt / K))
+        ref = self._ref_distance.view(1, -1, 1)
+        inverse_square = self._inverse_square.view(1, -1, 1)
+        samples_per_meter = 1.0 / (self._speed_of_sound.view(1, -1, 1) * (self._sim.dt / K))
         # The oldest sample a block may read is its own oldest plus the delay, which must stay inside the ring.
         max_delay = float(H - K - 1)
 
@@ -294,50 +208,55 @@ class SpatialAudioSensor(KinematicSensorMixin, SimpleSensor[SpatialAudio, AudioC
 
         gain_start, delay_start = gain_and_delay(r_start)
         gain_end, delay_end = gain_and_delay(r)
-        delay_k = torch.lerp(delay_start[..., None], delay_end[..., None], sm.ramp)  # (B, nL, n_src, K)
-        gain_k = torch.lerp(gain_start[..., None], gain_end[..., None], sm.ramp)
+        delay_k = torch.lerp(delay_start[..., None], delay_end[..., None], self._ramp)  # (B, nL, n_src, K)
+        gain_k = torch.lerp(gain_start[..., None], gain_end[..., None], self._ramp)
 
         # Fractional age of what block sample k hears, mapped onto the ring with linear interpolation.
-        age_k = sm.age + delay_k
+        age_k = self._age + delay_k
         age_floor = age_k.floor()
         frac = age_k - age_floor
-        newer = (shared_context.hist_newest - age_floor.long()) % H
+        newer = (self._context.hist_newest - age_floor.long()) % H
         hist = src_hist[:, None, :, :].expand(B, n_listeners, n_src, H)  # broadcast over listeners
         sample = torch.lerp(hist.gather(3, newer), hist.gather(3, (newer - 1) % H), frac)
 
         out = (gain_k * sample).sum(dim=2)  # (B, nL, K)
-        raw_data_T[:] = out.permute(1, 2, 0).reshape(n_listeners * K, B)
+        raw_data.copy_(out)
 
-    def _update_markers(self, markers: tuple[Shape, ...], envs_idx: torch.Tensor | None) -> tuple[Points]:
-        """A sphere at the microphone whose radius grows with the loudness of the last block.
-
-        One radius serves every environment, so it follows the loudest of ``envs_idx``; the marker is remade at each
-        call for it, since a ``Points`` marker's radius is fixed.
-
-        Parameters
-        ----------
-        markers : tuple[Shape, ...]
-            The marker the last call returned, none at the first call.
-        envs_idx : torch.Tensor | None
-            The environments to write, ``None`` in a scene without parallel environments.
-        """
-        amp = float(self.read(envs_idx).abs().max())
-        pos = (
-            markers[0].pos
-            if markers
-            else torch.zeros((self._manager.n_envs_, 1, 3), dtype=gs.tc_float, device=gs.device)
-        )
-        # The positions hold a row in a scene without parallel environments too
+    def _update_markers(self, markers: tuple[Shape, ...], envs_idx: torch.Tensor | None) -> tuple[Points, ...]:
+        """A sphere at each debug microphone whose radius grows with the loudness of the last block."""
+        debug_idx = self._debug_sensors_idx
         rows = 0 if envs_idx is None else envs_idx
-        pos[envs_idx] = self._listener_positions(self._shared_metadata)[rows, self._idx][..., None, :]
-        # An attached microphone moves with its link, a static one with nothing
-        invalidated_by = {group.solver: (StateChange.GEOMETRY,) for group in self._shared_metadata.solver_groups}
-        return (
-            Points(
-                pos,
-                0.02 + min(amp, 1.0) * 0.05,
-                (0.2, 0.6, 1.0, 0.6),
-                is_active=torch.ones(pos.shape[:-1], dtype=gs.tc_bool, device=gs.device),
-                invalidated_by={**invalidated_by, self: (StateChange.MODEL,)},
-            ),
-        )
+        env_sel = slice(None) if envs_idx is None else envs_idx
+        listener_pos = self._listener_positions()
+        invalidated_by = {group.solver: (StateChange.GEOMETRY,) for group in self.solver_groups}
+        out: list[Points] = []
+        for k, i_s in enumerate(debug_idx):
+            sensor = self._sensors[i_s]
+            amp = float(sensor.read(envs_idx).abs().max())
+            pos = (
+                markers[k].pos
+                if k < len(markers)
+                else torch.zeros((self.n_envs_, 1, 3), dtype=gs.tc_float, device=gs.device)
+            )
+            pos[env_sel] = listener_pos[rows, i_s][..., None, :]
+            out.append(
+                Points(
+                    pos,
+                    0.02 + min(amp, 1.0) * 0.05,
+                    (0.2, 0.6, 1.0, 0.6),
+                    is_active=torch.ones(pos.shape[:-1], dtype=gs.tc_bool, device=gs.device),
+                    invalidated_by={**invalidated_by, self: (StateChange.MODEL,)},
+                )
+            )
+        return tuple(out)
+
+
+class SpatialAudioSensor(LinkPoseSensorMixin, SimpleSensor[SpatialAudio, SpatialAudioSensorArray]):
+    """Renders :class:`~eden.engine.sensors.audio.AudioContext` into one microphone signal per listener.
+
+    For each (listener, source) pair the current distance gives an attenuation and a delay in samples;
+    the delay indexes the per-source sample history with linear interpolation between the two
+    straddling samples, and the results are summed over sources. Interpolating the delay across the
+    block from its value one simulation step ago to its current one is what produces Doppler: a shrinking
+    delay reads the history faster than real time, raising the pitch.
+    """

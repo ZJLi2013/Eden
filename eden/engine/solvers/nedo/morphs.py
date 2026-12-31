@@ -10,10 +10,8 @@ Each helper returns the :class:`~eden.engine.solvers.nedo.model.ClothMesh` or
   mass 0 but still active, zero-stiffness surface triangles in the order of Newton's open-face dictionary.
 - :func:`soft_mesh` is ``add_soft_mesh``: masses lumped as ``density * volume / 4`` per incident tet.
 
-Placement is computed in float32 with the arithmetic of Warp's ``quat_rotate`` and ``quat_to_matrix``, so the
-positions equal Newton's to the bit; the rest shapes that :func:`~eden.engine.solvers.nedo.model.build_model`
-derives from them then match Newton's builder. Quaternions are ``(w, x, y, z)``, as everywhere in Eden (Newton and
-Warp store ``(x, y, z, w)``).
+Placement is computed in float32 using :func:`~eden.utils.geom.transform_by_quat` and
+:func:`~eden.utils.geom.quat_to_R`. Quaternions are ``(w, x, y, z)``, as everywhere in Eden.
 """
 
 from collections.abc import Sequence
@@ -21,6 +19,7 @@ from collections.abc import Sequence
 import numpy as np
 
 from eden.engine.solvers.nedo.model import ClothMesh, SolidMesh
+from eden.utils.geom import quat_to_R, transform_by_quat
 
 Vec3 = Sequence[float] | np.ndarray
 
@@ -45,34 +44,15 @@ def _vec3(name: str, value: Vec3) -> np.ndarray:
     return v
 
 
-def quat_rotate(quat: np.ndarray, points: np.ndarray) -> np.ndarray:
-    """Rotate float32 ``points`` (n, 3) by the float32 quaternion ``(w, x, y, z)`` with Warp's float32 formula."""
-    w, qx, qy, qz = (np.float32(c) for c in quat)
-    x = np.asarray(points, dtype=np.float32)
-    two, one = np.float32(2.0), np.float32(1.0)
-    c = two * w * w - one
-    d = two * (qx * x[:, 0] + qy * x[:, 1] + qz * x[:, 2])
-    out = np.empty_like(x)
-    out[:, 0] = x[:, 0] * c + qx * d + (qy * x[:, 2] - qz * x[:, 1]) * w * two
-    out[:, 1] = x[:, 1] * c + qy * d + (qz * x[:, 0] - qx * x[:, 2]) * w * two
-    out[:, 2] = x[:, 2] * c + qz * d + (qx * x[:, 1] - qy * x[:, 0]) * w * two
-    return out
-
-
-def rotation_matrix(quat: np.ndarray) -> np.ndarray:
-    """Float32 rotation matrix of ``(w, x, y, z)``: Warp's ``quat_to_matrix``, whose columns are the rotated axes."""
-    return quat_rotate(quat, np.eye(3, dtype=np.float32)).T.copy()
-
-
 def _place_cloth(vertices: np.ndarray, pos: np.ndarray, quat: np.ndarray, scale: float) -> np.ndarray:
     """``add_cloth_mesh``'s placement: ``vertices * scale @ R^T + pos`` in float32."""
     local = np.asarray(vertices, dtype=np.float32) * np.float32(scale)
-    return (np.dot(local, rotation_matrix(quat).T) + pos).astype(np.float32)
+    return (np.dot(local, quat_to_R(quat).T) + pos).astype(np.float32)
 
 
 def _place_solid(vertices: np.ndarray, pos: np.ndarray, quat: np.ndarray) -> np.ndarray:
-    """``add_soft_grid``'s placement: ``quat_rotate(rot, v) + pos`` in float32."""
-    return quat_rotate(quat, vertices) + pos
+    """``add_soft_grid``'s placement: ``transform_by_quat(v, rot) + pos`` in float32."""
+    return (transform_by_quat(np.asarray(vertices, dtype=np.float32), quat) + pos).astype(np.float32)
 
 
 def cloth_grid(

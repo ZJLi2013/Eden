@@ -20,6 +20,7 @@ import torch
 from eden.utils.torch import (
     compile_model,
     device_constant,
+    load_torchscript_archive_state_dict,
     numpy_to_tensor,
     read_checkpoint_index,
     to_numpy,
@@ -188,3 +189,132 @@ def test_to_numpy_unbatched_drops_only_a_unit_batch_axis():
     np.testing.assert_array_equal(to_numpy_unbatched(torch.tensor([1.0, 2.0])), [1.0, 2.0])
     with pytest.raises(ValueError, match="leading axis 1"):
         to_numpy_unbatched(torch.zeros(2, 3))
+
+
+def _write_synthetic_torchscript_archive(path, tensors: dict[str, torch.Tensor], *, byteorder: str = "little"):
+    """Write a minimal TorchScript-format zip archive (``data.pkl`` + ``data/<idx>``) without ``torch.jit``."""
+    import collections
+    import io
+    import pickle
+    import sys
+    import types
+    import zipfile
+
+    dtype_to_storage = {
+        torch.float32: "FloatStorage",
+        torch.float64: "DoubleStorage",
+        torch.int64: "LongStorage",
+    }
+
+    class _FakeStub:
+        def __init__(self, state):
+            self._state = state
+
+        def __reduce__(self):
+            return (self.__class__, (), self._state)
+
+    _FakeStub.__module__ = "__torch__"
+    _FakeStub.__qualname__ = "Module"
+    _FakeStub.__name__ = "Module"
+
+    # Build a nested stub tree from dotted keys.
+    tree: dict = {}
+    for dotted, tensor in tensors.items():
+        node = tree
+        parts = dotted.split(".")
+        for part in parts[:-1]:
+            node = node.setdefault(part, {})
+        node[parts[-1]] = tensor.contiguous()
+
+    def _wrap(node):
+        if isinstance(node, dict):
+            return _FakeStub(({k: _wrap(v) for k, v in node.items()},))
+        return node
+
+    storage_blobs: dict[str, bytes] = {}
+
+    class _TensorPickler(pickle.Pickler):
+        def persistent_id(self, obj):
+            if isinstance(obj, tuple) and len(obj) == 2 and obj[0] == "__storage__":
+                return obj[1]
+            return None
+
+    def _replace_tensors(obj):
+        if isinstance(obj, _FakeStub):
+            return _FakeStub(tuple(_replace_tensors(x) for x in obj._state))
+        if isinstance(obj, dict):
+            return {k: _replace_tensors(v) for k, v in obj.items()}
+        if isinstance(obj, torch.Tensor):
+            key = str(len(storage_blobs))
+            storage_blobs[key] = obj.numpy().tobytes()
+
+            class _Rebuild:
+                def __reduce__(self):
+                    storage_cls = getattr(torch, dtype_to_storage[obj.dtype])
+                    pid = ("storage", storage_cls, key, "cpu", obj.numel())
+                    return (
+                        torch._utils._rebuild_tensor_v2,
+                        (
+                            ("__storage__", pid),
+                            0,
+                            tuple(obj.shape),
+                            tuple(obj.stride()),
+                            False,
+                            collections.OrderedDict(),
+                        ),
+                    )
+
+            return _Rebuild()
+        return obj
+
+    fake_mod = types.ModuleType("__torch__")
+    fake_mod.Module = _FakeStub  # type: ignore[attr-defined]
+    buf = io.BytesIO()
+    sys.modules["__torch__"] = fake_mod
+    try:
+        _TensorPickler(buf, protocol=2).dump(_replace_tensors(_wrap(tree)))
+    finally:
+        sys.modules.pop("__torch__", None)
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr("archive/version", "3\n")
+        zf.writestr("archive/byteorder", byteorder)
+        zf.writestr("archive/data.pkl", buf.getvalue())
+        for key, raw in storage_blobs.items():
+            zf.writestr(f"archive/data/{key}", raw)
+
+
+def test_load_torchscript_archive_state_dict_reads_nested_tensors_without_torch_jit(tmp_path):
+    expected = {
+        "encoder.0.weight": torch.arange(6, dtype=torch.float32).reshape(2, 3),
+        "encoder.0.bias": torch.tensor([0.5, -0.25], dtype=torch.float32),
+        "normalizer._count": torch.tensor([42], dtype=torch.int64),
+    }
+    archive = tmp_path / "model_jit.pt"
+    _write_synthetic_torchscript_archive(archive, expected)
+
+    loaded = load_torchscript_archive_state_dict(archive, map_location="cpu")
+    assert set(loaded) == set(expected)
+    for key, ref in expected.items():
+        assert torch.equal(loaded[key], ref)
+
+
+def test_load_torchscript_archive_state_dict_rejects_bad_archives_and_disallowed_globals(tmp_path):
+    import pickle
+    import zipfile
+
+    bad_endian = tmp_path / "big_endian.pt"
+    _write_synthetic_torchscript_archive(bad_endian, {"w": torch.zeros(2)}, byteorder="big")
+    with pytest.raises(ValueError, match="unsupported byteorder 'big'"):
+        load_torchscript_archive_state_dict(bad_endian)
+
+    missing_data = tmp_path / "no_data.pt"
+    with zipfile.ZipFile(missing_data, "w") as zf:
+        zf.writestr("archive/version", "3\n")
+    with pytest.raises(ValueError, match="missing 'archive/data.pkl'"):
+        load_torchscript_archive_state_dict(missing_data)
+
+    evil = tmp_path / "evil.pt"
+    with zipfile.ZipFile(evil, "w") as zf:
+        zf.writestr("archive/data.pkl", pickle.dumps(eval, protocol=2))
+    with pytest.raises(pickle.UnpicklingError, match="Disallowed global"):
+        load_torchscript_archive_state_dict(evil)

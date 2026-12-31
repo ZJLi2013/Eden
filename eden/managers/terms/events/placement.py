@@ -23,7 +23,6 @@ if TYPE_CHECKING:
     from eden.options.managers.events import EventTermOptions
 
 
-@torch.jit.script
 def _fused_gaussian_kernel(
     x: torch.Tensor,
     y: torch.Tensor,
@@ -188,9 +187,10 @@ def constant_xy_sampler(
     **kwargs
         additional keyword arguments, ignored by this sampler.
 
-    NOTE: This sampler aligns z-level to the support surface but *no guarantee* on the given pos_xy is on the surface.
-    NOTE: This sampler does *not* check collisions.
-          It is a user's responsibility to ensure the specified pos_xy is free from collision.
+    Notes
+    -----
+    This sampler aligns the z-level to the support surface but does *not* guarantee that the given ``pos_xy``
+    lies on the surface or is free from collision. It is the caller's responsibility to ensure ``pos_xy`` is valid.
     """
     del asset_AABB  # unused
     d = _support_surface(support_data, support_idx)
@@ -256,9 +256,11 @@ def range_xy_sampler(
     **kwargs
         additional keyword arguments, ignored by this sampler.
 
-    NOTE: This sampler aligns z-level to the support surface but *no guarantee* on the given pos_xy is on the surface.
-    NOTE: This sampler does *not* check collisions.
-          It is a user's responsibility to ensure the specified pos_xy is free from collision.
+    Notes
+    -----
+    This sampler aligns the z-level to the support surface but does *not* guarantee that the sampled ``(x, y)``
+    from ``range_x`` / ``range_y`` lies on the surface or is free from collision. It is the caller's responsibility
+    to choose collision-free ranges.
     """
     del asset_AABB  # unused
     d = _support_surface(support_data, support_idx)

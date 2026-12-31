@@ -8,8 +8,7 @@ optional_deps: []
 run: uv run python examples/recipes/mochi/cloth_arm.py -v
 ---
 
-Eden port of the Genesis fork's ``examples/mochi/cloth_arm.py``, the ``cloth_arm`` acceptance scene of the
-fork's ``tests/mochi/benchmark`` (its reinforcement-learning-shaped scene) run as a standalone demo. The hand
+Eden port of the ``cloth_arm`` reinforcement-learning-shaped deformable scene run as a standalone demo. The hand
 starts about 0.30 m above the cloth and is driven down to about 0.13 m by PD joint control while the
 fingertips press with 1 N each, wrinkling the sheet against the ground. The articulated arm, the shell
 elements, the self-contact of the cloth and the penalty contact all enter one implicit Newton solve, at

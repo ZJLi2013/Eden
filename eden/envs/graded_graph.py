@@ -10,6 +10,13 @@ take ~70 µs.
 
 A graph replays kernels, not Python, so it is only right for code that keeps its state in tensors it writes
 in place, and reads no value back to the host — which is the term contract (``docs/guides/terms.md``).
+
+For inputs that require host scheduling or a simulator kernel outside PyTorch's stream, a term may define
+``prepare_graded_graph()`` or ``prepare_observation_graph()``. Write only the term's fixed input buffers here.
+The graded hook runs once per control step before metrics, including warmup. The observation hook runs after
+interval events, before capture and each replay. Validation shares those inputs across its two passes.
+Keep the eager path working independently when graphs are disabled.
+
 :class:`GradedPhaseGraph` does not take that on trust (its settings are
 :class:`~eden.options.envs.CudaGraphOptions`):
 
@@ -64,6 +71,11 @@ import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils._pytree import tree_leaves
 
+from eden.entities.step_outputs import (
+    flush_collider_detected_tracker,
+    uncached_contact_reads,
+    validate_collider_detected_tracker,
+)
 from eden.utils.common import frozen_value
 
 if TYPE_CHECKING:
@@ -168,10 +180,17 @@ class GradedPhaseGraph:
             manager.sync_device_fields()
         self._env.sync_device_fields()
         replaced = self._replaced_terms()
+        # Host schedules and off-stream simulator reads must run once per real step,
+        # including warmup, outside both capture and the extra validation pass.
+        for prepare in self._prepare_inputs:
+            prepare()
         fingerprint = self._baked_fingerprint()
         if self._graph is None:
             if self._steps <= self._options.warmup_steps:
-                return self._compute()
+                # Warm the zero-copy contact views used only by capture. Creating them inside
+                # the graph can trigger an unsupported Quadrants allocation on Genesis 1.7.
+                with uncached_contact_reads():
+                    return self._compute()
             return self._capture(fingerprint)
         # A replaced term list has nothing to compare field by field against: the term change is the change.
         changed = replaced or self._changed_fields(fingerprint)
@@ -229,10 +248,14 @@ class GradedPhaseGraph:
 
     def _resolve_terms(self) -> list[tuple[str, Any, tuple[str, ...]]]:
         """Every graded term, as ``(label, term, the names of the configured fields a capture bakes in)``."""
-        return [
+        terms = [
             (_term_label(kind, name), term, term.fingerprint_names(exclude=manager.device_synced_fields))
             for kind, name, manager, term in _graded_terms(self._env)
         ]
+        self._prepare_inputs = [
+            term.prepare_graded_graph for _, term, _ in terms if hasattr(term, "prepare_graded_graph")
+        ]
+        return terms
 
     def _replaced_terms(self) -> list[str]:
         """Re-resolve the graded terms if one was added, removed or replaced since they were resolved; say so.
@@ -422,18 +445,363 @@ class GradedPhaseGraph:
         return terms, tuple(frozen_value(getattr(self._env, name, None)) for name in _ENV_CONSTANTS)
 
 
-def _capture_error(exc: RuntimeError) -> RuntimeError:
+class ObservationPhaseGraph:
+    """Run phase 19 (``observation_manager.compute(update_history=True)``) from a CUDA graph.
+
+    Uses the same capture, configured-field fingerprinting, input-binding watch and re-capture-storm
+    protection as :class:`GradedPhaseGraph`, targeting the observation phase (often 8–19% of
+    ``env.step()`` wall time across locomotion, mimic, and dexterous manipulation tasks).
+    """
+
+    def __init__(self, env: RLEnvBase, options: CudaGraphOptions) -> None:
+        if torch.device(env.device).type != "cuda":
+            raise ValueError(f"ObservationPhaseGraph needs a CUDA device, got '{env.device}'.")
+        self._env = env
+        self._options = options
+        self._graph: torch.cuda.CUDAGraph | None = None
+        self._outputs: dict[str, torch.Tensor | dict[str, torch.Tensor]] | None = None
+        self._fingerprint: tuple[tuple, tuple] | None = None
+        self._steps = 0
+        self._recaptures: list[int] = []
+        self._obs_terms = self._resolve_obs_terms()
+        self._prepare_inputs = [
+            term.prepare_observation_graph
+            for _, term, _ in self._obs_terms
+            if hasattr(term, "prepare_observation_graph")
+        ]
+        self._links: list[tuple[str, Any, Any, Any]] = []
+        self._leaves: list[tuple[str, Any, Any, tuple]] = []
+        solver = env.rigid_solver
+        if solver is not None and solver.is_active and getattr(solver, "collider", None) is not None:
+            validate_collider_detected_tracker(solver.collider)
+
+    def _resolve_obs_terms(self) -> list[tuple[str, Any, tuple[str, ...]]]:
+        obs_mgr = self._env.observation_manager
+        terms: list[tuple[str, Any, tuple[str, ...]]] = []
+        for group_name, names in obs_mgr._group_obs_term_names.items():
+            for term_name, term in zip(names, obs_mgr._group_obs_terms[group_name], strict=True):
+                terms.append((f"observation.{group_name}.{term_name}", term, term.fingerprint_names()))
+        return terms
+
+    @staticmethod
+    def _term_obs_fingerprint(term: Any, names: tuple[str, ...]) -> tuple:
+        scale = getattr(term, "_resolved_scale", None)
+        scale_fp = ("tensor", _address(scale)) if isinstance(scale, torch.Tensor) else ("scalar", frozen_value(scale))
+        clip_fp = frozen_value(getattr(term._options, "clip", None))
+        return (term.configured_fingerprint(names=names), scale_fp, clip_fp)
+
+    def _baked_fingerprint(self) -> tuple[tuple, tuple]:
+        terms = tuple(self._term_obs_fingerprint(term, names) for _, term, names in self._obs_terms)
+        env_fp = tuple(frozen_value(getattr(self._env, name, None)) for name in _ENV_CONSTANTS)
+        return terms, env_fp
+
+    def __call__(self) -> dict[str, torch.Tensor | dict[str, torch.Tensor]]:
+        with self._env.fixed_shape_query_scope():
+            return self._obs_step()
+
+    def _obs_step(self) -> dict[str, torch.Tensor | dict[str, torch.Tensor]]:
+        self._steps += 1
+        self._env.sync_device_fields()
+        fingerprint = self._baked_fingerprint()
+        if self._graph is None and self._steps <= self._options.warmup_steps:
+            return self._env.observation_manager.compute(update_history=True)
+        # Genesis lazily runs forward kinematics after masked pose writes. Flush it
+        # here so the graph neither captures a transient reset mask nor skips the
+        # off-stream refresh when a later reset moves a different set of links.
+        solver = self._env.rigid_solver
+        if solver is not None and solver.is_active:
+            solver.changelog.refresh(solver.dyn_state.links.pos)
+        # Interval events may have changed simulator parameters since post_reset.
+        for prepare in self._prepare_inputs:
+            prepare()
+        if self._graph is None:
+            return self._capture(fingerprint)
+        changed: list[str] = []
+        assert self._fingerprint is not None
+        (terms_now, env_now), (terms_then, env_then) = fingerprint, self._fingerprint
+        for (label, _, _), now, then in zip(self._obs_terms, terms_now, terms_then):
+            if now != then:
+                changed.append(f"{label} config/scale/clip")
+        if env_now != env_then:
+            changed.extend(
+                f"env attribute '{name}'" for name, now, then in zip(_ENV_CONSTANTS, env_now, env_then) if now != then
+            )
+        changed += self._rebound_inputs()
+        if changed:
+            window = self._options.recapture_window
+            recent = [step for step in self._recaptures if self._steps - step < window]
+            if len(recent) >= self._options.max_recaptures_per_window:
+                shown = ", ".join(changed[:_SHOWN_DIFFERENCES])
+                raise RuntimeError(
+                    f"EnvOptions.cuda_graph_options (observations): {shown} changed again at step {self._steps}, "
+                    f"exceeding max_recaptures_per_window={self._options.max_recaptures_per_window}. "
+                    "Write tensor state in place, or set CudaGraphOptions(capture_observations=False)."
+                )
+            self._recaptures = [*recent, self._steps]
+            return self._capture(fingerprint)
+        self._graph.replay()
+        assert self._outputs is not None
+        return _clone_obs_tree(self._outputs)
+
+    def _capture(self, fingerprint: tuple[tuple, tuple]) -> dict[str, torch.Tensor | dict[str, torch.Tensor]]:
+        # Flush Genesis's lazy contact-detection tracker before capture (not on steady-state replays)
+        # so contact queries inside the graph do not evaluate record.envs against the transient env.reset_buf mask.
+        solver = self._env.rigid_solver
+        if solver is not None and solver.is_active and getattr(solver, "collider", None) is not None:
+            flush_collider_detected_tracker(solver.collider)
+        self._graph, self._outputs = None, None
+        graph = torch.cuda.CUDAGraph()
+        reads = _ReadRecorder()
+        try:
+            with self._env.graded_capture_scope(), torch.cuda.graph(graph), reads:
+                self._outputs = self._env.observation_manager.compute(update_history=True)
+        except RuntimeError as exc:
+            raise _capture_error(exc, phase="observation phase") from exc
+        graph.replay()
+        self._graph, self._fingerprint = graph, fingerprint
+        self._watch(reads.storages)
+        assert self._outputs is not None
+        return _clone_obs_tree(self._outputs)
+
+    def _watch(self, read_storages: set[int]) -> None:
+        links: dict[tuple[int, Any], tuple[str, Any, Any, Any]] = {}
+        leaves = []
+        for path, binding in _reachable_tensors(self._env).items():
+            if _storage(binding.tensor) not in read_storages:
+                continue
+            leaves.append((path, binding.container, binding.key, _address(binding.tensor)))
+            for container, key, child in binding.chain:
+                links.setdefault((id(container), key), (path, container, key, child))
+        self._links, self._leaves = list(links.values()), leaves
+
+    def _rebound_inputs(self) -> list[str]:
+        rebound = [
+            f"{path} (a container or object on the way to it was replaced)"
+            for path, container, key, child in self._links
+            if _value_at(container, key) is not child
+        ]
+        rebound += [
+            path
+            for path, container, key, address in self._leaves
+            if not isinstance(value := _value_at(container, key), torch.Tensor) or _address(value) != address
+        ]
+        return list(dict.fromkeys(rebound))
+
+
+def observations_graph_compatible(env: RLEnvBase) -> bool:
+    """Return True when ``env.observation_manager`` can safely be captured into a CUDA graph.
+
+    Groups with host-syncing ``nan_policy`` (``"warn"`` / ``"error"``) or camera terms (which
+    render outside PyTorch's CUDA stream) stay on the eager observation path.
+    """
+    obs_mgr = env.observation_manager
+    for group_opt in obs_mgr._group_obs_options.values():
+        if group_opt.nan_policy in ("warn", "error"):
+            return False
+    return not env.cameras
+
+
+class MotionPhaseGraph:
+    """Run ``motion_manager.fill_data()`` (full-batch per-step reference gather) from a CUDA graph."""
+
+    def __init__(self, env: RLEnvBase, motion_manager: Any, options: CudaGraphOptions) -> None:
+        if torch.device(env.device).type != "cuda":
+            raise ValueError(f"MotionPhaseGraph needs a CUDA device, got '{env.device}'.")
+        self._env = env
+        self._motion_manager = motion_manager
+        self._options = options
+        self._graph: torch.cuda.CUDAGraph | None = None
+        self._input_addrs: tuple[tuple[str, tuple], ...] | None = None
+        self._steps = 0
+        self._recaptures: list[int] = []
+
+    def _current_input_addrs(self) -> tuple[tuple[str, tuple], ...]:
+        mm = self._motion_manager
+        addrs: list[tuple[str, tuple]] = [
+            ("motion_manager._timestamp", _address(mm._timestamp)),
+            ("motion_manager._frame_interval_s", _address(mm._frame_interval_s)),
+        ]
+        for entity_name, ref_data in getattr(mm, "_data", {}).items():
+            for field_name, val in vars(ref_data).items():
+                if isinstance(val, torch.Tensor):
+                    addrs.append((f"motion_manager._data[{entity_name!r}].{field_name}", _address(val)))
+        for term_name, term in getattr(mm, "_terms", {}).items():
+            for field in ("_assigned_env_motion_selection", "_motion_buffer_start_time_s"):
+                addrs.append((f"motion_manager._terms[{term_name!r}].{field}", _address(getattr(term, field))))
+        return tuple(addrs)
+
+    def __call__(self) -> None:
+        self._steps += 1
+        addrs = self._current_input_addrs()
+        if self._graph is None or addrs != self._input_addrs:
+            if self._graph is None and self._steps <= self._options.warmup_steps:
+                self._motion_manager.fill_data()
+                return
+            if self._graph is not None:
+                assert self._input_addrs is not None
+                changed = [name for (name, now), (_, then) in zip(addrs, self._input_addrs) if now != then] or [
+                    "motion_manager buffers"
+                ]
+                window = self._options.recapture_window
+                recent = [step for step in self._recaptures if self._steps - step < window]
+                if len(recent) >= self._options.max_recaptures_per_window:
+                    shown = ", ".join(changed[:_SHOWN_DIFFERENCES])
+                    raise RuntimeError(
+                        f"EnvOptions.cuda_graph_options (motion): {shown} changed again at step {self._steps}, "
+                        f"exceeding max_recaptures_per_window={self._options.max_recaptures_per_window}. "
+                        "Write tensor state in place, or set CudaGraphOptions(capture_motion=False)."
+                    )
+                self._recaptures = [*recent, self._steps]
+            self._graph = None
+            graph = torch.cuda.CUDAGraph()
+            try:
+                with torch.cuda.graph(graph):
+                    self._motion_manager.fill_data()
+            except RuntimeError as exc:
+                raise _capture_error(exc, phase="motion phase (motion_manager.fill_data)") from exc
+            graph.replay()
+            self._graph = graph
+            self._input_addrs = addrs
+            return
+        self._graph.replay()
+
+
+class MaskedSceneResetFastPath:
+    """Sync-free, CUDA-graphed masked ``scene.reset`` for pure rigid-body RL scenes on CUDA.
+
+    Replaces the per-step ``reset_buf.nonzero()`` GPU->CPU sync and ``scene.reset(envs_idx=ids)``
+    Python loop with a single CUDA-graphed pass of on-device ``torch.where`` / ``masked_fill_``
+    over Genesis' zero-copy rigid-solver state buffers.
+    """
+
+    def __init__(self, env: RLEnvBase) -> None:
+        import genesis as gs
+        from genesis.utils import misc
+        from genesis.utils.data import ArrayItem, DataKind
+
+        self._env = env
+        self._rigid_solver = env.rigid_solver
+        self._sim = env.scene._sim
+        self._num_envs = env.num_envs
+        self._mask_buf = torch.zeros(self._num_envs, dtype=torch.bool, device=env.device)
+        self._graph: torch.cuda.CUDAGraph | None = None
+
+        saved_arrays = env.reset_state.solvers["RigidSolver"].arrays
+        self._pairs: list[tuple[torch.Tensor, torch.Tensor, tuple[int, ...]]] = []
+        self._arrays: list[Any] = []
+        self._supported = True
+
+        for item in self._rigid_solver.data:
+            if not isinstance(item, ArrayItem) or item.kind != DataKind.STATE:
+                continue
+            # Genesis registers errno outside its field schema, so it has no envs_axis.
+            # Clear the sticky flags separately, as Genesis does in clear_errno.
+            if item.name not in saved_arrays or item.array is self._rigid_solver._errno:
+                continue
+            live = misc.qd_to_torch(item.array, copy=False)
+            # Vector components follow the environment axis, even when their width equals num_envs.
+            axis = item.envs_axis
+            if live is None or not live.is_cuda or axis is None or live.shape[axis] != self._num_envs:
+                self._supported = False
+                return
+            saved = torch.as_tensor(saved_arrays[item.name], dtype=live.dtype, device=live.device)
+            if saved.shape != live.shape:
+                self._supported = False
+                return
+            mask_shape = (1,) * axis + (self._num_envs,) + (1,) * (live.ndim - axis - 1)
+            self._pairs.append((live, saved.contiguous(), mask_shape))
+            self._arrays.append(item.array)
+
+        errno = misc.qd_to_torch(self._rigid_solver._errno, copy=False)
+        if not gs.use_zerocopy or errno is None or not errno.is_cuda or errno.shape != (self._num_envs,):
+            self._supported = False
+            return
+        self._zero_1d = (self._sim._steps, errno)
+
+    @property
+    def supported(self) -> bool:
+        return self._supported
+
+    def _restore_body(self) -> None:
+        mask = self._mask_buf
+        for live, saved, mask_shape in self._pairs:
+            torch.where(mask.view(mask_shape), saved, live, out=live)
+        for buf in self._zero_1d:
+            buf.masked_fill_(mask, 0)
+
+    def __call__(self, mask: torch.Tensor) -> None:
+        self._mask_buf.copy_(mask)
+        if self._graph is None:
+            self._restore_body()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                self._restore_body()
+            self._graph = graph
+        else:
+            self._graph.replay()
+        self._rigid_solver.changelog.add(*self._arrays, envs_idx=mask)
+        # Genesis 1.6 stores runtime welds in model data outside the state checkpoint.
+        # As in RigidSolver.set_state, avoid marking an unchanged model dirty.
+        if self._rigid_solver._dynamic_constraints_tracker.is_modified():
+            from genesis.utils.misc import qd_to_torch
+
+            counts = self._rigid_solver.dyn_info.equalities.n_dynamic_constraints
+            qd_to_torch(counts, copy=False).masked_fill_(mask, 0)
+            self._rigid_solver.changelog.add(counts, envs_idx=mask)
+        # Match RigidSolver.set_state. The collider needs the original counts to clear live slots
+        # and link forces. Its Quadrants kernel must run outside torch's graph capture.
+        self._rigid_solver.collider.clear(mask, reset_warm_start=False)
+        self._rigid_solver.constraint_solver.clear(mask)
+        self._rigid_solver._restart()
+        self._sim._rollout_graph.restart()
+        self._sim._is_forward_ready = True
+        self._sim._cur_substep_global = 0
+
+
+def build_masked_reset_fast_path(env: RLEnvBase) -> MaskedSceneResetFastPath | None:
+    """Return a :class:`MaskedSceneResetFastPath` when ``env`` is a pure rigid-body CUDA scene, else None."""
+    import genesis as gs
+    from genesis.engine.couplers import LegacyCoupler
+    from genesis.engine.solvers import RigidSolver
+
+    from eden.envs.base import MimicRLEnvBase
+
+    if (
+        torch.device(env.device).type != "cuda"
+        or not gs.use_zerocopy
+        or isinstance(env, MimicRLEnvBase)
+        or env._has_ipc_coupler
+        or env._mochi_solver is not None
+        or env.sensors
+        or env.cameras
+        or env.rigid_solver._use_hibernation
+    ):
+        return None
+    systems = env.scene.sim._active_systems
+    if not all(isinstance(s, (RigidSolver, LegacyCoupler)) for s in systems):
+        return None
+    fast = MaskedSceneResetFastPath(env)
+    return fast if fast.supported else None
+
+
+def _clone_obs_tree(obs: dict[str, Any]) -> dict[str, Any]:
+    """Clone every leaf tensor in an observation dict so the next graph replay cannot overwrite ``s_t``."""
+    return {k: (_clone_obs_tree(v) if isinstance(v, dict) else v.clone()) for k, v in obs.items()}
+
+
+def _capture_error(
+    exc: RuntimeError, *, phase: str = "graded phase (metric, termination and reward compute)"
+) -> RuntimeError:
     """The error to raise for a capture that failed with ``exc``, naming the term line it started at."""
     root, where = _first_failure(exc)
     if isinstance(root, BakedHostReadError):
         # Its own message says what was read and what to do instead.
-        return RuntimeError(f"EnvOptions.cuda_graph_options: capturing the graded phase failed at {where}: {root}")
+        return RuntimeError(f"EnvOptions.cuda_graph_options: capturing the {phase} failed at {where}: {root}")
     cause = str(root).splitlines()[0] if str(root) else type(root).__name__
     return RuntimeError(
-        f"EnvOptions.cuda_graph_options: capturing the graded phase (metric, termination and "
-        f"reward compute) failed at {where}: {cause}. That operation reads a value back to the host "
-        "(.item(), nonzero(), a bool-mask gather, a Python branch on a tensor) or copies from host "
-        "memory, which a CUDA graph cannot record. Set cuda_graph_options=None, or make that term stay "
+        f"EnvOptions.cuda_graph_options: capturing the {phase} failed at {where}: {cause}. That operation reads a "
+        "value back to the host (.item(), nonzero(), a bool-mask gather, a Python branch on a tensor) or copies from "
+        "host memory, which a CUDA graph cannot record. Set cuda_graph_options=None, or make that term stay "
         "on the device; catching this error would leave the phase unreplayable."
     )
 
@@ -566,7 +934,14 @@ def _walked(value: Any) -> bool:
     """
     from eden.envs.base import EnvBase
 
-    if isinstance(value, type) or not hasattr(value, "__dict__") or isinstance(value, (EnvBase, GradedPhaseGraph)):
+    if (
+        isinstance(value, type)
+        or not hasattr(value, "__dict__")
+        or isinstance(
+            value,
+            (EnvBase, GradedPhaseGraph, ObservationPhaseGraph, MotionPhaseGraph, MaskedSceneResetFastPath),
+        )
+    ):
         return False
     return _walked_class(type(value))
 

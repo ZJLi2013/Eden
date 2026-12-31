@@ -407,8 +407,7 @@ class GraspSamplerBase(ConfigurableMixin[GraspSamplerOptions], ABC):
             return [(points, None) for points in self._surface_points(entity, envs_idx)]
 
         # The visualizer refreshes once per sim step: a kinematic setter since the last step (set_qpos,
-        # set_pos) would otherwise render the poses the entities had before it. update_visual_states(
-        # force_render=True) is not enough — it moves the geoms but not what the rasterizer draws.
+        # set_pos) would otherwise render the poses the entities had before it.
         self.env.scene.visualizer.update()
         _, _, segmentation, _ = self.camera.render(rgb=False, segmentation=True)
         points, valid = self.camera.render_pointcloud(world_frame=True)

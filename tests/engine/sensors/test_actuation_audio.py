@@ -179,14 +179,14 @@ def test_out_of_range_band_warns_only_when_audible(clamp_warnings, attr):
     ("sensor", "match"),
     [
         (_motors(joints=("joint_typo",)), "joint_typo"),
-        (SensorOptions(sensor=ActuationAudio(audio_substeps=K)), "entity_idx is still -1"),
+        (SensorOptions(sensor=ActuationAudio(audio_substeps=K)), "added as a static sensor.*attach_entity_name"),
         (
             _motors(n_partials=3, default_properties=ActuationAudioProperties(harmonic_gains=(1.0, 0.5, 0.25, 0.1))),
             "harmonic_gains.*n_partials=3",
         ),
         (
             SensorOptions(sensor=ActuationAudio(), attach_entity_name="robot", attach_link_name="hand"),
-            "link_idx_local.*attach_link_name",
+            "attached to link 'hand'.*drop `attach_link_name`",
         ),
     ],
     ids=["unknown_joint", "unattached", "more_gains_than_partials", "link_attachment"],

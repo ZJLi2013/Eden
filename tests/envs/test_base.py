@@ -19,7 +19,7 @@ import genesis as gs
 import pytest
 import torch
 from torch.overrides import TorchFunctionMode
-from genesis.engine.solvers.rigid.data import RigidErrorCode
+from genesis.engine.solvers.rigid.data import RIGID_ERROR_CODE
 from torch.utils._device import _device_constructors
 
 import eden
@@ -674,6 +674,10 @@ def test_a_plain_subclass_inherits_its_parents_config_leaf():
     class _UserEnv(RLEnvBase):
         pass
 
+    assert EnvBase._CONFIG_CLASS is EdenConfig
+    assert RLEnvBase._CONFIG_CLASS is EdenRLConfig
+    assert MimicRLEnvBase._CONFIG_CLASS is EdenMimicConfig
+    assert _UserEnv._CONFIG_CLASS is EdenRLConfig
     assert env_class_for_config(_UserEnv._CONFIG_CLASS()) is RLEnvBase
 
 
@@ -1522,7 +1526,7 @@ def test_sensor_dispatch_per_substep(sensor, every_substep, expected):
         real_step, dispatched = manager.step, []
 
         def recording_step():
-            dispatched.append(bool(manager._sensors_by_type))
+            dispatched.append(bool(manager._arrays))
             real_step()
 
         manager.step = recording_step
@@ -1653,7 +1657,10 @@ def test_an_auto_resetting_step_stays_within_its_sync_budget(task, wrap, budget)
         timeout=1800,
     )
     line = next((line for line in result.stdout.splitlines() if line.startswith("RESULT ")), None)
-    assert line is not None, f"step_syncs {task} printed no RESULT line; stderr tail:\n{result.stderr[-3000:]}"
+    assert line is not None, (
+        f"step_syncs {task} printed no RESULT line (rc={result.returncode});\n"
+        f"stdout tail:\n{result.stdout[-2000:]}\nstderr tail:\n{result.stderr[-3000:]}"
+    )
     measured = json.loads(line.removeprefix("RESULT "))
     assert max(measured["counts"]) <= budget, (
         f"{task}{' (wrap)' if wrap else ''}: {measured['counts']} syncs per step, budget {budget}; "
@@ -1680,24 +1687,24 @@ def decimated_box_env():
     )
 
 
-def _corrupt_env_1_in_sim_step(env, sim_step: int, code: int = RigidErrorCode.INVALID_CONTACT_NAN):
-    """Register a callback writing, in the given sim step, the flags a rigid kernel sets in env 1's errno (by default
-    those of a NaN contact force).
+def _corrupt_env_1_in_sim_step(env, sim_step: int, code: int = RIGID_ERROR_CODE.INVALID_CONTACT_NAN):
+    """Wrap ``sim.step`` to write, during the given sim step, the flags a rigid kernel sets in env 1's errno (by
+    default those of a NaN contact force). Returns a restore callable.
     """
-    from genesis.utils.misc import qd_to_torch
-
+    sim = env.scene._sim
     solver = env.rigid_solver
+    orig_step = sim.step
     sim_steps = []
 
-    def corrupt_env_1() -> None:
+    def stepped(*args, **kwargs):
+        result = orig_step(*args, **kwargs)
         sim_steps.append(None)
         if len(sim_steps) == sim_step + 1:
-            errno = qd_to_torch(solver._errno).clone()
-            errno[1] = int(code)
-            solver._errno.from_torch(errno)
+            solver.flag_errno(int(code), [1])
+        return result
 
-    env.register_substep_callback(corrupt_env_1, before=True)
-    return corrupt_env_1
+    sim.step = stepped
+    return lambda: setattr(sim, "step", orig_step)
 
 
 @pytest.mark.parametrize("flagged_sim_step", range(_DECIMATION))
@@ -1709,7 +1716,7 @@ def test_a_solver_error_in_any_sim_step_of_a_control_step_resets_its_env_while_t
     last raised for the whole scene, unless the env defers the check to its next control step.
     """
     env = decimated_box_env
-    corrupt_env_1 = _corrupt_env_1_in_sim_step(env, flagged_sim_step)
+    restore = _corrupt_env_1_in_sim_step(env, flagged_sim_step)
     try:
         env.reset()
         env.step()
@@ -1719,7 +1726,7 @@ def test_a_solver_error_in_any_sim_step_of_a_control_step_resets_its_env_while_t
         for _ in range(3):  # the next control steps check the flags again, and find none
             env.step()
     finally:
-        env._pre_substep_callbacks.remove(corrupt_env_1)
+        restore()
 
 
 def test_a_solver_error_no_reset_clears_raises_at_the_next_control_step():
@@ -1757,25 +1764,25 @@ def test_a_recoverable_error_ending_every_episode_of_an_env_raises(
     env. An episode ending otherwise (here a reset of env 1 before the given control step) restarts the count, and the
     resets of the other envs in between (env 2's, at every control step) leave it alone.
     """
-    from genesis.utils.misc import qd_to_torch
-
     from eden.envs.base import _ERRORED_EPISODES_TO_RAISE
 
     assert _ERRORED_EPISODES_TO_RAISE == _K
     env = decimated_box_env
+    sim = env.scene._sim
     solver = env.rigid_solver
+    orig_step = sim.step
     flagged, calls = set(flagged_control_steps), []
 
-    def corrupt_env_1() -> None:
+    def stepped(*args, **kwargs):
+        result = orig_step(*args, **kwargs)
         calls.append(None)
         control_step, sim_step = divmod(len(calls) - 1, _DECIMATION)
         if sim_step == 0 and control_step in flagged:
-            errno = qd_to_torch(solver._errno).clone()
-            errno[1] = int(RigidErrorCode.INVALID_CONTACT_NAN)
-            solver._errno.from_torch(errno)
+            solver.flag_errno(int(RIGID_ERROR_CODE.INVALID_CONTACT_NAN), [1])
+        return result
 
     env.reset()
-    env.register_substep_callback(corrupt_env_1, before=True)
+    sim.step = stepped
     env_1, env_2 = (torch.tensor([i], device=env.device) for i in (1, 2))
     try:
         for control_step in range(max(flagged) + 1):
@@ -1795,20 +1802,20 @@ def test_a_recoverable_error_ending_every_episode_of_an_env_raises(
             for _ in range(n_checks):
                 env.step()
     finally:
-        env._pre_substep_callbacks.remove(corrupt_env_1)
+        sim.step = orig_step
         solver.clear_errno()
 
 
 @pytest.mark.parametrize(
     ("code", "message"),
     [
-        (RigidErrorCode.OVERFLOW_CONTACTS, "Exceeding max number of post-pruning contact points"),
+        (RIGID_ERROR_CODE.OVERFLOW_CONTACTS, "Exceeding max number of post-pruning contact points"),
         (
-            RigidErrorCode.OVERFLOW_CONTACTS | RigidErrorCode.INVALID_CONTACT_NAN,
+            RIGID_ERROR_CODE.OVERFLOW_CONTACTS | RIGID_ERROR_CODE.INVALID_CONTACT_NAN,
             "Exceeding max number of post-pruning contact",
         ),
         (
-            RigidErrorCode.UNSUPPORTED_COLLISION_PAIR,
+            RIGID_ERROR_CODE.UNSUPPORTED_COLLISION_PAIR,
             "Collision between a non-convex geom and a terrain is not supported",
         ),
     ],
@@ -1822,7 +1829,7 @@ def test_a_misconfigured_scene_raises_at_the_next_control_step_though_its_env_is
     the next control step raises it with the option to change.
     """
     env = decimated_box_env
-    corrupt_env_1 = _corrupt_env_1_in_sim_step(env, 0, code)
+    restore = _corrupt_env_1_in_sim_step(env, 0, code)
     try:
         env.reset()
         env.step()
@@ -1832,7 +1839,7 @@ def test_a_misconfigured_scene_raises_at_the_next_control_step_though_its_env_is
         with pytest.raises(gs.GenesisException, match=message):
             env.step()
     finally:
-        env._pre_substep_callbacks.remove(corrupt_env_1)
+        restore()
         env.rigid_solver.clear_errno()
 
 
@@ -1848,7 +1855,7 @@ def test_a_misconfiguration_a_substep_callback_clears_raises_at_the_next_control
             scene_options=SceneOptions(box=BoxOptions(size=(0.1, 0.1, 0.1), default_root_pos=(0.0, 0.0, 0.5))),
         )
     )
-    _corrupt_env_1_in_sim_step(env, 0, RigidErrorCode.OVERFLOW_CONTACTS)
+    _corrupt_env_1_in_sim_step(env, 0, RIGID_ERROR_CODE.OVERFLOW_CONTACTS)
     env_1 = torch.tensor([1], device=env.device)
     calls = []
 
@@ -1868,30 +1875,36 @@ def test_every_class_of_error_codes_of_genesis_and_eden_is_sorted_deliberately()
     """A Genesis bump that adds an error code, or a class of them, changes what a reset may clear: an unknown class keeps
     every error (it raises), a new code of a known class is a misconfiguration. Either is a decision of the bump.
     """
-    from genesis.engine.solvers.base_solver import BackwardErrorCode, ErrorCode
+    from genesis.engine.solvers.base_solver import BACKWARD_ERROR_CODE, ERROR_CODE
 
     from eden.envs.base import _RECOVERABLE_ERRORS
 
     known = {
-        cls for cls in ErrorCode.__subclasses__() if cls.__module__.startswith(("genesis.", "eden."))
+        cls for cls in ERROR_CODE.__subclasses__() if cls.__module__.startswith(("genesis.", "eden."))
     }  # not the classes the tests define
     assert known == set(_RECOVERABLE_ERRORS)
-    members = {cls.__name__: sorted(code.name for code in cls) for cls in (*_RECOVERABLE_ERRORS, BackwardErrorCode)}
+    members = {cls.__name__: sorted(code.name for code in cls) for cls in (*_RECOVERABLE_ERRORS, BACKWARD_ERROR_CODE)}
     assert members == {
-        "RigidErrorCode": [
+        "RIGID_ERROR_CODE": [
             "INVALID_ACC_NAN",
             "INVALID_CONTACT_NAN",
             "INVALID_FORCE_NAN",
-            "OVERFLOW_CANDIDATE_CONTACTS",
-            "OVERFLOW_COLLISION_PAIRS",
+            "OVERFLOW_BROAD_PAIRS",
             "OVERFLOW_CONTACTS",
+            "OVERFLOW_PLANNER_EXCLUSIONS",
+            "OVERFLOW_RAW_CONTACTS",
             "UNSUPPORTED_COLLISION_PAIR",
         ],
-        "MochiErrorCode": ["MOCHI_DIVERGED", "OVERFLOW_MOCHI_CONTACTS", "OVERFLOW_MOCHI_CONTACT_PAIRS"],
-        "FEMErrorCode": ["INVALID_VERTEX_NAN"],
-        "MPMErrorCode": ["INVALID_VELOCITY_NAN"],
-        "SAPErrorCode": ["INVALID_SOLVE", "OVERFLOW_CANDIDATE_CONTACTS", "OVERFLOW_CONTACTS", "OVERFLOW_QUERY_RESULTS"],
-        "BackwardErrorCode": ["INVALID_GRAD_NAN"],
+        "MochiErrorCode": [
+            "MOCHI_DIVERGED",
+            "OVERFLOW_MOCHI_CONTACTS",
+            "OVERFLOW_MOCHI_CONTACT_PAIRS",
+            "OVERFLOW_MOCHI_FRICTION_ANCHORS",
+        ],
+        "FEM_ERROR_CODE": ["INVALID_VERTEX_NAN"],
+        "MPM_ERROR_CODE": ["INVALID_VELOCITY_NAN"],
+        "SAP_ERROR_CODE": ["INVALID_SOLVE", "OVERFLOW_BROAD_PAIRS", "OVERFLOW_CONTACTS", "OVERFLOW_CONTACT_CANDIDATES"],
+        "BACKWARD_ERROR_CODE": ["INVALID_GRAD_NAN"],
     }
 
 
@@ -1906,26 +1919,33 @@ def test_each_class_of_error_codes_sorts_its_own_errors_and_an_unknown_class_is_
     """
     from enum import auto
 
-    from genesis.engine.couplers.sap_coupler import SAPErrorCode
-    from genesis.engine.solvers.base_solver import BackwardErrorCode, ErrorCode
+    from genesis.engine.couplers.sap_coupler import SAP_ERROR_CODE
+    from genesis.engine.solvers.base_solver import BACKWARD_ERROR_CODE, ERROR_CODE
 
     from eden.engine.solvers.mochi.error_codes import MochiErrorCode
     from eden.envs.base import _misconfiguration_errors
 
-    class UnknownErrorCode(ErrorCode):
+    class UnknownErrorCode(ERROR_CODE):
         INVALID_STATE_NAN = auto()
 
     def system(*codes):
         return type("System", (), {"_error_reports": dict.fromkeys(codes, str)})()
 
     rigid = system(
-        RigidErrorCode.OVERFLOW_CONTACTS, RigidErrorCode.INVALID_FORCE_NAN, BackwardErrorCode.INVALID_GRAD_NAN
+        RIGID_ERROR_CODE.OVERFLOW_CONTACTS, RIGID_ERROR_CODE.INVALID_FORCE_NAN, BACKWARD_ERROR_CODE.INVALID_GRAD_NAN
     )
-    assert _misconfiguration_errors(rigid) == RigidErrorCode.OVERFLOW_CONTACTS | BackwardErrorCode.INVALID_GRAD_NAN
-    mochi = system(MochiErrorCode.OVERFLOW_MOCHI_CONTACTS, MochiErrorCode.MOCHI_DIVERGED)
-    assert _misconfiguration_errors(mochi) == MochiErrorCode.OVERFLOW_MOCHI_CONTACTS
-    sap = system(SAPErrorCode.OVERFLOW_CONTACTS, SAPErrorCode.INVALID_SOLVE)
-    assert _misconfiguration_errors(sap) == SAPErrorCode.OVERFLOW_CONTACTS
+    assert _misconfiguration_errors(rigid) == RIGID_ERROR_CODE.OVERFLOW_CONTACTS | BACKWARD_ERROR_CODE.INVALID_GRAD_NAN
+    mochi = system(
+        MochiErrorCode.OVERFLOW_MOCHI_CONTACTS,
+        MochiErrorCode.OVERFLOW_MOCHI_FRICTION_ANCHORS,
+        MochiErrorCode.MOCHI_DIVERGED,
+    )
+    assert (
+        _misconfiguration_errors(mochi)
+        == MochiErrorCode.OVERFLOW_MOCHI_CONTACTS | MochiErrorCode.OVERFLOW_MOCHI_FRICTION_ANCHORS
+    )
+    sap = system(SAP_ERROR_CODE.OVERFLOW_CONTACTS, SAP_ERROR_CODE.INVALID_SOLVE)
+    assert _misconfiguration_errors(sap) == SAP_ERROR_CODE.OVERFLOW_CONTACTS
     assert _misconfiguration_errors(system(UnknownErrorCode.INVALID_STATE_NAN)) == UnknownErrorCode.INVALID_STATE_NAN
 
 
@@ -1934,7 +1954,7 @@ def test_a_flag_no_solver_registered_is_reset_like_a_corrupt_state(decimated_box
     env = decimated_box_env
     unregistered = 1 << 20
     assert not any(int(code) & unregistered for code in env.rigid_solver._error_reports)
-    corrupt_env_1 = _corrupt_env_1_in_sim_step(env, 0, unregistered)
+    restore = _corrupt_env_1_in_sim_step(env, 0, unregistered)
     try:
         env.reset()
         env.step()
@@ -1943,7 +1963,7 @@ def test_a_flag_no_solver_registered_is_reset_like_a_corrupt_state(decimated_box
             env.step()
         assert not env.termination_manager.solver_errors.any()
     finally:
-        env._pre_substep_callbacks.remove(corrupt_env_1)
+        restore()
 
 
 @pytest.mark.parametrize("as_mask", [False, True], ids=["ids", "mask"])
@@ -1967,3 +1987,14 @@ def test_a_reset_env_reports_no_control_force_until_its_next_step(decimated_box_
         torch.testing.assert_close(force[[0, 2]], torch.full((2, 6), 0.1))
     finally:
         box.control_dofs_force(torch.zeros(env.num_envs, 6), dofs_idx_local=free_dofs)
+
+
+def test_env_base_constructs_with_default_none_options():
+    """Calling ``EnvBase()`` with default ``env_options=None`` and ``renderer_options=None`` uses the normalized defaults."""
+    env = EnvBase()
+    try:
+        assert isinstance(env.env_options, EnvOptions)
+        assert env.renderer_options is not None
+        assert env.scene is not None
+    finally:
+        env.destroy()

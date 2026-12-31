@@ -12,7 +12,7 @@ shape-symmetric.
 
 from __future__ import annotations
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any, Container, Iterator, Sequence, Literal
+from typing import TYPE_CHECKING, Any, Container, Generator, Sequence, Literal
 
 import eden as en
 from functools import cached_property
@@ -1036,20 +1036,6 @@ class MotionTerm(ConfigurableTermBase[MotionTermOptions]):
             local_ids = self._assigned_env_motion_selection
         return self._motion_weights[self._local_to_global[local_ids]]
 
-    def match_scene(self, entity_name: str):
-        """Let the motion buffer match the scene.
-
-        For example a scene-interactive motion may need to match the motion starting point to the terrain.
-        Recommended to call `scene.terrain.terrain_origins` and `scene.terrain.subterrain_specific_cfgs`
-        to get some structured terrain information.
-
-        Parameters
-        ----------
-        entity_name : str
-            The name of the entity whose motion should be matched to the scene.
-        """
-        pass
-
     def _sample_env_motion_start_time(self, assigned_ids: Sequence[int] | torch.Tensor) -> None:
         """Sample the start time for the assigned envs (at reset).
 
@@ -1058,7 +1044,7 @@ class MotionTerm(ConfigurableTermBase[MotionTermOptions]):
         ``assigned_ids`` may be an int-index tensor or a bool mask.  For bool
         masks we over-sample the full buffer and mask-write.
         """
-        assert assigned_ids is not None  # type: ignore
+        assert assigned_ids is not None
         _is_bool = is_env_mask(assigned_ids)
         n = self.num_assigned_envs if _is_bool else len(assigned_ids)
 
@@ -1361,7 +1347,6 @@ class MotionManager(FlatManagerBase[MotionManagerOptions], SymmetricAugmentation
     ):
         # NOTE: these must be set BEFORE super().__init__() because
         # FlatManagerBase.__init__ -> ManagerBase.__init__ calls _prepare_terms() which uses them.
-        self._is_visualizing = False
         self._timestamp = torch.zeros(env.num_envs, device=env.device)
         # Opt-in motion-end resync (keeps episodes running past a clip's end).
         # No-op unless options.resync_on_motion_end; owns its own state.
@@ -1664,7 +1649,7 @@ class MotionManager(FlatManagerBase[MotionManagerOptions], SymmetricAugmentation
         When any motion term sets ``freeze_at_timestep_zero_prob > 0``, envs
         currently at ``_timestamp == 0`` and assigned to that term are
         per-step-randomly held at 0 (re-rolled every step — see
-        :class:`MotionTermOptions.freeze_at_timestep_zero_prob`).
+        :attr:`MotionTermOptions.freeze_at_timestep_zero_prob`).
         """
         self._advance_timestamp(dt)
         # Blend the death-bin failure counts recorded at the previous reset
@@ -1677,7 +1662,11 @@ class MotionManager(FlatManagerBase[MotionManagerOptions], SymmetricAugmentation
         # mask, so no step reads on the host whether any env wrapped. None
         # when disabled. See eden.managers.motion.resync.MotionEndResync.
         wrap_mask = self._resync.pre_fill()
-        self.fill_data()
+        fill_graph = getattr(self, "_fill_graph", None)
+        if fill_graph is not None:
+            fill_graph()
+        else:
+            self.fill_data()
         if wrap_mask is not None:
             self._resync.post_fill(wrap_mask)
         self._accumulate_per_motion_metrics()
@@ -1980,7 +1969,7 @@ class MotionManager(FlatManagerBase[MotionManagerOptions], SymmetricAugmentation
         return ended
 
     @contextmanager
-    def resetting(self, envs_idx: torch.Tensor) -> Iterator[None]:
+    def resetting(self, envs_idx: torch.Tensor) -> Generator[None, None, None]:
         """Bracket the scene reset and RESET events of a reset of ``envs_idx``, and leave its window filled.
 
         Enter after :meth:`reset`; on a normal exit ``data`` holds the reset envs' new window, filled
@@ -2004,7 +1993,7 @@ class MotionManager(FlatManagerBase[MotionManagerOptions], SymmetricAugmentation
             self.fill_data(envs_idx)
 
     @contextmanager
-    def managers_resetting(self) -> Iterator[None]:
+    def managers_resetting(self) -> Generator[None, None, None]:
         """Bracket the manager resets that follow :meth:`resetting`: reading :attr:`data` inside raises.
 
         The reset envs' window holds the new episode by then, so a manager ``reset()`` reading it to
@@ -2040,7 +2029,9 @@ class MotionManager(FlatManagerBase[MotionManagerOptions], SymmetricAugmentation
         """Reset each motion terms if is selected by the given envs_idx."""
         for name in self._terms.keys():
             envs_idx_this_term, _ = self._filter_envs_for_term(envs_idx, name)
-            self._terms[name].reset(
+            term = self._terms[name]
+            assert isinstance(term, MotionTerm)
+            term.reset(
                 envs_idx=envs_idx_this_term,
                 symmetric_augmentation_mask_buffer=self._env_symmetric_augmentation_mask,
             )
@@ -2396,7 +2387,7 @@ class MotionManager(FlatManagerBase[MotionManagerOptions], SymmetricAugmentation
                     sorted_by_remainder = sorted(
                         remainders,
                         key=remainders.get,
-                        reverse=True,  # type: ignore
+                        reverse=True,
                     )
                     for i in range(leftover):
                         num_env_assignment_d[sorted_by_remainder[i]] += 1

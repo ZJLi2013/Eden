@@ -57,7 +57,7 @@ cannot render them here. Read their docstrings in the source:
 |---|---|
 | `motion_data.py` | `MotionSequence` (one clip, `[num_frames, ...]` arrays), `BatchMotionSequence`, `MotionReferenceData`, `MotionReferenceState` |
 | `lookup.py` | index resolution for tracking terms: `get_motion_link_idx`, `get_motion_dofs_idx`, `current_motion_frame`, `assert_motion_field_present`, `get_anchor_state` |
-| `utils.py` | robot-vs-reference differences (`get_link_position_distance`, `get_dofs_position_difference`, ...) and interpolation (`interpolate_motion`, `slerp_rows`) |
+| `utils.py` | robot-vs-reference differences (`get_link_position_distance`, `get_link_rotation_distance`, ...) and interpolation (`interpolate_motion`, `slerp_rows`) |
 | `transforms.py` | anchor-relative link transforms |
 | `augmentation_mixin.py`, `filter_mixin.py` | `SymmetricAugmentationMixin`, `FilterMixin` |
 | `bipedal_ik.py` | start-transition IK used in preprocessing |

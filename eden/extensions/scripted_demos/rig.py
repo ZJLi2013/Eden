@@ -39,7 +39,7 @@ from eden.options.robots import ManipulatorOptions
 from eden.utils.geom import axis_angle_from_quat, quat_from_axis_angle, quat_mul, transform_by_quat, yaw_from_quat
 
 if TYPE_CHECKING:
-    from eden.entities import RigidEntity
+    from eden.entities.rigid import RigidEntity
     from eden.envs.base import EnvBase
     from eden.options.entities import SceneOptions
 

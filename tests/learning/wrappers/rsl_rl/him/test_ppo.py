@@ -1,8 +1,4 @@
-"""HIMPPO through Eden's stock rsl_rl runner, on the homie task — the path ``eden train --task homie`` takes.
-
-Version-agnostic: the same tests pass on rsl-rl-lib 3, 4 and 5
-(``uv run --with rsl-rl-lib==3.3.0 pytest <this file>``).
-"""
+"""HIMPPO through Eden's stock rsl_rl runner, on the homie task — the path ``eden train --task homie`` takes."""
 
 from __future__ import annotations
 
@@ -11,13 +7,11 @@ import math
 import pytest
 import torch
 
-from eden.envs.wrappers.rsl_rl_env import RslRlVecEnvWrapper, make_rsl_rl_runner
 from eden.envs.wrappers.rsl_rl_compat import MEAN_REWARD_KEY
+from eden.envs.wrappers.rsl_rl_env import RslRlVecEnvWrapper, make_rsl_rl_runner
 from eden.learning.wrappers.rsl_rl.him import HIMPPO, HIMPPOAlgorithmOptions
-from eden.options.learning.rsl_rl.translate import detect_rsl_rl_major_version
 from eden.tasks import TASK_REGISTRY
 from eden.tasks.homie.symmetry import ACTION_DIM
-from tests.support.rsl_rl import runner_unpacks_stats
 
 
 @pytest.fixture(scope="module")
@@ -131,22 +125,11 @@ def test_an_env_that_fell_over_on_the_step_it_timed_out_is_not_bootstrapped(wrap
         obs, rewards, dones, extras = wrapped_env.step(actions)
         assert dones.tolist() == [1, 1, 1, 1] and extras["time_outs"].tolist() == [False, True, True, True]
         step = alg.process_env_step(obs, rewards, dones, extras)
-        # What the installed runner hands its logger: the env's own rewards from rsl-rl-lib 6.0, nothing before.
-        if runner_unpacks_stats():
-            assert torch.equal(step[MEAN_REWARD_KEY], rewards)
-        else:
-            assert step is None
+        assert torch.equal(step[MEAN_REWARD_KEY], rewards)
 
     bootstrapped = torch.tensor([0.0, 1.0, 1.0, 1.0], device=env.device)
     stored = alg.storage.rewards[0, :, 0]  # the step's own transition; its mirror is row 1
     torch.testing.assert_close(stored, rewards + alg.gamma * values[:, 0] * bootstrapped)
-
-
-_RSL_MAJOR = detect_rsl_rl_major_version()
-
-
-def _needs(major: int, why: str):
-    return pytest.mark.skipif(_RSL_MAJOR < major, reason=f"rsl-rl-lib {_RSL_MAJOR}: {why}")
 
 
 def _runner_cfg(**edits):
@@ -174,19 +157,16 @@ def _runner_cfg(**edits):
             {"runner_options.actor.distribution_cfg.std_range": (0.05, 2.0)},
             r"std_range=\(0.05, 2.0\)",
             id="std_range",
-            marks=_needs(5, "the v3/v4 translators drop std_range, so no algorithm sees it"),
         ),
         pytest.param(
             {"runner_options.critic.activation": "tanh"},
             r"critic.activation='tanh'.*supports only 'elu'",
             id="critic_activation",
-            marks=_needs(4, "v3 has one activation for actor and critic"),
         ),
         pytest.param(
             {"env_options.record_final_observations": False},
             r"record_final_observations=True",
             id="final_observations",
-            marks=_needs(4, "v3 hands the algorithm no env; the first rollout step refuses it instead"),
         ),
     ],
 )
@@ -196,7 +176,6 @@ def test_settings_himppo_cannot_honour_are_refused_at_construction(edit, message
         make_rsl_rl_runner(env)
 
 
-@_needs(4, "v3's runner loads model_state_dict itself, and Eden's v3 format error is the right one there")
 def test_a_checkpoint_that_is_not_this_himppos_fails_loudly_through_edens_loader(wrapped_env, tmp_path):
     runner = make_rsl_rl_runner(wrapped_env, log_dir=str(tmp_path))
     good = runner.alg.save()

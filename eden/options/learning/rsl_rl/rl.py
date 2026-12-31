@@ -212,6 +212,12 @@ class RslRlPpoAlgorithmOptions(ConfigurableOptions):
     clip_param: float = 0.2
     normalize_advantage_per_mini_batch: bool = False
     share_cnn_encoders: bool = False
+    #: Whether to use bfloat16 autocast during PPO updates (rsl-rl-lib >= 6).
+    use_mixed_precision: bool = False
+    #: Whether to run PPO ``act()`` and minibatch ``update()`` via Eden's CUDA-graphed,
+    #: sync-free :class:`~eden.learning.wrappers.rsl_rl.ppo.ppo.PPO` (rsl-rl-lib >= 6).
+    #: Checkpoints stay layout-identical to stock ``rsl_rl`` PPO.
+    use_cuda_graph: bool = False
     rnd_cfg: RslRlRndOptions | None = None
     symmetry_cfg: RslRlSymmetryOptions | None = None
 
@@ -286,6 +292,7 @@ class RslRlBaseRunnerOptions(ConfigurableOptions):
     save_interval: int = 500
     keep_last_checkpoints: int | None = 1
     check_for_nan: bool = True
+    torch_compile_mode: Literal["default", "max-autotune-no-cudagraphs"] | None = None
     experiment_name: str = ""
     run_name: str = ""
     logger: Literal["tensorboard", "neptune", "wandb"] = "wandb"

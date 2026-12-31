@@ -561,7 +561,8 @@ class G1DebugPublisher:
 
     Socket options mirror the reference publisher: small send HWM, no linger,
     non-blocking sends (a slow subscriber drops frames instead of stalling the
-    control loop).
+    control loop). Pass ``port=0`` to bind a kernel-assigned ephemeral port and
+    read it back via :attr:`port`.
     """
 
     def __init__(self, port: int = DEFAULT_DEBUG_PORT, host: str = "*") -> None:
@@ -574,6 +575,13 @@ class G1DebugPublisher:
         self._socket.setsockopt(zmq.SNDBUF, 32768)
         self._socket.setsockopt(zmq.LINGER, 0)
         self._socket.bind(f"tcp://{host}:{port}")
+        endpoint = self._socket.getsockopt_string(zmq.LAST_ENDPOINT)
+        self._port: int = int(endpoint.rsplit(":", 1)[1])
+
+    @property
+    def port(self) -> int:
+        """Bound TCP port (resolves the OS-assigned port when constructed with ``port=0``)."""
+        return self._port
 
     def publish(self, payload: dict, topic: str = DEBUG_TOPIC) -> None:
         """Send one msgpack map under ``topic``; drops the frame if no buffer space."""

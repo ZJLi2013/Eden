@@ -20,7 +20,7 @@ robot, whichever order its parts' sends arrived in.
 from __future__ import annotations
 
 import os
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -334,7 +334,7 @@ class MujocoRig:
     def __init__(
         self,
         parts: list[RigPart],
-        props: list[RigProp] = (),
+        props: Sequence[RigProp] = (),
         *,
         sim_dt: float | None = None,
         integrator: str = "implicitfast",

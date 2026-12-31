@@ -5,19 +5,22 @@ This ports ``SolverVBD._penetration_free_truncation`` (``NW/vbd:3605-3715``) for
 float32, with no float atomic.
 
 The displacement of a particle is counted from its position at the last self-contact detection, ``ref_pos``
-(Newton's ``pos_prev_collision_detection``): ``displacement`` holds the sum of the updates since then. A truncation
+(Newton's ``pos_prev_collision_detection``): ``displacement`` holds the displacement from ``ref_pos``, and
+``max_displacement`` is ``(margin + gap) * dat_conservative_bound_relaxation * 0.5`` with self-contact on and
+infinite without (:func:`max_displacement`).
 
-1. sets ``t = 1`` per particle;
-2. with self-contact, takes for each stored pair of the detection (:class:`~.self_contact.NedoSelfContactPairs`) a plane
-   between the two primitives at ``ref_pos``, placed by how fast each side moves toward it, and lowers the ``t`` of
-   each of the pair's vertices to the share of its displacement that keeps it on its side (:func:`func_planar_t`);
-   each particle keeps the smallest ``t`` of its pairs;
-3. scales each displacement by its ``t``, caps its length at ``max_displacement``, writes it back and sets
-   ``pos = ref_pos + displacement``.
+Two truncation modes share the same separating-plane solver (:func:`func_planar_truncation_from`):
 
-Step 3 shortens the whole displacement since the detection, and stays: the next iteration adds its update to the
-shortened one. ``max_displacement`` is ``(margin + gap) * dat_conservative_bound_relaxation * 0.5`` with self-contact
-on and infinite without (:func:`max_displacement`).
+- **Single-pass / P4 pass**: builds each pair's
+  separating plane at ``ref_pos`` for ``displacement``, scales ``displacement`` by the smallest ``t`` of its pairs,
+  and caps length at ``max_displacement``. During P4 initialization with ``dat_init_max_passes > 1``, environments
+  where any particle hits ``max_displacement`` flag ``refresh_a`` / ``refresh_b`` and run masked detection + refresh
+  passes toward ``target`` (matching original NeDO's 8-pass ``prepare()``) with no host readback.
+- **Incremental P7**: builds each pair's separating plane at the current
+  iterate ``origin`` (``pos_before``) for the iteration's update ``delta``, then clamps ``origin + t * delta`` along
+  the ray to stay inside the detection ball ``|pos - ref_pos| <= max_displacement`` (matching original NeDO's
+  ``dat.py:_apply_truncation``). This preserves intersection-freedom without trapping co-moving cloth layers behind a
+  stale P6 ``ref_pos``.
 
 Plane of a pair (``create_*_division_plane_closest_pt``, ``NW/pk:2195-2275``): a separating axis certified on the
 complete primitives at the reference, the first that keeps a gap of ``2 eps`` among Newton's candidates (closest
@@ -37,14 +40,15 @@ import numpy as np
 import quadrants as qd
 from genesis.utils.data import ENVS, Config, Data, DataKind, field
 
+from eden.engine.solvers.nedo.collision.colliders import func_triangle_closest_point
 from eden.engine.solvers.nedo.collision.self_contact import (
     NedoSelfContactPairs,
     NedoSelfContactTopology,
     SelfContact,
     func_closest_point_edge_edge,
-    func_triangle_closest_point,
-    ieee_kernel,
-    without_fast_math,
+    func_distance_bin,
+    func_partner,
+    func_standalone_closest_point,
 )
 from eden.engine.solvers.nedo.data import PARTICLES
 
@@ -159,36 +163,36 @@ def _closest_point_on_segment_stable(point, segment_a, segment_b):
 
 
 @qd.func
-def func_vertex_triangle_separator(vertex, triangle_a, triangle_b, triangle_c, separation_eps):
+def func_vertex_triangle_separator(
+    vertex, triangle_a, triangle_b, triangle_c, separation_eps, standalone: qd.template() = False
+):
     """``find_vertex_triangle_separator`` (``NW/rk:7741-7821``) with a zero normal hint: ``(valid, n, triangle
     support, gap)``, ``n`` pointing from the triangle toward the vertex.
     """
-    closest, _bary = func_triangle_closest_point(triangle_a, triangle_b, triangle_c, vertex)
+    # Recorded NeDO projects onto the face plane and then tests the edges.
+    # Newton uses Voronoi regions. Rounding near a feature boundary changes the separator.
+    closest = triangle_a
+    if qd.static(standalone):
+        closest, _ = func_standalone_closest_point(triangle_a, triangle_b, triangle_c, vertex)
+    else:
+        closest, _ = func_triangle_closest_point(triangle_a, triangle_b, triangle_c, vertex)
     closest_axis = vertex - closest
-    closest_axis_length = qd.sqrt(closest_axis.norm_sqr())
-    done = False
-    best_valid = False
-    best_n = qd.Vector([qd.f32(0.0), qd.f32(0.0), qd.f32(0.0)], dt=qd.f32)
-    best_triangle_support = triangle_a
-    best_gap = qd.f32(0.0)
-    if closest_axis_length >= qd.f32(2.0) * separation_eps:
-        valid, n, _vertex_support, triangle_support, gap = _certify(
-            closest_axis, vertex, vertex, 1, triangle_a, triangle_b, triangle_c, 3
-        )
-        if valid and gap >= qd.f32(2.0) * separation_eps:
-            done = True
-            best_valid = valid
-            best_n = n
-            best_triangle_support = triangle_support
-            best_gap = gap
+    best_valid, best_n, _, best_triangle_support, best_gap = _certify_unoriented(
+        closest_axis, vertex, vertex, 1, triangle_a, triangle_b, triangle_c, 3
+    )
+    done = best_valid and best_gap >= qd.f32(2.0) * separation_eps
+    if qd.static(not standalone):
+        done = done and closest_axis.norm() >= qd.f32(2.0) * separation_eps
+    if not best_valid:
+        best_n = qd.Vector.zero(qd.f32, 3)
+        best_triangle_support = triangle_a
+        best_gap = qd.f32(0.0)
     if not done:
         face_axis = _normalized_feature_cross(triangle_b - triangle_a, triangle_c - triangle_a)
         # candidate 5, the normal hint, is zero for soft self-contact and never certifies
-        for candidate_index in qd.static(range(5)):
-            candidate_axis = closest_axis
-            if qd.static(candidate_index == 1):
-                candidate_axis = face_axis
-            elif qd.static(candidate_index == 2):
+        for candidate_index in qd.static(range(1, 5)):
+            candidate_axis = face_axis
+            if qd.static(candidate_index == 2):
                 candidate_axis = face_axis.cross(triangle_b - triangle_a)
             elif qd.static(candidate_index == 3):
                 candidate_axis = face_axis.cross(triangle_c - triangle_a)
@@ -317,14 +321,20 @@ class NedoTruncationState(Data, kind=DataKind.SCRATCH, shape=(PARTICLES, ENVS)):
     """
     The truncation reference and displacement of every particle, per environment.
 
-    `ref_pos` is Newton's `pos_prev_collision_detection`, `displacement` its `particle_displacements`, and `ts_bits`
-    the bit patterns of the last truncation's `t` (view them as float32). A step sets the reference before it reads
-    it (:meth:`Truncation.reset_reference`), so the state is scratch.
+    `ref_pos` is Newton's `pos_prev_collision_detection` (the centre of the conservative ball of the last
+    self-contact detection), `displacement` the accumulated displacement from `ref_pos`, `ts_bits` the bit patterns
+    of the last truncation's `t` (view them as float32), `target` the inertial start target of P4 multi-pass DAT, and
+    `refresh_a` / `refresh_b` per-environment ping-pong flags recording whether a pass hit `max_displacement` and
+    needs another P4 self-contact detection pass. A step sets the reference before it reads it
+    (:func:`func_reset_truncation_reference`), so the state is scratch.
     """
 
     ref_pos: qd.Tensor = field((qd.f32, 3))
     displacement: qd.Tensor = field((qd.f32, 3))
     ts_bits: qd.Tensor = field(qd.i32)
+    target: qd.Tensor = field((qd.f32, 3))
+    refresh_a: qd.Tensor = field(qd.i32, shape=(ENVS,))
+    refresh_b: qd.Tensor = field(qd.i32, shape=(ENVS,))
 
 
 class TruncationSizes(Config):
@@ -344,22 +354,228 @@ def func_reset_truncation_reference(sizes: qd.template(), pos: qd.template(), st
         state.displacement[i, b] = qd.Vector([qd.f32(0.0), qd.f32(0.0), qd.f32(0.0)], dt=qd.f32)
 
 
-@ieee_kernel
-@qd.kernel
-def kernel_reset_truncation_reference(sizes: qd.template(), pos: qd.Tensor, state: NedoTruncationState):
-    func_reset_truncation_reference(sizes, pos, state)
-
-
 @qd.func
 def func_reset_ts(sizes: qd.template(), state: NedoTruncationState):
     for i, b in qd.ndrange(sizes.particles, sizes.envs):
         state.ts_bits[i, b] = ONE_BITS
 
 
-@ieee_kernel
-@qd.kernel
-def kernel_reset_ts(sizes: qd.template(), state: NedoTruncationState):
-    func_reset_ts(sizes, state)
+@qd.func
+def _trunc_env_active(masked: qd.template(), active_envs: qd.template(), b):
+    active = True
+    if qd.static(masked):
+        active = active_envs[b] != 0
+    return active
+
+
+@qd.func
+def _swept_overlap(lo, hi, other_lo, other_hi, move2, other_move2, scale, eps):
+    # NeDO DAT expands both primitive boxes by their longest proposed motion,
+    # allowing for the 5% minimum plane share, feature extent and FP32 error.
+    gap = qd.max(lo - other_hi, other_lo - hi)
+    extent = (hi - lo).max() + (other_hi - other_lo).max()
+    pad = (qd.sqrt(move2) + qd.sqrt(other_move2) + 48.0 * eps + 0.01 * extent) / 0.94 + 2e-5 * scale
+    return gap.max() <= pad
+
+
+@qd.func
+def _edge_bounds(
+    topology: NedoSelfContactTopology, pairs: NedoSelfContactPairs, origin: qd.template(), delta: qd.template(), e, b
+):
+    i = topology.edge_vertices[e, 0]
+    j = topology.edge_vertices[e, 1]
+    x, y = origin[i, b], origin[j, b]
+    lo, hi = qd.min(x, y), qd.max(x, y)
+    move2 = qd.max(delta[i, b].norm_sqr(), delta[j, b].norm_sqr())
+    scale = qd.max(qd.f32(1.0), qd.max(-lo, hi).max())
+    pairs.dat_lower[e, b] = qd.Vector([lo[0], lo[1], lo[2], move2])
+    pairs.dat_upper[e, b] = qd.Vector([hi[0], hi[1], hi[2], scale])
+
+
+@qd.func
+def _triangle_bounds(
+    topology: NedoSelfContactTopology, pairs: NedoSelfContactPairs, origin: qd.template(), delta: qd.template(), t, b
+):
+    i, j, k = topology.tri_indices[t, 0], topology.tri_indices[t, 1], topology.tri_indices[t, 2]
+    x, y, z = origin[i, b], origin[j, b], origin[k, b]
+    lo, hi = qd.min(x, qd.min(y, z)), qd.max(x, qd.max(y, z))
+    move2 = qd.max(delta[i, b].norm_sqr(), qd.max(delta[j, b].norm_sqr(), delta[k, b].norm_sqr()))
+    scale = qd.max(qd.f32(1.0), qd.max(-lo, hi).max())
+    pairs.tri_lower[t, b] = qd.Vector([lo[0], lo[1], lo[2], move2])
+    pairs.tri_upper[t, b] = qd.Vector([hi[0], hi[1], hi[2], scale])
+
+
+@qd.func
+def _triangle_overlap(pairs: NedoSelfContactPairs, x, dx, t, b):
+    lo, hi = pairs.tri_lower[t, b], pairs.tri_upper[t, b]
+    scale = qd.max(qd.abs(x).max(), hi[3])
+    eps = func_dat_separation_epsilon(scale)
+    return _swept_overlap(x, x, lo.xyz, hi.xyz, dx.norm_sqr(), lo[3], scale, eps)
+
+
+@qd.func
+def _edge_overlap(pairs: NedoSelfContactPairs, e, f, b):
+    lo, hi = pairs.dat_lower[e, b], pairs.dat_upper[e, b]
+    other_lo, other_hi = pairs.dat_lower[f, b], pairs.dat_upper[f, b]
+    scale = qd.max(hi[3], other_hi[3])
+    eps = func_dat_separation_epsilon(scale)
+    return _swept_overlap(lo.xyz, hi.xyz, other_lo.xyz, other_hi.xyz, lo[3], other_lo[3], scale, eps)
+
+
+@qd.func
+def func_planar_truncation_from(
+    sizes: qd.template(),
+    topology: NedoSelfContactTopology,
+    pairs: NedoSelfContactPairs,
+    origin: qd.template(),
+    delta: qd.template(),
+    ts_bits: qd.template(),
+    gamma: qd.template(),
+    masked: qd.template() = False,
+    active_envs: qd.template() = None,
+    reset_limits: qd.template() = True,
+    reach: qd.template() = None,
+    bounded: qd.template() = False,
+    snapshot: qd.template() = None,
+):
+    """Planar Divide-and-Truncate against stored pairs: build each pair's separating plane at ``origin`` (either the
+    detection reference or the current iterate ``pos_before`` for incremental DAT) and lower ``ts_bits`` for each
+    vertex's displacement ``delta``. When ``masked`` is True, environments with ``active_envs[b] == 0`` are left
+    untouched.
+    """
+    # Joint DAT can lower the same limits with a second set of pairs.
+    if qd.static(reset_limits):
+        for i, b in qd.ndrange(sizes.particles, sizes.envs):
+            if _trunc_env_active(masked, active_envs, b):
+                ts_bits[i, b] = ONE_BITS
+
+    if qd.static(sizes.scatter):
+        # Origins and proposals change even when the contact list is reused.
+        for i, b in qd.ndrange(qd.static(max(sizes.edges, sizes.tris)), sizes.envs):
+            if _trunc_env_active(masked, active_envs, b):
+                if i < sizes.edges:
+                    _edge_bounds(topology, pairs, origin, delta, i, b)
+                if i < sizes.tris:
+                    _triangle_bounds(topology, pairs, origin, delta, i, b)
+
+    # Thread j of an environment holds edge-edge slot j and vertex-triangle slot j: the loop spans the larger slot
+    # count, never more than ee_edge or vt_tri holds, so its i32 bound fits wherever those arrays do (the sum of
+    # both counts passed i32 at cloth_sphere B=4096)
+    for j, b in qd.ndrange(
+        qd.static(max(sizes.ee_rows * sizes.ee_lanes, sizes.particles * sizes.vt_lanes)), sizes.envs
+    ):
+        if _trunc_env_active(masked, active_envs, b):
+            if j < sizes.ee_rows * sizes.ee_lanes:
+                e1 = j // sizes.ee_lanes
+                k = j % sizes.ee_lanes
+                limit = qd.min(pairs.ee_count[e1, b], sizes.ee_capacity)
+                if qd.static(sizes.bin_um > 0 and bounded):
+                    a = topology.edge_vertices[e1, 0]
+                    c = topology.edge_vertices[e1, 1]
+                    drift = qd.max(
+                        qd.abs(origin[a, b] - snapshot[a, b]).max(), qd.abs(origin[c, b] - snapshot[c, b]).max()
+                    )
+                    # Half the global two-sided reach covers any partner.
+                    # Use the same margins on the row's actual drift and motion.
+                    motion = qd.sqrt(pairs.dat_lower[e1, b][3])
+                    bound = 0.5 * qd.bit_cast(reach[b], qd.f32) + 1.03 * drift + 1.07 * motion
+                    limit = pairs.ee_ends[e1, b, func_distance_bin(bound, sizes.bin_um)]
+                while k < limit:
+                    e2 = func_partner(pairs.ee_edge, pairs.ee_offset, sizes.ee_stride, sizes.counting, e1, k, b)
+                    candidate = True
+                    if qd.static(sizes.scatter):
+                        candidate = _edge_overlap(pairs, e1, e2, b)
+                    if candidate:
+                        i1 = topology.edge_vertices[e1, 0]
+                        i2 = topology.edge_vertices[e1, 1]
+                        j1 = topology.edge_vertices[e2, 0]
+                        j2 = topology.edge_vertices[e2, 1]
+                        x1 = origin[i1, b]
+                        x2 = origin[i2, b]
+                        y1 = origin[j1, b]
+                        y2 = origin[j2, b]
+                        dx1 = delta[i1, b]
+                        dx2 = delta[i2, b]
+                        dy1 = delta[j1, b]
+                        dy2 = delta[j2, b]
+                        # create_edge_edge_division_plane_closest_pt (NW/pk:2234-2275): n points toward edge e1
+                        scale = _coordinate_scale(x1, x2, y1, y2)
+                        eps = func_dat_separation_epsilon(scale)
+                        check = True
+                        if qd.static(sizes.standalone and sizes.counting and not sizes.scatter):
+                            check = _swept_overlap(
+                                qd.min(x1, x2),
+                                qd.max(x1, x2),
+                                qd.min(y1, y2),
+                                qd.max(y1, y2),
+                                qd.max(dx1.norm_sqr(), dx2.norm_sqr()),
+                                qd.max(dy1.norm_sqr(), dy2.norm_sqr()),
+                                scale,
+                                eps,
+                            )
+                        if check:
+                            valid, n, edge1_support, gap = func_edge_edge_separator(x1, x2, y1, y2, eps)
+                            if valid:
+                                approach_e1 = qd.max(qd.max(-n.dot(dx1), -n.dot(dx2)), qd.f32(0.0))
+                                approach_e2 = qd.max(qd.max(n.dot(dy1), n.dot(dy2)), qd.f32(0.0))
+                                d = func_place_division_plane(n, edge1_support, gap, approach_e1, approach_e2, eps)
+                                _lower_t(ts_bits, i1, b, func_planar_t(x1, dx1, n, d, gamma, eps))
+                                _lower_t(ts_bits, i2, b, func_planar_t(x2, dx2, n, d, gamma, eps))
+                                _lower_t(ts_bits, j1, b, func_planar_t(y1, dy1, -n, d, gamma, eps))
+                                _lower_t(ts_bits, j2, b, func_planar_t(y2, dy2, -n, d, gamma, eps))
+                    k += sizes.ee_lanes
+            if j < sizes.particles * sizes.vt_lanes:
+                v = j // sizes.vt_lanes
+                k = j % sizes.vt_lanes
+                limit = qd.min(pairs.vt_count[v, b], sizes.vt_capacity)
+                if qd.static(sizes.bin_um > 0 and bounded):
+                    drift = qd.abs(origin[v, b] - snapshot[v, b]).max()
+                    motion = qd.sqrt(delta[v, b].norm_sqr())
+                    bound = 0.5 * qd.bit_cast(reach[b], qd.f32) + 1.03 * drift + 1.07 * motion
+                    limit = pairs.vt_ends[v, b, func_distance_bin(bound, sizes.bin_um)]
+                while k < limit:
+                    tri = func_partner(pairs.vt_tri, pairs.vt_offset, sizes.vt_stride, sizes.counting, v, k, b)
+                    candidate = True
+                    if qd.static(sizes.scatter):
+                        candidate = _triangle_overlap(pairs, origin[v, b], delta[v, b], tri, b)
+                    if candidate:
+                        ta = topology.tri_indices[tri, 0]
+                        tb = topology.tri_indices[tri, 1]
+                        tc = topology.tri_indices[tri, 2]
+                        x = origin[v, b]
+                        t1 = origin[ta, b]
+                        t2 = origin[tb, b]
+                        t3 = origin[tc, b]
+                        dx = delta[v, b]
+                        d1 = delta[ta, b]
+                        d2 = delta[tb, b]
+                        d3 = delta[tc, b]
+                        # create_vertex_triangle_division_plane_closest_pt (NW/pk:2195-2231): n points toward the vertex
+                        scale = _coordinate_scale(x, t1, t2, t3)
+                        eps = func_dat_separation_epsilon(scale)
+                        check = True
+                        if qd.static(sizes.standalone and sizes.counting and not sizes.scatter):
+                            check = _swept_overlap(
+                                x,
+                                x,
+                                qd.min(t1, qd.min(t2, t3)),
+                                qd.max(t1, qd.max(t2, t3)),
+                                dx.norm_sqr(),
+                                qd.max(d1.norm_sqr(), qd.max(d2.norm_sqr(), d3.norm_sqr())),
+                                scale,
+                                eps,
+                            )
+                        if check:
+                            valid, n, triangle_support, gap = func_vertex_triangle_separator(x, t1, t2, t3, eps)
+                            if valid:
+                                approach_v = qd.max(-n.dot(dx), qd.f32(0.0))
+                                approach_t = qd.max(qd.max(qd.max(n.dot(d1), n.dot(d2)), n.dot(d3)), qd.f32(0.0))
+                                d = func_place_division_plane(n, triangle_support, gap, approach_v, approach_t, eps)
+                                _lower_t(ts_bits, v, b, func_planar_t(x, dx, n, d, gamma, eps))
+                                _lower_t(ts_bits, ta, b, func_planar_t(t1, d1, -n, d, gamma, eps))
+                                _lower_t(ts_bits, tb, b, func_planar_t(t2, d2, -n, d, gamma, eps))
+                                _lower_t(ts_bits, tc, b, func_planar_t(t3, d3, -n, d, gamma, eps))
+                    k += sizes.vt_lanes
 
 
 @qd.func
@@ -373,82 +589,7 @@ def func_planar_truncation(
     """``apply_planar_truncation_parallel_by_collision`` (``NW/pk:2278-2410``): the ``t`` of every stored pair's
     vertices against the pair's plane at ``ref_pos``, the smallest per particle in ``ts_bits``.
     """
-    for i, b in qd.ndrange(sizes.particles, sizes.envs):
-        state.ts_bits[i, b] = ONE_BITS
-
-    # Thread j of an environment holds edge-edge slot j and vertex-triangle slot j: the loop spans the larger slot
-    # count, never more than ee_edge or vt_tri holds, so its i32 bound fits wherever those arrays do (the sum of
-    # both counts passed i32 at cloth_sphere B=4096)
-    for j, b in qd.ndrange(
-        qd.static(max(sizes.edges * sizes.ee_capacity, sizes.particles * sizes.vt_capacity)), sizes.envs
-    ):
-        if j < sizes.edges * sizes.ee_capacity:
-            e1 = j // sizes.ee_capacity
-            k = j % sizes.ee_capacity
-            if k < qd.min(pairs.ee_count[e1, b], sizes.ee_capacity):
-                e2 = pairs.ee_edge[e1, k, b]
-                i1 = topology.edge_vertices[e1, 0]
-                i2 = topology.edge_vertices[e1, 1]
-                j1 = topology.edge_vertices[e2, 0]
-                j2 = topology.edge_vertices[e2, 1]
-                x1 = state.ref_pos[i1, b]
-                x2 = state.ref_pos[i2, b]
-                y1 = state.ref_pos[j1, b]
-                y2 = state.ref_pos[j2, b]
-                dx1 = state.displacement[i1, b]
-                dx2 = state.displacement[i2, b]
-                dy1 = state.displacement[j1, b]
-                dy2 = state.displacement[j2, b]
-                # create_edge_edge_division_plane_closest_pt (NW/pk:2234-2275): n points toward edge e1
-                eps = func_dat_separation_epsilon(_coordinate_scale(x1, x2, y1, y2))
-                valid, n, edge1_support, gap = func_edge_edge_separator(x1, x2, y1, y2, eps)
-                if valid:
-                    approach_e1 = qd.max(qd.max(-n.dot(dx1), -n.dot(dx2)), qd.f32(0.0))
-                    approach_e2 = qd.max(qd.max(n.dot(dy1), n.dot(dy2)), qd.f32(0.0))
-                    d = func_place_division_plane(n, edge1_support, gap, approach_e1, approach_e2, eps)
-                    _lower_t(state.ts_bits, i1, b, func_planar_t(x1, dx1, n, d, gamma, eps))
-                    _lower_t(state.ts_bits, i2, b, func_planar_t(x2, dx2, n, d, gamma, eps))
-                    _lower_t(state.ts_bits, j1, b, func_planar_t(y1, dy1, -n, d, gamma, eps))
-                    _lower_t(state.ts_bits, j2, b, func_planar_t(y2, dy2, -n, d, gamma, eps))
-        if j < sizes.particles * sizes.vt_capacity:
-            v = j // sizes.vt_capacity
-            k = j % sizes.vt_capacity
-            if k < qd.min(pairs.vt_count[v, b], sizes.vt_capacity):
-                tri = pairs.vt_tri[v, k, b]
-                ta = topology.tri_indices[tri, 0]
-                tb = topology.tri_indices[tri, 1]
-                tc = topology.tri_indices[tri, 2]
-                x = state.ref_pos[v, b]
-                t1 = state.ref_pos[ta, b]
-                t2 = state.ref_pos[tb, b]
-                t3 = state.ref_pos[tc, b]
-                dx = state.displacement[v, b]
-                d1 = state.displacement[ta, b]
-                d2 = state.displacement[tb, b]
-                d3 = state.displacement[tc, b]
-                # create_vertex_triangle_division_plane_closest_pt (NW/pk:2195-2231): n points toward the vertex
-                eps = func_dat_separation_epsilon(_coordinate_scale(x, t1, t2, t3))
-                valid, n, triangle_support, gap = func_vertex_triangle_separator(x, t1, t2, t3, eps)
-                if valid:
-                    approach_v = qd.max(-n.dot(dx), qd.f32(0.0))
-                    approach_t = qd.max(qd.max(qd.max(n.dot(d1), n.dot(d2)), n.dot(d3)), qd.f32(0.0))
-                    d = func_place_division_plane(n, triangle_support, gap, approach_v, approach_t, eps)
-                    _lower_t(state.ts_bits, v, b, func_planar_t(x, dx, n, d, gamma, eps))
-                    _lower_t(state.ts_bits, ta, b, func_planar_t(t1, d1, -n, d, gamma, eps))
-                    _lower_t(state.ts_bits, tb, b, func_planar_t(t2, d2, -n, d, gamma, eps))
-                    _lower_t(state.ts_bits, tc, b, func_planar_t(t3, d3, -n, d, gamma, eps))
-
-
-@ieee_kernel
-@qd.kernel
-def kernel_planar_truncation(
-    sizes: qd.template(),
-    topology: NedoSelfContactTopology,
-    pairs: NedoSelfContactPairs,
-    state: NedoTruncationState,
-    gamma: qd.f32,
-):
-    func_planar_truncation(sizes, topology, pairs, state, gamma)
+    func_planar_truncation_from(sizes, topology, pairs, state.ref_pos, state.displacement, state.ts_bits, gamma)
 
 
 @qd.func
@@ -471,10 +612,108 @@ def func_apply_truncation(
         pos[i, b] = state.ref_pos[i, b] + d
 
 
-@ieee_kernel
-@qd.kernel
-def kernel_apply_truncation(sizes: qd.template(), state: NedoTruncationState, pos: qd.Tensor, max_displacement: qd.f32):
-    func_apply_truncation(sizes, state, pos, max_displacement)
+@qd.func
+def func_incremental_position(
+    state: NedoTruncationState,
+    origin: qd.template(),
+    delta: qd.template(),
+    max_displacement: qd.template(),
+    track_refresh: qd.template(),
+    i,
+    b,
+):
+    t = qd.bit_cast(state.ts_bits[i, b], qd.f32)
+    direction = delta[i, b] * t
+    offset = origin[i, b] - state.ref_pos[i, b]
+    a = direction.dot(direction)
+    end = offset + direction
+    budget = qd.f32(1.0)
+    if qd.sqrt(end.norm_sqr()) > max_displacement and a > qd.f32(0.0):
+        b_coef = qd.f32(2.0) * offset.dot(direction)
+        c_coef = offset.dot(offset) - max_displacement * max_displacement
+        disc = qd.sqrt(qd.max(b_coef * b_coef - qd.f32(4.0) * a * c_coef, qd.f32(0.0)))
+        root = qd.f32(0.0)
+        if b_coef >= qd.f32(0.0):
+            root = -qd.f32(2.0) * c_coef / qd.max(b_coef + disc, qd.f32(1.0e-30))
+        else:
+            root = (-b_coef + disc) / qd.max(qd.f32(2.0) * a, qd.f32(1.0e-30))
+        budget = qd.min(qd.max(root, qd.f32(0.0)), qd.f32(1.0))
+    new_pos = origin[i, b] + direction * budget
+    displacement = new_pos - state.ref_pos[i, b]
+    state.displacement[i, b] = displacement
+    if qd.static(track_refresh):
+        # A rounded position can lie just inside the radius even after clipping.
+        limit = max_displacement * qd.f32(0.999999)
+        if budget < 1.0 or displacement.norm_sqr() >= limit * limit:
+            qd.atomic_max(state.refresh_a[b], 1)
+    return new_pos
+
+
+@qd.func
+def func_apply_incremental_truncation(
+    sizes: qd.template(),
+    state: NedoTruncationState,
+    origin: qd.template(),
+    delta: qd.template(),
+    pos: qd.template(),
+    max_displacement: qd.template(),
+    track_refresh: qd.template(),
+):
+    """Incremental DAT step from ``origin`` along ``delta * t``, clamped along the ray to stay inside the conservative
+    ball ``|pos - ref_pos| <= max_displacement`` (matching ``zhojyu/nedo`` ``dat.py:_apply_truncation``). Keeps every
+    vertex on its side of the ``origin`` separating planes and inside the detection ball, so the update is
+    intersection-free without locking layers behind a stale ``ref_pos``.
+    """
+    if qd.static(track_refresh):
+        for b in range(sizes.envs):
+            state.refresh_a[b] = 0
+    for i, b in qd.ndrange(sizes.particles, sizes.envs):
+        pos[i, b] = func_incremental_position(state, origin, delta, max_displacement, track_refresh, i, b)
+
+
+@qd.func
+def func_p4_prepare_pass(
+    sizes: qd.template(),
+    pos: qd.template(),
+    state: NedoTruncationState,
+    active_envs: qd.template(),
+    next_refresh: qd.template(),
+):
+    """Start a P4 DAT refresh pass for environments with ``active_envs[b] != 0``: reset ``ref_pos`` to the current
+    ``pos``, set ``displacement`` to the remaining distance ``target - pos``, and clear ``next_refresh``.
+    """
+    for i, b in qd.ndrange(sizes.particles, sizes.envs):
+        if i == 0:
+            next_refresh[b] = 0
+        if active_envs[b] != 0:
+            p = pos[i, b]
+            state.ref_pos[i, b] = p
+            state.displacement[i, b] = state.target[i, b] - p
+
+
+@qd.func
+def func_apply_p4_truncation(
+    sizes: qd.template(),
+    state: NedoTruncationState,
+    pos: qd.template(),
+    max_displacement: qd.template(),
+    masked: qd.template(),
+    active_envs: qd.template(),
+    next_refresh: qd.template(),
+):
+    """Apply one P4 DAT pass for active environments and flag ``next_refresh[b] = 1`` whenever any particle hits
+    ``max_displacement`` and needs another detection + truncation pass.
+    """
+    for i, b in qd.ndrange(sizes.particles, sizes.envs):
+        if _trunc_env_active(masked, active_envs, b):
+            t = qd.bit_cast(state.ts_bits[i, b], qd.f32)
+            d = state.displacement[i, b] * t
+            length = qd.sqrt(d.norm_sqr())
+            if length > max_displacement:
+                d = d * max_displacement / length
+                qd.atomic_max(next_refresh[b], 1)
+            state.displacement[i, b] = d
+            pos[i, b] = state.ref_pos[i, b] + d
 
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -490,12 +729,6 @@ class Truncation:
         self_contact: the :class:`~.self_contact.SelfContact` whose pairs truncate, or None (no planar pass, no
             length cap).
         relaxation: ``dat_conservative_bound_relaxation`` (``gamma``), in (0, 1).
-
-    Use, per step (spec 1.4 to 1.6)::
-
-        truncation.reset_reference(pos)     # after each self-contact detection, or at P4 without self-contact
-        ... displacement += update          # the stepper, on truncation.state.displacement
-        truncation.truncate(pos)            # pos = ref_pos + truncated displacement
     """
 
     def __init__(self, n_particles: int, n_envs: int, self_contact: SelfContact | None, relaxation: float = 0.85):
@@ -521,22 +754,3 @@ class Truncation:
         )
         self.state = NedoTruncationState(sizes={"particles": n_particles, "envs": n_envs}, env_first=False)
         self.sizes = TruncationSizes(particles=int(n_particles), envs=int(n_envs))
-
-    def reset_reference(self, pos: qd.Tensor) -> None:
-        """Set the reference to ``pos`` and the displacement to zero."""
-        with without_fast_math():
-            kernel_reset_truncation_reference(self.sizes, pos, self.state)
-
-    def truncate(self, pos: qd.Tensor) -> None:
-        """Truncate the displacement against the pairs of the last detection and write ``pos``."""
-        with without_fast_math():
-            if self.self_contact is None:
-                kernel_reset_ts(self.sizes, self.state)
-            else:
-                sc = self.self_contact
-                kernel_planar_truncation(sc.sizes, sc.topology_data, sc.pairs, self.state, self.relaxation)
-            kernel_apply_truncation(self.sizes, self.state, pos, self.max_displacement)
-
-    def ts(self) -> np.ndarray:
-        """The ``t`` of the last truncation, [N, B] float32 (copies device memory)."""
-        return np.ascontiguousarray(self.state.ts_bits.to_numpy()).view(np.float32)

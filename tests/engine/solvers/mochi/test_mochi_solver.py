@@ -13,7 +13,9 @@ from genesis.utils.misc import qd_to_torch, tensor_to_array
 
 from eden.engine.solvers.mochi import MochiOptions, create_mochi_scene
 from eden.engine.solvers.mochi import materials as mochi_materials
-from tests.engine.solvers.mochi.benchmark import scenes
+from eden.engine.solvers.mochi.data import SOLVE_STATUS
+from eden.engine.solvers.mochi.newton import kernel_convergence_check, kernel_linesearch_decide, kernel_residual_norms
+from eden.utils.assets import get_asset_path
 from tests.engine.solvers.mochi.conftest import load_reference, mochi_to_genesis
 from tests.support.asserts import assert_allclose, assert_array_equal
 
@@ -485,13 +487,24 @@ def _normal_damping_for_restitution(restitution, impact_speed):
 
 
 @pytest.mark.precision("64")
-@pytest.mark.parametrize("restitution, speed", [(0.3, 1.0), (0.6, 3.0), (1.0, 1.0)])
-def test_coefficient_of_restitution_from_normal_damping(restitution, speed, show_viewer):
+@pytest.mark.parametrize(
+    "restitution, speed, linesearch_type",
+    [
+        (0.3, 1.0, "residual_norm"),
+        (0.6, 3.0, "residual_norm"),
+        (1.0, 1.0, "residual_norm"),
+        (0.6, 3.0, "armijo"),
+        (0.6, 3.0, "wolfe_weak"),
+        (0.6, 3.0, "wolfe_strong"),
+    ],
+)
+def test_coefficient_of_restitution_from_normal_damping(restitution, speed, linesearch_type, show_viewer):
     scene = _mochi_scene(
         show_viewer,
         1e-4,
         gravity=(0.0, 0.0, 0.0),
         integrator="bdf2",
+        linesearch_type=linesearch_type,
         implicit_normal_force_for_dissipation=True,
         n_newton_iterations=8,
     )
@@ -607,10 +620,43 @@ MOCHI_PROBE = {
 }
 
 
+def _build_fp32_parity_scene(scene_name, show_viewer):
+    """Build the mochi tetrahedral duck or self-colliding t-shirt drop scene for fp32 parity regression checks."""
+    if scene_name == "soft_duck":
+        scene = _mochi_scene(show_viewer, dt=1.0 / 60.0, gravity=(0.0, 0.0, -9.8), n_newton_iterations=20)
+        scene.add_entity(gs.morphs.Plane(), material=mochi_materials.Rigid())
+        body = scene.add_entity(
+            gs.morphs.Mesh(file=get_asset_path("objects/mochi/duck_1899.node"), pos=(-0.5, 1.0, 1.0)),
+            material=mochi_materials.Elastic(E=1e5, nu=0.45, rho=1000.0),
+        )
+        scene.build(n_envs=1)
+        return scene, lambda: float(tensor_to_array(body.get_vertices_position()).reshape(-1, 3)[:, 2].min())
+
+    if scene_name == "cloth_tshirt":
+        scene = _mochi_scene(
+            show_viewer,
+            dt=1.0 / 60.0,
+            gravity=(0.0, 0.0, -9.8),
+            n_newton_iterations=2,
+            implicit_normal_force_for_dissipation=True,
+        )
+        scene.add_entity(gs.morphs.Plane(), material=mochi_materials.Rigid())
+        body = scene.add_entity(
+            gs.morphs.Mesh(file=get_asset_path("objects/mochi/tshirt_3593.obj"), pos=(-0.5, 0.0, 0.1)),
+            material=mochi_materials.Shell(
+                E=1e5, nu=0.25, rho=1000.0, thickness=2e-3, collider_radius=1.5e-2, self_contact=True
+            ),
+        )
+        scene.build(n_envs=1)
+        return scene, lambda: float(tensor_to_array(body.get_vertices_position()).reshape(-1, 3)[:, 2].max())
+
+    raise ValueError(f"Unknown fp32 parity scene {scene_name!r}")
+
+
 @pytest.mark.precision("32")
 @pytest.mark.parametrize("scene_name", sorted(MOCHI_PROBE))
 def test_fp32_probe_within_mochi_floor(scene_name, show_viewer):
-    scene, probe = scenes.build_genesis(scene_name, n_envs=1, show_viewer=show_viewer)
+    scene, probe = _build_fp32_parity_scene(scene_name, show_viewer)
     for _ in range(5 + 3 * 30):
         scene.step()
     reference, floor = MOCHI_PROBE[scene_name]
@@ -654,8 +700,10 @@ scene = create_mochi_scene(
 )
 scene.add_entity(gs.morphs.Plane(), material=mochi_materials.Rigid())
 scene.add_entity(gs.morphs.Box(size=(0.3, 0.3, 0.3), pos=(0.0, 0.0, 0.15), fixed=True), material=mochi_materials.Rigid())
+# Offset slightly off-center so no diagonal vertex lands on the box's 45-degree interior medial plane (|x| == |y|),
+# where a 1e-16 atomic accumulation difference between thread counts would flip the box SDF normal by 90 degrees.
 cloth = scene.add_entity(
-    gs.morphs.Mesh(file=obj_path, pos=(0.0, 0.0, 0.6)),
+    gs.morphs.Mesh(file=obj_path, pos=(0.02, 0.01, 0.6)),
     material=mochi_materials.Shell(
         E=2e4, nu=0.3, rho=200.0, thickness=2e-3, friction=0.6, collider_radius=0.02, penalty_coefficient=1e7
     ),
@@ -683,3 +731,325 @@ def test_threaded_pipeline_matches_single_thread(tmp_path):
         subprocess.run([sys.executable, script_path, out_path, str(cpu_threads)], check=True, env=env, timeout=1200)
         trajectories[cpu_threads] = np.load(out_path)
     np.testing.assert_allclose(trajectories[8], trajectories[1], rtol=1e-6, atol=1e-6)
+
+
+def test_phase2_options_validation():
+    opts = MochiOptions(
+        linesearch_type="wolfe_strong",
+        n_linesearch_iterations=8,
+        linesearch_wolfe1=1e-4,
+        linesearch_wolfe2=0.9,
+        newton_rel_tol=0.0,
+        pcg_stopping_norm="residual_per_actor_weighted",
+    )
+    assert opts.linesearch_type == "wolfe_strong"
+    assert opts.newton_rel_tol == 0.0
+    assert opts.pcg_stopping_norm == "residual_per_actor_weighted"
+
+    with pytest.raises(gs.GenesisException, match="linesearch_wolfe2"):
+        MochiOptions(linesearch_wolfe1=0.5, linesearch_wolfe2=0.5)
+    with pytest.raises(gs.GenesisException, match="linesearch_wolfe2"):
+        MochiOptions(linesearch_wolfe1=1e-4, linesearch_wolfe2=1.0)
+    with pytest.raises(gs.GenesisException, match="linesearch_wolfe1"):
+        MochiOptions(linesearch_wolfe1=1.0, linesearch_wolfe2=0.9)
+
+
+@pytest.mark.precision("32")
+def test_armijo_rejects_rounded_tie_with_uphill_slope(show_viewer):
+    scene = _mochi_scene(show_viewer, 0.01, linesearch_type="armijo")
+    scene.add_entity(gs.morphs.Box(size=(1.0, 1.0, 1.0)), material=mochi_materials.Rigid(penalty_coefficient=1e6))
+    scene.build()
+    solver = scene.mochi_solver
+    state = solver.mochi_state
+    # A quadratic with slopes -0.01 and +0.03 increases by 0.01. At 1e6 both that increase
+    # and the required 1e-6 decrease round away in float32.
+    state.is_active.fill(True)
+    state.ls_is_done.fill(False)
+    state.ls_accept_next.fill(False)
+    state.ls_alpha.fill(1.0)
+    state.obj_ref.fill(1e6)
+    state.obj.fill(1e6 + 0.01)
+    state.ls_slope.fill(-0.01)
+    state.ls_dx_norm_sq.fill(1.0)
+    state.dx.fill(0.0)
+    state.res.fill(0.0)
+    state.dx[0, 0] = -1.0
+    state.res[0, 0] = 0.03
+    state.res_norm0.fill(0.01)
+    state.res_norm_sq.fill(0.03**2)
+    state.non_pot_res.fill(0.0)
+    state.non_pot_obj.fill(0.0)
+    state.ls_non_pot_obj_ref.fill(0.0)
+    state.ls_non_pot_slope_ref.fill(0.0)
+    kernel_linesearch_decide(
+        solver.rigid_info,
+        solver.mochi_info,
+        state,
+        solver.soft_state,
+        solver.rigid_config,
+        solver.mochi_config,
+        False,
+        False,
+    )
+    assert state.ls_alpha.to_numpy()[0] == 0.5
+
+
+@pytest.mark.precision("64")
+@pytest.mark.parametrize("linesearch_type", ["armijo", "wolfe_weak", "wolfe_strong"])
+def test_final_trial_respects_relative_explosion_limit(linesearch_type, show_viewer):
+    scene = _mochi_scene(show_viewer, 0.01, linesearch_type=linesearch_type, explosion_rel_tol=2.0)
+    scene.add_entity(gs.morphs.Box(size=(1.0, 1.0, 1.0)), material=mochi_materials.Rigid())
+    scene.build()
+    solver = scene.mochi_solver
+    state = solver.mochi_state
+    # The residual moves to a low-weight direction. Its weighted norm passes the absolute
+    # convergence test (0.0003 < 0.001), but its unweighted norm triples.
+    state.is_active.fill(True)
+    state.ls_is_done.fill(False)
+    state.ls_accept_next.fill(False)
+    state.ls_alpha.fill(1.0)
+    state.ls_alpha_min.fill(0.0)
+    state.obj_ref.fill(20.0)
+    state.obj.fill(19.5)
+    state.ls_slope.fill(-1.0)
+    state.ls_dx_norm_sq.fill(1.0)
+    state.dx.fill(0.0)
+    state.dx[0, 0] = -1.0
+    state.res_norm0.fill(1.0)
+    state.conv_w.fill(1.0)
+    state.conv_w[1, 0] = 1e-8
+    state.res.fill(0.0)
+    state.res[1, 0] = 3.0
+    state.non_pot_res.fill(0.0)
+    state.non_pot_obj.fill(0.0)
+    state.ls_non_pot_obj_ref.fill(0.0)
+    state.ls_non_pot_slope_ref.fill(0.0)
+    solver.island_state.nodes_res_norm0_w.fill(1.0)
+    kernel_residual_norms(state, solver.island_state, solver.rigid_config, solver.mochi_config, True)
+    kernel_linesearch_decide(
+        solver.rigid_info,
+        solver.mochi_info,
+        state,
+        solver.soft_state,
+        solver.rigid_config,
+        solver.mochi_config,
+        False,
+        True,
+    )
+    assert state.ls_is_done.to_numpy()[0]
+    kernel_convergence_check(solver.mochi_info, state, solver.island_state, solver.rigid_config, True, solver._errno)
+    assert int(state.status.to_numpy()[0]) == SOLVE_STATUS.DIVERGED
+    assert solver.get_error_envs_mask()[0]
+
+
+@pytest.mark.precision("64")
+@pytest.mark.parametrize(("abs_tol", "stop_after_one"), [(20.0, True), (0.2, False)])
+def test_weighted_pcg_absolute_tolerance(show_viewer, abs_tol, stop_after_one):
+    # Off-center contact couples translation and rotation. After one PCG step the normalized
+    # residual is about 0.08, but the actor's weighted residual before normalization is about 10.8.
+    scene = _mochi_scene(
+        show_viewer,
+        0.01,
+        gravity=(0.0, 0.0, 0.0),
+        linear_solver="pcg",
+        pcg_stopping_norm="residual_per_actor_weighted",
+        linear_tolerance_strategy="constant",
+        pcg_abs_tol=abs_tol,
+        n_newton_iterations=1,
+    )
+    scene.add_entity(gs.morphs.Plane(), material=mochi_materials.Rigid(penalty_coefficient=1e8, friction=0.0))
+    scene.add_entity(
+        gs.morphs.Box(size=(0.2, 0.4, 0.6), pos=(0.0, 0.0, 0.3), euler=(45.0, 0.0, 0.0)),
+        material=mochi_materials.Rigid(rho=1000.0, penalty_coefficient=1e8, friction=0.0),
+    )
+    scene.build()
+    scene.step()
+    solver = scene.mochi_solver
+    iterations = int(solver.get_convergence_info()["n_pcg_iter"][0])
+    # The plane has no DOFs, so all residual entries belong to the box.
+    residual = solver.mochi_state.pcg_r.to_numpy()[:, 0]
+    weights = solver.mochi_state.conv_w.to_numpy()[:, 0]
+    assert np.sqrt(weights @ (residual**2)) <= abs_tol
+    if stop_after_one:
+        assert iterations == 1
+    else:
+        assert iterations > 1
+
+
+@pytest.mark.precision("64")
+@pytest.mark.parametrize("linesearch_type", ["armijo", "wolfe_weak", "wolfe_strong"])
+def test_merit_line_searches_with_dissipation_and_newton_euler(linesearch_type, show_viewer):
+    """Armijo, WolfeWeak, and WolfeStrong with work-corrected non-potential merit converge cleanly on sliding
+    friction and Newton-Euler rotation under an applied torque.
+    """
+    # 1. Sliding Coulomb friction + stopping distance.
+    dt = 0.01
+    mu = 0.5
+    scene = _mochi_scene(
+        show_viewer,
+        dt,
+        n_newton_iterations=12,
+        linesearch_type=linesearch_type,
+        n_linesearch_iterations=8,
+        newton_rel_tol=0.0,
+        friction_model="cinf",
+    )
+    scene.add_entity(gs.morphs.Plane(), material=mochi_materials.Rigid(friction=mu))
+    box = scene.add_entity(
+        gs.morphs.Box(size=(0.4, 0.4, 0.05), pos=(0.0, 0.0, 0.025)), material=mochi_materials.Rigid(friction=mu)
+    )
+    scene.build()
+    for _ in range(15):
+        scene.step()
+    box.set_dofs_velocity([2.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    for _ in range(60):
+        scene.step()
+        info = scene.mochi_solver.get_convergence_info()
+        assert int(info["status"][0]) == 1
+    assert_allclose(box.get_vel(), 0.0, atol=1e-4)
+    assert abs(float(tensor_to_array(box.get_pos())[0]) - 0.4) < 0.025
+
+    # 2. Newton-Euler rotational inertia (non-potential gyroscopic term) with non-zero external torque.
+    scene_rot = _mochi_scene(
+        show_viewer,
+        dt,
+        gravity=(0.0, 0.0, 0.0),
+        integrator="bdf2",
+        use_newton_euler_inertia=True,
+        linesearch_type=linesearch_type,
+        n_linesearch_iterations=8,
+        newton_rel_tol=0.0,
+        n_newton_iterations=8,
+    )
+    spinner = scene_rot.add_entity(
+        gs.morphs.Box(size=(0.2, 0.4, 0.6), pos=(0.0, 0.0, 1.0)), material=mochi_materials.Rigid(has_gravity=False)
+    )
+    scene_rot.build()
+    spinner.control_dofs_force(np.array([0.0, 0.0, 0.0, 0.0, 0.0, 2.0]))
+    scene_rot.step()
+    assert float(tensor_to_array(spinner.get_ang())[2]) > 0.0
+    # On this principal axis the projected inertial torque and the applied torque must both enter the work.
+    state = scene_rot.mochi_solver.mochi_state
+    inertia_z = state.links_non_pot_res.to_numpy()[0, 0, 5]
+    assert state.non_pot_res.to_numpy()[5, 0] == pytest.approx(inertia_z - 2.0, abs=1e-9)
+    spinner.set_dofs_velocity([0.0, 0.0, 0.0, 1.5, 2.0, 4.0])
+    for _ in range(40):
+        scene_rot.step()
+        info = scene_rot.mochi_solver.get_convergence_info()
+        assert int(info["status"][0]) == 1
+    assert np.isfinite(tensor_to_array(spinner.get_ang())).all()
+
+
+@pytest.mark.precision("64")
+def test_slender_fast_spinning_body_spd_hessian_floor(show_viewer):
+    """A very slender rod spinning past pi/2 per step produces an indefinite raw variational rotational Hessian;
+    the SuperDex v1.2.0 SPD curvature floor keeps Newton steps descending and finite under WolfeStrong.
+    """
+    dt = 0.02
+    scene = _mochi_scene(
+        show_viewer,
+        dt,
+        gravity=(0.0, 0.0, 0.0),
+        linesearch_type="wolfe_strong",
+        n_linesearch_iterations=8,
+        n_newton_iterations=12,
+        newton_rel_tol=0.0,
+    )
+    rod = scene.add_entity(
+        gs.morphs.Box(size=(0.01, 0.01, 1.0), pos=(0.0, 0.0, 1.0)), material=mochi_materials.Rigid(has_gravity=False)
+    )
+    scene.build()
+    # |omega| * dt ~ 1.75 rad > pi/2 with oblique spin across slender + transverse principal axes.
+    omega0 = np.array([30.0, 20.0, 80.0])
+    rod.set_dofs_velocity([0.0, 0.0, 0.0, *omega0])
+    for _ in range(50):
+        scene.step()
+        info = scene.mochi_solver.get_convergence_info()
+        assert int(info["status"][0]) == 1
+        ang = tensor_to_array(rod.get_ang())
+        assert np.isfinite(ang).all()
+        assert np.linalg.norm(ang) <= np.linalg.norm(omega0) + 1e-3
+
+
+@pytest.mark.precision("64")
+@pytest.mark.parametrize("linear_tolerance_strategy", ["adaptive", "constant"])
+def test_pcg_residual_per_actor_weighted_heavy_and_light_bodies(linear_tolerance_strategy, show_viewer):
+    """Per-actor weighted PCG stopping norm resolves a light body alongside a 10000x heavier body to match LDLt."""
+    dt = 1.0 / 60.0
+
+    def _run(linear_solver, pcg_stopping_norm="preconditioned_residual"):
+        scene = _mochi_scene(
+            show_viewer,
+            dt,
+            linear_solver=linear_solver,
+            pcg_stopping_norm=pcg_stopping_norm,
+            linear_tolerance_strategy=linear_tolerance_strategy,
+            linesearch_type="wolfe_strong",
+            n_linesearch_iterations=8,
+            n_newton_iterations=16,
+            newton_rel_tol=0.0,
+        )
+        scene.add_entity(gs.morphs.Plane(), material=mochi_materials.Rigid())
+        heavy = scene.add_entity(
+            gs.morphs.Box(size=(0.5, 0.5, 0.5), pos=(-1.0, 0.0, 0.4)),
+            material=mochi_materials.Rigid(rho=1e4),
+        )
+        light = scene.add_entity(
+            gs.morphs.Box(size=(0.1, 0.1, 0.1), pos=(1.0, 0.0, 0.25)),
+            material=mochi_materials.Rigid(rho=10.0),
+        )
+        scene.build()
+        for _ in range(40):
+            scene.step()
+            info = scene.mochi_solver.get_convergence_info()
+            assert int(info["status"][0]) == 1
+        return tensor_to_array(heavy.get_pos()), tensor_to_array(light.get_pos())
+
+    ref_heavy, ref_light = _run("ldlt")
+    pcg_heavy, pcg_light = _run("pcg", "residual_per_actor_weighted")
+    assert_allclose(pcg_heavy, ref_heavy, atol=1e-6, rtol=1e-6)
+    assert_allclose(pcg_light, ref_light, atol=1e-6, rtol=1e-6)
+
+
+@pytest.mark.precision("64")
+def test_step_kernels_agree_wolfe_strong_and_per_actor_pcg(show_viewer):
+    """Pipeline, monolith, and graph step kernels agree under WolfeStrong line search and per-actor weighted PCG."""
+
+    def _run(step_kernel):
+        scene = _scene(
+            step_kernel,
+            show_viewer,
+            n_newton_iterations=6,
+            linesearch_type="wolfe_strong",
+            n_linesearch_iterations=8,
+            newton_rel_tol=0.0,
+            linear_solver="pcg",
+            pcg_stopping_norm="residual_per_actor_weighted",
+        )
+        scene.add_entity(gs.morphs.Plane(), material=mochi_materials.Rigid())
+        lower = scene.add_entity(
+            gs.morphs.Box(size=(0.3, 0.3, 0.1), pos=(0.0, 0.0, 0.3)), material=mochi_materials.Rigid()
+        )
+        upper = scene.add_entity(
+            gs.morphs.Box(size=(0.1, 0.1, 0.1), pos=(0.05, 0.0, 0.6)), material=mochi_materials.Rigid()
+        )
+        scene.build(n_envs=4)
+        upper.set_pos(np.array([[0.05, 0.0, 0.6 + 0.1 * i_b] for i_b in range(4)]))
+        upper.set_dofs_velocity(np.array([[0.5 * i_b, 0.0, 0.0, 5.0 * i_b, 0.0, 10.0 * i_b] for i_b in range(4)]))
+        n_iter, status = _step_and_record(scene, 30)
+        return (
+            tensor_to_array(lower.get_pos()),
+            tensor_to_array(upper.get_pos()),
+            tensor_to_array(upper.get_quat()),
+            n_iter,
+            status,
+        )
+
+    results = {kernel: _run(kernel) for kernel in STEP_KERNELS}
+    reference = results["pipeline"]
+    assert reference[3].max() >= 1
+    for kernel in STEP_KERNELS[1:]:
+        for a, b in zip(reference[:3], results[kernel][:3]):
+            np.testing.assert_allclose(a, b, rtol=1e-7, atol=1e-8)
+        np.testing.assert_array_equal(reference[3], results[kernel][3])
+        np.testing.assert_array_equal(reference[4], results[kernel][4])

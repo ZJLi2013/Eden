@@ -132,8 +132,31 @@ The flags the solver's kernels set in the per-environment `errno` field.
     options:
       show_root_heading: false
 
+## AERO
+
+Incompressible air coupling on a periodic MAC grid for Mochi shells, native Genesis rigid bodies, or both together. See the [Mochi shells in air](../guides/aero-sheet.md), [rigid bodies in air](../guides/aero-rigid.md), and [shells and robots in air](../guides/aero-mixed.md) guides.
+
+::: eden.engine.solvers.aero.options
+    options:
+      show_root_heading: false
+
+::: eden.engine.solvers.aero.air
+    options:
+      show_root_heading: false
+
+::: eden.engine.solvers.aero.rigid
+    options:
+      show_root_heading: false
+
+::: eden.engine.solvers.aero.aero_solver
+    options:
+      show_root_heading: false
+
 ## See also
 
 - [Engine addons guide](../guides/engine-addons.md)
 - [Physics guide](../guides/physics.md)
+- [Mochi shells in air](../guides/aero-sheet.md)
+- [Rigid bodies in air](../guides/aero-rigid.md)
+- [Shells and robots in air](../guides/aero-mixed.md)
 - [Sensors and rendering guide](../guides/sensors-and-rendering.md)

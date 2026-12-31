@@ -1,5 +1,6 @@
-"""Models, algorithms and runners for rsl-rl-lib >= 5, selected through their options' ``class_name``.
+"""Models, algorithms and runners for rsl-rl-lib >= 6.1, selected through their options' ``class_name``.
 
+- :mod:`.ppo` — CUDA-graphed, sync-free PPO (selected automatically via ``RslRlPpoAlgorithmOptions.use_cuda_graph``).
 - :mod:`.simba` — a SimBaV2 actor / critic behind one encoder per observation group.
 - :mod:`.muon_ppo` — PPO whose optimizer is Muon for the 2-D weights and AdamW for the rest.
 - :mod:`.him` — HIMLoco (OpenHomie's ``HIMPPO``): a self-supervised history estimator feeding the
@@ -13,6 +14,6 @@ Each subpackage ships an options class subclassing the rsl_rl option it replaces
 task selects it with ``actor=<Options>(...)``, ``algorithm=<Options>(...)`` or ``runner_options=<Options>(...)``.
 """
 
-#: The oldest rsl-rl-lib :mod:`.amp_ppo` and :mod:`.rma` run on: ``rsl_rl.utils.resolve_class`` arrived in 5.5.0,
-#: ``reduce_gradients_in_buckets`` and PPO's ``grad_reduce_bucket_mb`` in 5.5.1.
-MIN_RSL_RL_VERSION = (5, 5, 1)
+from eden.options.learning.rsl_rl.translate import MIN_RSL_RL_VERSION
+
+__all__ = ["MIN_RSL_RL_VERSION"]

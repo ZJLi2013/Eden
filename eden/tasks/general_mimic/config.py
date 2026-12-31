@@ -45,7 +45,7 @@ from eden.terms import (
 )
 from eden import actions, events, observations, rewards, terminations
 from eden.managers.modifiers.observations.noise import UniformNoise
-from eden.options import ObservationGroupOptions
+from eden.options import CudaGraphOptions, ObservationGroupOptions
 from eden.options.learning.rsl_rl import (
     RslRlOnPolicyRunnerOptions,
     RslRlActorOptions,
@@ -618,6 +618,7 @@ class GeneralMimicConfig(EdenMimicConfig):
         use_gjk_collision=False,
         enable_self_collision=False,
         enable_multi_contact=False,
+        cuda_graph_options=CudaGraphOptions(require_cuda=False),
     )
 
     observation_options: ObservationManagerOptions = ObservationManagerOptions(

@@ -34,14 +34,14 @@ Limitation: parametric synthesis, not a sampled instrument. It is recognizably a
 pitch, dynamics and damping, not a grand piano; amplitudes are arbitrary units.
 """
 
-from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Annotated, Any
+from typing import Annotated, Any
 
 import genesis as gs
 import numpy as np
 import torch
+from genesis.engine.entities.rigid_entity import RigidEntity
 from genesis.engine.entities.rigid_entity.rigid_joint import RigidJoint
-from genesis.engine.sensors.base_sensor import SimpleSensor, SimpleSensorMetadata
+from genesis.engine.sensors.base_sensor import FieldSpec, LinkAttachedSensorMixin, SimpleSensor, SimpleSensorArray
 from genesis.engine.solvers.rigid.rigid_solver import RigidSolver
 from genesis.options.sensors.options import RigidEntitySensorOptionsMixin, SimpleSensorOptions
 from genesis.typing import PositiveFloat, PositiveInt, UnitInterval
@@ -51,16 +51,13 @@ import eden as en
 from eden.engine._surface import require_members
 from eden.engine.sensors.audio import AudioContext, AudioSource
 
-if TYPE_CHECKING:
-    from genesis.engine.simulator import Simulator
-    from genesis.engine.sensors.sensor_manager import SensorManager
-
 require_members(
     __name__,
     {
-        # `_validate` is the hook `scene.add_sensor` runs, overridden here: a rename would leave the override dead
-        RigidEntitySensorOptionsMixin: ("_validate",),
-        SimpleSensor: ("_update_raw_data", "_get_return_format", "_get_cache_dtype", "build"),
+        # `_anchor_entity_cls` is the attribute the base constructor checks the anchor against, overridden here
+        SimpleSensor: ("_anchor_entity_cls",),
+        SimpleSensorArray: ("_update_raw_data", "_get_field_specs", "build", "destroy"),
+        LinkAttachedSensorMixin: ("link_idx",),
         RigidSolver: ("get_dofs_position", "get_dofs_limit"),
         RigidJoint: ("n_dofs", "dof_start", "link"),
     },
@@ -94,13 +91,14 @@ class PianoAudio(RigidEntitySensorOptionsMixin["PianoAudioSensor"], SimpleSensor
     ``read()`` returns ``(B, audio_substeps)``: this step's block of the whole instrument. The same block is
     registered with the scene's audio registry and radiates from the keyboard's base link.
 
+    Attach it to the keyboard entity: ``attach_entity_name`` on the enclosing eden ``SensorOptions``, or
+    ``piano.add_sensor(PianoAudio(...))`` in Genesis. Attached to a link other than the base link, it raises at build.
+
     Parameters
     ----------
-    entity_idx : int
-        Global entity index of the keyboard. Required.
-    link_idx_local, pos_offset, euler_offset
+    pos_offset, euler_offset
         Inherited from Genesis' link-attached sensor options. ``pos_offset`` moves the point the sound radiates from,
-        in the base link's frame; the other two are meaningless here and anything but the default raises at build.
+        in the base link's frame; ``euler_offset`` is meaningless here and anything but the default raises.
     key_notes : dict[str, int] | None
         The keys to voice and what each plays: key joint name to MIDI note number. Its order is the column order of
         :attr:`PianoAudioSensor.keys_down`. ``None`` voices every single-DOF joint of the entity, in order, as a
@@ -165,9 +163,8 @@ class PianoAudio(RigidEntitySensorOptionsMixin["PianoAudioSensor"], SimpleSensor
     audio_substeps: PositiveInt = 80
 
     def model_post_init(self, context: Any) -> None:
-        """Reject thresholds that could never work, before anything is built.
-
-        ``entity_idx`` is not checked here: Eden injects it during env build, so :meth:`_validate` does that.
+        """Reject thresholds that could never work, and an orientation the sound would ignore, before anything is
+        built. The attachment is checked as the sensor is added (:class:`PianoAudioSensor`).
 
         Parameters
         ----------
@@ -190,29 +187,10 @@ class PianoAudio(RigidEntitySensorOptionsMixin["PianoAudioSensor"], SimpleSensor
                     f"PianoAudio got both `key_notes` and lowest_midi_note={self.lowest_midi_note}, which would be "
                     "ignored: `key_notes` gives each key its own note. Drop lowest_midi_note."
                 )
-
-    def _validate(self, sim: "Simulator"):
-        """Require a real rigid entity, and refuse the link attachment this sensor would ignore.
-
-        Parameters
-        ----------
-        sim : Simulator
-            The simulator of the scene the sensor is being added to.
-        """
-        if self.entity_idx < 0:
+        if any(v != 0 for v in np.atleast_1d(self.euler_offset)):
             gs.raise_exception(
-                "PianoAudio needs the keyboard entity it voices, but entity_idx is still -1. Set "
-                "`attach_entity_name` on the enclosing eden SensorOptions (or entity_idx directly when adding the "
-                "sensor through Genesis)."
-            )
-        super()._validate(sim)
-        ignored = {name: getattr(self, name) for name in ("link_idx_local", "euler_offset")}
-        set_anyway = {name: value for name, value in ignored.items() if any(v != 0 for v in np.atleast_1d(value))}
-        if set_anyway:
-            gs.raise_exception(
-                f"PianoAudio voices a whole keyboard and radiates from its base link, but got {set_anyway}. Drop "
-                "`attach_link_name` from the enclosing eden SensorOptions; use `pos_offset` to move the point the "
-                "sound comes from."
+                f"PianoAudio radiates from a point, which has no orientation, but got euler_offset={self.euler_offset}. "
+                "Leave it at its default; use `pos_offset` to move the point the sound comes from."
             )
 
 
@@ -478,33 +456,61 @@ class PianoVoice(AudioSource):
             self._recorded.append(self._block[:, 0].clone())
 
 
-@dataclass
-class PianoAudioMetadata(SimpleSensorMetadata):
-    """Per-class state of every :class:`PianoAudioSensor`: each one's voice and its offset in the read cache."""
+class PianoAudioSensorArray(SimpleSensorArray[PianoAudio, torch.Tensor]):
+    """Array of all :class:`PianoAudioSensor` instances in a scene."""
 
-    voices: list[PianoVoice] = field(default_factory=list)
-    cache_offsets: list[int] = field(default_factory=list)
-    last_render: int = 0  # AudioContext.n_updates at the last read-cache refresh
+    def build(self, n_envs: int) -> None:
+        super().build(n_envs)
+        self._context: AudioContext = self._manager.get_context(AudioContext)
+        self._voices: list[PianoVoice] = []
+        self._last_render: int = 0
+        for sensor in self._sensors:
+            dof_idx, notes, base_link = sensor._resolve_keys()
+            voice = PianoVoice(sensor.options, self._sim.rigid_solver, dof_idx, notes, base_link)
+            sensor._voice = voice
+            self._context.register(voice, type(sensor.options).__name__)
+            self._voices.append(voice)
 
-    def destroy(self):
+    def _get_field_specs(self, sensor: "PianoAudioSensor") -> FieldSpec:
+        return FieldSpec((sensor.options.audio_substeps,), dtype=gs.tc_float)
+
+    def _update_raw_data(self, raw_data: torch.Tensor) -> None:
+        """Copy each voice's already-synthesized block into this array's read cache."""
+        self._context.blocks_since(self._last_render, PianoAudio.__name__)
+        self._last_render = self._context.n_updates
+        for i_s, voice in enumerate(self._voices):
+            raw_data[:, i_s] = voice.block[:, 0]
+
+    def destroy(self) -> None:
         """Drop the voices, releasing their synthesis buffers."""
-        self.voices.clear()
-        self.cache_offsets.clear()
+        self._voices = []
+        super().destroy()
 
 
-class PianoAudioSensor(SimpleSensor[PianoAudio, AudioContext, PianoAudioMetadata]):
-    """Registers a :class:`PianoVoice` with the audio registry and reads back its block."""
+class PianoAudioSensor(LinkAttachedSensorMixin, SimpleSensor[PianoAudio, PianoAudioSensorArray]):
+    """Registers a :class:`PianoVoice` with the audio registry and reads back its block.
 
-    def __init__(
-        self,
-        options: PianoAudio,
-        idx: int,
-        shared_context: AudioContext,
-        shared_metadata: PianoAudioMetadata,
-        manager: "SensorManager",
-    ):
+    Attached to a rigid entity, the keyboard, or to its base link. Static, it raises naming the option to set rather
+    than Genesis' own message, which names no Eden option.
+    """
+
+    _anchor_entity_cls = frozenset({None, RigidEntity})
+
+    def __init__(self, options: PianoAudio):
         self._voice: PianoVoice | None = None
-        super().__init__(options, idx, shared_context, shared_metadata, manager)
+        super().__init__(options)
+        if self.entity is None:
+            gs.raise_exception(
+                "PianoAudio needs the keyboard entity it voices, and it was added as a static sensor. Set "
+                "`attach_entity_name` on the enclosing eden SensorOptions (or add it with `entity.add_sensor(...)` "
+                "through Genesis)."
+            )
+        if self.link_idx != self.entity.base_link.idx:
+            gs.raise_exception(
+                f"PianoAudio voices a whole keyboard and radiates from its base link, but it was attached to link "
+                f"'{self.link.name}'. Drop `attach_link_name` from the enclosing eden SensorOptions; use `pos_offset` "
+                "to move the point the sound comes from."
+            )
 
     def _resolve_keys(self) -> tuple[list[int], list[int], int]:
         """Map the key joints to solver-global DOF indices and MIDI notes, or fail naming the gap.
@@ -514,13 +520,11 @@ class PianoAudioSensor(SimpleSensor[PianoAudio, AudioContext, PianoAudioMetadata
         tuple[list[int], list[int], int]
             The DOF index of each key, the MIDI note it plays, and the index of the entity's base link.
         """
-        # `PianoAudio._validate` has already established that entity_idx names a rigid entity.
-        entity = self._manager.sim.entities[self._options.entity_idx]
+        # The constructor has established that the sensor is attached to a rigid entity.
+        entity = self.entity
         hinges = [joint for joint in entity.joints if joint.n_dofs == 1]
         if not hinges:
-            gs.raise_exception(
-                f"PianoAudio on entity {self._options.entity_idx} found no single-DOF joints to use as keys."
-            )
+            gs.raise_exception(f"PianoAudio on entity '{entity.name}' found no single-DOF joints to use as keys.")
 
         key_notes = self._options.key_notes
         if key_notes is None:
@@ -535,31 +539,12 @@ class PianoAudioSensor(SimpleSensor[PianoAudio, AudioContext, PianoAudioMetadata
             unknown = [name for name in key_notes if name not in by_name]
             if unknown:
                 gs.raise_exception(
-                    f"PianoAudio references key joints {unknown} that entity {self._options.entity_idx} does not "
+                    f"PianoAudio references key joints {unknown} that entity '{entity.name}' does not "
                     f"have as single-DOF joints. Available: {sorted(by_name)}."
                 )
             hinges = [by_name[name] for name in key_notes]
             notes = list(key_notes.values())
         return [joint.dof_start for joint in hinges], notes, entity.base_link.idx
-
-    def _get_return_format(self) -> tuple[int, ...]:
-        return (self._options.audio_substeps,)
-
-    @classmethod
-    def _get_cache_dtype(cls) -> torch.dtype:
-        return gs.tc_float
-
-    def build(self):
-        """Build this sensor's voice and register it with the scene's audio registry."""
-        super().build()
-
-        dof_idx, notes, base_link = self._resolve_keys()
-        self._voice = PianoVoice(self._options, self._manager.sim.rigid_solver, dof_idx, notes, base_link)
-        self._shared_context.register(self._voice, type(self._options).__name__)
-
-        sm = self._shared_metadata
-        sm.voices.append(self._voice)
-        sm.cache_offsets.append(self._cache_offset)
 
     @property
     def keys_down(self) -> torch.Tensor:
@@ -612,25 +597,3 @@ class PianoAudioSensor(SimpleSensor[PianoAudio, AudioContext, PianoAudioMetadata
     def stop_recording(self) -> None:
         """Stop keeping blocks and drop what was kept, raising if no recording is open."""
         self._voice.stop_recording()
-
-    @classmethod
-    def _update_raw_data(
-        cls, shared_context: AudioContext, shared_metadata: PianoAudioMetadata, raw_data_T: torch.Tensor
-    ):
-        """Copy each voice's already-synthesized block into this class's read cache.
-
-        Parameters
-        ----------
-        shared_context : AudioContext
-            The registry that drove synthesis earlier this step; told about this refresh so a gapped ``read()``
-            is reported.
-        shared_metadata : PianoAudioMetadata
-            Holds the voices and their row offsets in the class cache.
-        raw_data_T : torch.Tensor
-            Transposed write target, ``(class_cache_size, B)``.
-        """
-        shared_context.blocks_since(shared_metadata.last_render, PianoAudio.__name__)
-        shared_metadata.last_render = shared_context.n_updates
-        for voice, offset in zip(shared_metadata.voices, shared_metadata.cache_offsets):
-            block = voice.block[:, 0]  # (B, K)
-            raw_data_T[offset : offset + block.shape[1]] = block.T

@@ -75,7 +75,7 @@ class BatchRendererOptions(BatchRenderer):
     lights must be registered via ``gs.Scene.add_light`` *before* the build.
     The raw genesis ``gs.renderers.BatchRenderer`` has no ``lights`` field, so
     this eden subclass carries them declaratively (mirroring
-    :class:`RayTracerOptions.lights`); :class:`eden.envs.base.EnvBase` applies
+    :attr:`RayTracerOptions.lights`); :class:`eden.envs.base.EnvBase` applies
     them right after scene creation.
 
     Parameters

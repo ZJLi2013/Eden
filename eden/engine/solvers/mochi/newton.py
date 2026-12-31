@@ -14,10 +14,13 @@ from genesis.engine.solvers.rigid.data import DynInfo, RigidInfo
 from eden.engine.solvers.mochi.data import (
     LINEAR_TOLERANCE,
     LINESEARCH,
+    PCG_STOPPING_NORM,
     SOLVE_STATUS,
     MochiInfo,
     MochiIslandState,
+    MochiSoftState,
     MochiState,
+    linesearch_uses_merit,
 )
 from eden.engine.solvers.mochi.error_codes import MochiErrorCode
 from eden.engine.solvers.mochi.kinematics import func_joint_q_end
@@ -61,6 +64,9 @@ def func_reset_newton(
         mochi_state.n_iter[i_b] = 0
         mochi_state.n_pcg_iter[i_b] = 0
         mochi_state.ls_alpha[i_b] = 1.0
+        mochi_state.ls_alpha_min[i_b] = 0.0
+        mochi_state.ls_alpha_max[i_b] = 1.0
+        mochi_state.ls_accept_next[i_b] = False
         mochi_state.ls_is_done[i_b] = False
         mochi_state.res_norm0[i_b] = 0.0
 
@@ -89,8 +95,8 @@ def func_residual_norms(
     mochi_config: qd.template(),
     skip_ls_done,
 ):
-    """Plain and convergence-weighted squared norms of the residual of every running environment, the weighted one
-    also per entity. The residual of a sleeping entity is zeroed first, which keeps it in place (see sleep.py).
+    """Plain squared residual norm per running environment and convergence-weighted squared norm per entity.
+    The residual of a sleeping entity is zeroed first, which keeps it in place (see sleep.py).
     """
     n_dofs = mochi_state.res.shape[0]
     n_nodes = island_state.nodes_res_w_sq.shape[0]
@@ -100,7 +106,6 @@ def func_residual_norms(
         i_b = envs[i_slot] if qd.static(not per_env) else i_b_env
         if func_is_env_active(i_b, mochi_state, skip_ls_done):
             mochi_state.res_norm_sq[i_b] = 0.0
-            mochi_state.res_w_sq[i_b] = 0.0
     qd.loop_config(serialize=qd.static(rigid_config.para_level < gs.PARA_LEVEL.PARTIAL))
     for i_n, i_slot in qd.ndrange(n_nodes, n_envs[None]) if qd.static(not per_env) else qd.ndrange(n_nodes, 1):
         i_b = envs[i_slot] if qd.static(not per_env) else i_b_env
@@ -123,9 +128,10 @@ def func_residual_norms(
                 if island_state.nodes_is_asleep[i_n, i_b]:
                     r = 0.0
                     mochi_state.res[i_d, i_b] = 0.0
+                    if qd.static(linesearch_uses_merit(mochi_config.linesearch_type)):
+                        mochi_state.non_pot_res[i_d, i_b] = 0.0
             r_w_sq = mochi_state.conv_w[i_d, i_b] * r * r
             qd.atomic_add(mochi_state.res_norm_sq[i_b], r * r)
-            qd.atomic_add(mochi_state.res_w_sq[i_b], r_w_sq)
             qd.atomic_add(island_state.nodes_res_w_sq[island_state.dofs_node[i_d], i_b], r_w_sq)
 
 
@@ -211,40 +217,53 @@ def func_linesearch_begin(
     rigid_info: RigidInfo,
     mochi_state: MochiState,
     rigid_config: qd.template(),
+    mochi_config: qd.template(),
 ):
     """Open a line search along the freshly solved Newton step: full step first, the current (accepted) iterate as
-    reference, and the directional derivative of the objective along the step for the Armijo rule.
+    reference, and the directional derivative of the merit (including non-potential work) along the step.
     """
     n_qs = rigid_info.qpos.shape[0]
     n_dofs = mochi_state.res.shape[0]
     _B = mochi_state.is_active.shape[0]
+    uses_merit = qd.static(linesearch_uses_merit(mochi_config.linesearch_type))
     qd.loop_config(serialize=qd.static(rigid_config.para_level < gs.PARA_LEVEL.ALL))
     for i_slot in range(n_envs[None]) if qd.static(not per_env) else range(1):
         i_b = envs[i_slot] if qd.static(not per_env) else i_b_env
         if mochi_state.is_active[i_b]:
             mochi_state.ls_alpha[i_b] = 1.0
+            mochi_state.ls_alpha_min[i_b] = 0.0
+            mochi_state.ls_alpha_max[i_b] = 1.0
+            mochi_state.ls_accept_next[i_b] = False
             mochi_state.ls_is_done[i_b] = False
             mochi_state.ls_ref_norm_sq[i_b] = mochi_state.res_norm_sq[i_b]
             mochi_state.obj_ref[i_b] = mochi_state.obj[i_b]
             mochi_state.ls_slope[i_b] = 0.0
+            if qd.static(uses_merit):
+                mochi_state.ls_non_pot_obj_ref[i_b] = mochi_state.non_pot_obj[i_b]
+                mochi_state.ls_non_pot_slope_ref[i_b] = 0.0
+                mochi_state.ls_dx_norm_sq[i_b] = 0.0
     qd.loop_config(serialize=qd.static(rigid_config.para_level < gs.PARA_LEVEL.PARTIAL))
     for i_q, i_slot in qd.ndrange(n_qs, n_envs[None]) if qd.static(not per_env) else qd.ndrange(n_qs, 1):
         i_b = envs[i_slot] if qd.static(not per_env) else i_b_env
         if mochi_state.is_active[i_b]:
             mochi_state.qpos_ls_ref[i_q, i_b] = rigid_info.qpos[i_q, i_b]
-    qd.loop_config(
-        # A per-environment scalar accumulation contends on one cache line per environment: keep it
-        # serial on the CPU backend unless environments themselves are the parallel axis.
-        serialize=qd.static(
-            rigid_config.para_level < gs.PARA_LEVEL.PARTIAL
-            or (rigid_config.backend == gs.cpu and rigid_config.para_level < gs.PARA_LEVEL.ALL)
+    if qd.static(uses_merit):
+        qd.loop_config(
+            # A per-environment scalar accumulation contends on one cache line per environment: keep it
+            # serial on the CPU backend unless environments themselves are the parallel axis.
+            serialize=qd.static(
+                rigid_config.para_level < gs.PARA_LEVEL.PARTIAL
+                or (rigid_config.backend == gs.cpu and rigid_config.para_level < gs.PARA_LEVEL.ALL)
+            )
         )
-    )
-    for i_d, i_slot in qd.ndrange(n_dofs, n_envs[None]) if qd.static(not per_env) else qd.ndrange(n_dofs, 1):
-        i_b = envs[i_slot] if qd.static(not per_env) else i_b_env
-        if mochi_state.is_active[i_b]:
-            # The step taken is -dx, so the slope of the objective along it is -res . dx.
-            qd.atomic_add(mochi_state.ls_slope[i_b], -mochi_state.res[i_d, i_b] * mochi_state.dx[i_d, i_b])
+        for i_d, i_slot in qd.ndrange(n_dofs, n_envs[None]) if qd.static(not per_env) else qd.ndrange(n_dofs, 1):
+            i_b = envs[i_slot] if qd.static(not per_env) else i_b_env
+            if mochi_state.is_active[i_b]:
+                # The step taken is d = -dx, so the merit slope along it is res . d.
+                d_step = -mochi_state.dx[i_d, i_b]
+                qd.atomic_add(mochi_state.ls_slope[i_b], mochi_state.res[i_d, i_b] * d_step)
+                qd.atomic_add(mochi_state.ls_non_pot_slope_ref[i_b], mochi_state.non_pot_res[i_d, i_b] * d_step)
+                qd.atomic_add(mochi_state.ls_dx_norm_sq[i_b], d_step * d_step)
 
 
 @qd.kernel
@@ -252,6 +271,7 @@ def kernel_linesearch_begin(
     rigid_info: RigidInfo,
     mochi_state: MochiState,
     rigid_config: qd.template(),
+    mochi_config: qd.template(),
 ):
     func_linesearch_begin(
         0,
@@ -261,6 +281,7 @@ def kernel_linesearch_begin(
         rigid_info,
         mochi_state,
         rigid_config,
+        mochi_config,
     )
 
 
@@ -352,6 +373,20 @@ def kernel_apply_increment(
 
 
 @qd.func
+def func_is_finite(val):
+    return not (qd.math.isnan(val) or qd.math.isinf(val))
+
+
+@qd.func
+def func_is_diverged(res_norm, initial_norm, abs_limit, rel_limit):
+    """Use the same unweighted limits for trial rejection and the final convergence check."""
+    diverged = qd.math.isnan(res_norm)
+    if abs_limit > 0.0:
+        diverged = not func_is_finite(res_norm) or res_norm > qd.min(rel_limit * initial_norm, abs_limit)
+    return diverged
+
+
+@qd.func
 def func_linesearch_decide(
     i_b_env,
     per_env: qd.template(),
@@ -360,34 +395,191 @@ def func_linesearch_decide(
     rigid_info: RigidInfo,
     mochi_info: MochiInfo,
     mochi_state: MochiState,
+    soft_state: MochiSoftState,
     rigid_config: qd.template(),
     mochi_config: qd.template(),
+    has_rod: qd.template(),
     is_last,
 ):
-    """Accept the trial iterate of every searching environment when it improves on the reference (or on the last
-    trial regardless, so that the solve always progresses), else shrink the step by `linesearch_alpha`.
+    """Evaluate the line search acceptance rule on every searching environment (SuperDex v1.2.0):
+    - ``residual_norm``: accepts when the residual norm does not increase.
+    - ``armijo``: tests the work-corrected merit with Hager-Zhang rounding-error slope test and divergence limit.
+    - ``wolfe_weak`` / ``wolfe_strong``: bisected Wolfe bracket capped at the full Newton step; if exhausted with a
+      positive lower bound ``ls_alpha_min``, restores and accepts that longest Armijo trial on a finalization round.
     """
     n_qs = rigid_info.qpos.shape[0]
+    n_dofs = mochi_state.res.shape[0]
     _B = mochi_state.is_active.shape[0]
+    uses_merit = qd.static(linesearch_uses_merit(mochi_config.linesearch_type))
+    eps_m = gs.qd_float(1.1920929e-07) if qd.static(gs.qd_float == qd.f32) else gs.qd_float(2.220446049250313e-16)
+    c1 = mochi_info.linesearch_wolfe1[None]
+    c2 = mochi_info.linesearch_wolfe2[None]
+    alpha_red = mochi_info.linesearch_alpha[None]
+    div_abs_tol = mochi_info.explosion_abs_tol[None]
+    div_rel_tol = mochi_info.explosion_rel_tol[None]
+
+    if qd.static(uses_merit):
+        qd.loop_config(serialize=qd.static(rigid_config.para_level < gs.PARA_LEVEL.ALL))
+        for i_slot in range(n_envs[None]) if qd.static(not per_env) else range(1):
+            i_b = envs[i_slot] if qd.static(not per_env) else i_b_env
+            if func_is_env_active(i_b, mochi_state, True):
+                mochi_state.ls_trial_slope[i_b] = 0.0
+                mochi_state.ls_trial_non_pot_slope[i_b] = 0.0
+                mochi_state.ls_x_norm_sq[i_b] = 0.0
+        qd.loop_config(
+            serialize=qd.static(
+                rigid_config.para_level < gs.PARA_LEVEL.PARTIAL
+                or (rigid_config.backend == gs.cpu and rigid_config.para_level < gs.PARA_LEVEL.ALL)
+            )
+        )
+        for i_d, i_slot in qd.ndrange(n_dofs, n_envs[None]) if qd.static(not per_env) else qd.ndrange(n_dofs, 1):
+            i_b = envs[i_slot] if qd.static(not per_env) else i_b_env
+            if func_is_env_active(i_b, mochi_state, True):
+                d_step = -mochi_state.dx[i_d, i_b]
+                qd.atomic_add(mochi_state.ls_trial_slope[i_b], mochi_state.res[i_d, i_b] * d_step)
+                qd.atomic_add(mochi_state.ls_trial_non_pot_slope[i_b], mochi_state.non_pot_res[i_d, i_b] * d_step)
+        qd.loop_config(
+            serialize=qd.static(
+                rigid_config.para_level < gs.PARA_LEVEL.PARTIAL
+                or (rigid_config.backend == gs.cpu and rigid_config.para_level < gs.PARA_LEVEL.ALL)
+            )
+        )
+        for i_q, i_slot in qd.ndrange(n_qs, n_envs[None]) if qd.static(not per_env) else qd.ndrange(n_qs, 1):
+            i_b = envs[i_slot] if qd.static(not per_env) else i_b_env
+            if func_is_env_active(i_b, mochi_state, True):
+                q_val = rigid_info.qpos[i_q, i_b]
+                qd.atomic_add(mochi_state.ls_x_norm_sq[i_b], q_val * q_val)
+        if qd.static(mochi_config.has_soft):
+            n_verts = soft_state.verts_pos.shape[0]
+            qd.loop_config(
+                serialize=qd.static(
+                    rigid_config.para_level < gs.PARA_LEVEL.PARTIAL
+                    or (rigid_config.backend == gs.cpu and rigid_config.para_level < gs.PARA_LEVEL.ALL)
+                )
+            )
+            for i_v, i_slot in qd.ndrange(n_verts, n_envs[None]) if qd.static(not per_env) else qd.ndrange(n_verts, 1):
+                i_b = envs[i_slot] if qd.static(not per_env) else i_b_env
+                if func_is_env_active(i_b, mochi_state, True):
+                    qd.atomic_add(mochi_state.ls_x_norm_sq[i_b], soft_state.verts_pos[i_v, i_b].norm_sqr())
+            if qd.static(has_rod):
+                n_rods = soft_state.rod_elems_twist.shape[0]
+                qd.loop_config(
+                    serialize=qd.static(
+                        rigid_config.para_level < gs.PARA_LEVEL.PARTIAL
+                        or (rigid_config.backend == gs.cpu and rigid_config.para_level < gs.PARA_LEVEL.ALL)
+                    )
+                )
+                for i_r, i_slot in (
+                    qd.ndrange(n_rods, n_envs[None]) if qd.static(not per_env) else qd.ndrange(n_rods, 1)
+                ):
+                    i_b = envs[i_slot] if qd.static(not per_env) else i_b_env
+                    if func_is_env_active(i_b, mochi_state, True):
+                        tw = soft_state.rod_elems_twist[i_r, i_b]
+                        qd.atomic_add(mochi_state.ls_x_norm_sq[i_b], tw * tw)
+
     qd.loop_config(serialize=qd.static(rigid_config.para_level < gs.PARA_LEVEL.ALL))
     for i_slot in range(n_envs[None]) if qd.static(not per_env) else range(1):
         i_b = envs[i_slot] if qd.static(not per_env) else i_b_env
         if not func_is_env_active(i_b, mochi_state, True):
             continue
-        is_improved = True
-        if qd.static(mochi_config.linesearch_type == LINESEARCH.RESIDUAL_NORM):
-            is_improved = mochi_state.res_norm_sq[i_b] <= mochi_state.ls_ref_norm_sq[i_b]
-        elif qd.static(mochi_config.linesearch_type == LINESEARCH.ARMIJO):
-            is_improved = mochi_state.obj[i_b] <= (
-                mochi_state.obj_ref[i_b]
-                + mochi_info.linesearch_wolfe1[None] * mochi_state.ls_alpha[i_b] * mochi_state.ls_slope[i_b]
-            )
-        if is_improved or is_last:
+        if mochi_state.ls_accept_next[i_b]:
+            mochi_state.ls_accept_next[i_b] = False
             mochi_state.ls_is_done[i_b] = True
             mochi_state.ls_ref_norm_sq[i_b] = mochi_state.res_norm_sq[i_b]
             mochi_state.obj_ref[i_b] = mochi_state.obj[i_b]
-        else:
-            mochi_state.ls_alpha[i_b] = mochi_state.ls_alpha[i_b] * mochi_info.linesearch_alpha[None]
+        elif qd.static(mochi_config.linesearch_type == LINESEARCH.NONE):
+            mochi_state.ls_is_done[i_b] = True
+            mochi_state.ls_ref_norm_sq[i_b] = mochi_state.res_norm_sq[i_b]
+            mochi_state.obj_ref[i_b] = mochi_state.obj[i_b]
+        elif qd.static(mochi_config.linesearch_type == LINESEARCH.RESIDUAL_NORM):
+            ref_sq = mochi_state.ls_ref_norm_sq[i_b]
+            cur_sq = mochi_state.res_norm_sq[i_b]
+            is_improved = func_is_finite(ref_sq) and func_is_finite(cur_sq) and (cur_sq <= ref_sq)
+            if is_improved or is_last:
+                mochi_state.ls_is_done[i_b] = True
+                mochi_state.ls_ref_norm_sq[i_b] = cur_sq
+                mochi_state.obj_ref[i_b] = mochi_state.obj[i_b]
+            else:
+                mochi_state.ls_alpha[i_b] = mochi_state.ls_alpha[i_b] * alpha_red
+        elif qd.static(uses_merit):
+            alpha = mochi_state.ls_alpha[i_b]
+            obj_ref = mochi_state.obj_ref[i_b]
+            slope0 = mochi_state.ls_slope[i_b]
+            trial_slope = mochi_state.ls_trial_slope[i_b]
+            merit = mochi_state.obj[i_b] + (
+                mochi_state.ls_non_pot_obj_ref[i_b]
+                - mochi_state.non_pot_obj[i_b]
+                + 0.5 * alpha * (mochi_state.ls_non_pot_slope_ref[i_b] + mochi_state.ls_trial_non_pot_slope[i_b])
+            )
+            finite_start = func_is_finite(obj_ref) and func_is_finite(slope0)
+            # Hager-Zhang approximate Armijo slope test within rounding-error band or step floor.
+            band = 2000.0 * eps_m * qd.abs(obj_ref)
+            slope_bound = (2.0 * c1 - 1.0) * slope0
+            within_band = qd.abs(merit - obj_ref) <= band
+            within_floor = alpha * qd.sqrt(mochi_state.ls_dx_norm_sq[i_b]) <= 10.0 * eps_m * qd.sqrt(
+                mochi_state.ls_x_norm_sq[i_b]
+            )
+            passes_slope_test = (
+                func_is_finite(slope_bound)
+                and (within_band or within_floor)
+                and func_is_finite(trial_slope)
+                and (trial_slope <= slope_bound)
+            )
+            res_norm = qd.sqrt(mochi_state.res_norm_sq[i_b])
+            within_div_limit = not func_is_diverged(res_norm, mochi_state.res_norm0[i_b], div_abs_tol, div_rel_tol)
+            # Adding a small required decrease to a large objective can round it away and accept an uphill tie.
+            meets_armijo = (
+                finite_start
+                and func_is_finite(merit)
+                and ((merit - obj_ref <= alpha * c1 * slope0) or passes_slope_test)
+                and within_div_limit
+            )
+            if qd.static(mochi_config.linesearch_type == LINESEARCH.ARMIJO):
+                if meets_armijo or is_last:
+                    mochi_state.ls_is_done[i_b] = True
+                    mochi_state.ls_ref_norm_sq[i_b] = mochi_state.res_norm_sq[i_b]
+                    mochi_state.obj_ref[i_b] = mochi_state.obj[i_b]
+                else:
+                    mochi_state.ls_alpha[i_b] = alpha * alpha_red
+            else:
+                # WolfeWeak / WolfeStrong (capped at full step alpha == 1.0).
+                is_strong = qd.static(mochi_config.linesearch_type == LINESEARCH.WOLFE_STRONG)
+                t2 = c2 * slope0
+                fails_upper = (
+                    (not meets_armijo)
+                    or (not func_is_finite(trial_slope))
+                    or (qd.static(is_strong) and (trial_slope > qd.abs(t2)))
+                )
+                fails_lower = ((trial_slope < -qd.abs(t2)) if qd.static(is_strong) else (trial_slope < t2)) and (
+                    alpha < 1.0
+                )
+                if fails_upper:
+                    mochi_state.ls_alpha_max[i_b] = alpha
+                    alpha_min = mochi_state.ls_alpha_min[i_b]
+                    alpha_new = alpha_min + alpha_red * (alpha - alpha_min)
+                    if (not is_last) and (alpha_min < alpha_new) and (alpha_new < alpha):
+                        mochi_state.ls_alpha[i_b] = alpha_new
+                    elif alpha_min > 0.0:
+                        mochi_state.ls_alpha[i_b] = alpha_min
+                        mochi_state.ls_accept_next[i_b] = True
+                    else:
+                        mochi_state.ls_is_done[i_b] = True
+                        mochi_state.ls_ref_norm_sq[i_b] = mochi_state.res_norm_sq[i_b]
+                        mochi_state.obj_ref[i_b] = mochi_state.obj[i_b]
+                elif fails_lower:
+                    mochi_state.ls_alpha_min[i_b] = alpha
+                    alpha_max = mochi_state.ls_alpha_max[i_b]
+                    alpha_new = 0.5 * (alpha + alpha_max)
+                    if (not is_last) and (alpha < alpha_new) and (alpha_new < alpha_max):
+                        mochi_state.ls_alpha[i_b] = alpha_new
+                    else:
+                        mochi_state.ls_is_done[i_b] = True
+                        mochi_state.ls_ref_norm_sq[i_b] = mochi_state.res_norm_sq[i_b]
+                        mochi_state.obj_ref[i_b] = mochi_state.obj[i_b]
+                else:
+                    mochi_state.ls_is_done[i_b] = True
+                    mochi_state.ls_ref_norm_sq[i_b] = mochi_state.res_norm_sq[i_b]
+                    mochi_state.obj_ref[i_b] = mochi_state.obj[i_b]
     qd.loop_config(serialize=qd.static(rigid_config.para_level < gs.PARA_LEVEL.PARTIAL))
     for i_q, i_slot in qd.ndrange(n_qs, n_envs[None]) if qd.static(not per_env) else qd.ndrange(n_qs, 1):
         i_b = envs[i_slot] if qd.static(not per_env) else i_b_env
@@ -400,8 +592,10 @@ def kernel_linesearch_decide(
     rigid_info: RigidInfo,
     mochi_info: MochiInfo,
     mochi_state: MochiState,
+    soft_state: MochiSoftState,
     rigid_config: qd.template(),
     mochi_config: qd.template(),
+    has_rod: qd.template(),
     is_last: qd.template(),
 ):
     func_linesearch_decide(
@@ -412,8 +606,10 @@ def kernel_linesearch_decide(
         rigid_info,
         mochi_info,
         mochi_state,
+        soft_state,
         rigid_config,
         mochi_config,
+        has_rod,
         is_last,
     )
 
@@ -450,11 +646,9 @@ def func_convergence_check(
         if increment_iter:
             mochi_state.n_iter[i_b] = mochi_state.n_iter[i_b] + 1
         res_norm = qd.sqrt(mochi_state.res_norm_sq[i_b])
-        res_norm_w = qd.sqrt(mochi_state.res_w_sq[i_b])
-        is_diverged = qd.math.isnan(res_norm)
-        if div_abs_tol > 0.0:
-            is_diverged |= res_norm > div_abs_tol
-            is_diverged |= (res_norm > div_rel_tol * mochi_state.res_norm0[i_b]) and (res_norm_w > abs_tol)
+        # The last trial may be kept after the search budget runs out. A small weighted residual
+        # cannot override explosion control on that fallback.
+        is_diverged = func_is_diverged(res_norm, mochi_state.res_norm0[i_b], div_abs_tol, div_rel_tol)
         is_converged = True
         for i_n in range(n_nodes):
             node_norm_w = qd.sqrt(island_state.nodes_res_w_sq[i_n, i_b])
@@ -504,33 +698,84 @@ def func_update_linear_tolerance(
     n_envs: qd.Tensor,
     mochi_info: MochiInfo,
     mochi_state: MochiState,
+    island_state: MochiIslandState,
     rigid_config: qd.template(),
     mochi_config: qd.template(),
 ):
-    """Relative tolerance the linear solve of the coming Newton step must reach in every running environment."""
+    """Linear tolerances and per-actor residual weights for the coming linear solve."""
     _B = mochi_state.is_active.shape[0]
     EPS = mochi_info.EPS[None]
+    n_nodes = island_state.nodes_res_w_sq.shape[0]
+    n_dofs = mochi_state.res.shape[0]
+    abs_tol_nl = mochi_info.newton_abs_tol[None]
+    abs_tol_lin = mochi_info.pcg_abs_tol[None]
+    float_max = gs.qd_float(3.4028235e38) if qd.static(gs.qd_float == qd.f32) else gs.qd_float(1.7976931348623157e308)
     qd.loop_config(serialize=qd.static(rigid_config.para_level < gs.PARA_LEVEL.ALL))
     for i_slot in range(n_envs[None]) if qd.static(not per_env) else range(1):
         i_b = envs[i_slot] if qd.static(not per_env) else i_b_env
         if not mochi_state.is_active[i_b]:
             continue
-        if qd.static(mochi_config.linear_tolerance == LINEAR_TOLERANCE.ADAPTIVE):
-            res_norm = qd.sqrt(mochi_state.res_norm_sq[i_b])
-            eta = gs.qd_float(EW_MAX_ETA)
-            if mochi_state.n_iter[i_b] > 0:
-                eta = EW_GAMMA * qd.pow(res_norm / mochi_state.res_norm_prev[i_b], EW_ALPHA)
-                eta = qd.min(qd.max(eta, EW_MIN_ETA_EPS * EPS), EW_MAX_ETA)
-            mochi_state.pcg_rel_tol[i_b] = eta
-            mochi_state.res_norm_prev[i_b] = res_norm
+        if qd.static(mochi_config.pcg_stopping_norm == PCG_STOPPING_NORM.RESIDUAL_PER_ACTOR_WEIGHTED):
+            max_actor_norm = gs.qd_float(0.0)
+            for i_n in range(n_nodes):
+                max_actor_norm = qd.max(max_actor_norm, qd.sqrt(island_state.nodes_res_w_sq[i_n, i_b]))
+            # Each actor's weighted residual is bounded by its scale times the normalized norm.
+            # Dividing by the largest scale enforces the absolute tolerance for every actor.
+            max_scale = qd.max(max_actor_norm, abs_tol_nl)
+            mochi_state.pcg_abs_tol_eff[i_b] = abs_tol_lin / max_scale if max_scale > 0.0 else abs_tol_lin
+            res_sq = gs.qd_float(0.0)
+            weighted_res_sq = gs.qd_float(0.0)
+            for i_n in range(n_nodes):
+                actor_norm = qd.sqrt(island_state.nodes_res_w_sq[i_n, i_b])
+                if mochi_state.n_iter[i_b] > 0:
+                    prev_scale = island_state.nodes_pcg_scale[i_n, i_b]
+                    if prev_scale > 0.0:
+                        r_prev = actor_norm / prev_scale
+                        res_sq += r_prev * r_prev
+                scale = qd.max(actor_norm, abs_tol_nl)
+                if scale == 0.0:
+                    scale = max_actor_norm
+                island_state.nodes_pcg_scale[i_n, i_b] = scale
+                if scale > 0.0:
+                    r_w = actor_norm / scale
+                    weighted_res_sq += r_w * r_w
+            if qd.static(mochi_config.linear_tolerance == LINEAR_TOLERANCE.ADAPTIVE):
+                eta = gs.qd_float(EW_MAX_ETA)
+                if mochi_state.n_iter[i_b] > 0 and mochi_state.res_norm_prev[i_b] > 0.0:
+                    eta = EW_GAMMA * qd.pow(qd.sqrt(res_sq) / mochi_state.res_norm_prev[i_b], EW_ALPHA)
+                    eta = qd.min(qd.max(eta, EW_MIN_ETA_EPS * EPS), EW_MAX_ETA)
+                mochi_state.pcg_rel_tol[i_b] = eta
+                mochi_state.res_norm_prev[i_b] = qd.sqrt(weighted_res_sq)
+            else:
+                mochi_state.pcg_rel_tol[i_b] = mochi_info.pcg_rel_tol[None]
         else:
-            mochi_state.pcg_rel_tol[i_b] = mochi_info.pcg_rel_tol[None]
+            mochi_state.pcg_abs_tol_eff[i_b] = abs_tol_lin
+            if qd.static(mochi_config.linear_tolerance == LINEAR_TOLERANCE.ADAPTIVE):
+                res_norm = qd.sqrt(mochi_state.res_norm_sq[i_b])
+                eta = gs.qd_float(EW_MAX_ETA)
+                if mochi_state.n_iter[i_b] > 0 and mochi_state.res_norm_prev[i_b] > 0.0:
+                    eta = EW_GAMMA * qd.pow(res_norm / mochi_state.res_norm_prev[i_b], EW_ALPHA)
+                    eta = qd.min(qd.max(eta, EW_MIN_ETA_EPS * EPS), EW_MAX_ETA)
+                mochi_state.pcg_rel_tol[i_b] = eta
+                mochi_state.res_norm_prev[i_b] = res_norm
+            else:
+                mochi_state.pcg_rel_tol[i_b] = mochi_info.pcg_rel_tol[None]
+    if qd.static(mochi_config.pcg_stopping_norm == PCG_STOPPING_NORM.RESIDUAL_PER_ACTOR_WEIGHTED):
+        qd.loop_config(serialize=qd.static(rigid_config.para_level < gs.PARA_LEVEL.PARTIAL))
+        for i_d, i_slot in qd.ndrange(n_dofs, n_envs[None]) if qd.static(not per_env) else qd.ndrange(n_dofs, 1):
+            i_b = envs[i_slot] if qd.static(not per_env) else i_b_env
+            if mochi_state.is_active[i_b]:
+                scale = island_state.nodes_pcg_scale[island_state.dofs_node[i_d], i_b]
+                inv_scale = 1.0 / scale if scale > 0.0 else gs.qd_float(0.0)
+                w_dof = mochi_state.conv_w[i_d, i_b]
+                mochi_state.pcg_res_w[i_d, i_b] = qd.min((w_dof * inv_scale) * inv_scale, float_max)
 
 
 @qd.kernel
 def kernel_update_linear_tolerance(
     mochi_info: MochiInfo,
     mochi_state: MochiState,
+    island_state: MochiIslandState,
     rigid_config: qd.template(),
     mochi_config: qd.template(),
 ):
@@ -541,6 +786,7 @@ def kernel_update_linear_tolerance(
         mochi_state.n_envs_all,
         mochi_info,
         mochi_state,
+        island_state,
         rigid_config,
         mochi_config,
     )

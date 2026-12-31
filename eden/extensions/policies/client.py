@@ -1,7 +1,7 @@
 """Server-backed policies: ``ClientMixin`` and the per-embodiment setup machinery.
 
 The counterpart of :mod:`eden.extensions.policies.onnx` (local actors): a client policy is
-``class FooPolicy(ClientMixin, PolicyBase, ConfigurableMixin[RemotePolicyOptions])`` whose
+``class FooPolicy(ClientMixin[RemotePolicyOptions], PolicyBase[RemotePolicyOptions])`` whose
 inference happens on a server. The layer is policy-family neutral (VLA, world action model,
 remote RL controller, ...) and owns three things:
 
@@ -41,8 +41,10 @@ from __future__ import annotations
 
 import collections
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
+from typing_extensions import TypeVar
 
 import numpy as np
 import torch
@@ -51,12 +53,10 @@ from eden.options.extensions.policies import ChunkMode, ClientOptions, ShortChun
 from eden.utils.buffers.circular_buffer import CircularBuffer
 from eden.utils.common import ConfigurableMixin
 from eden.utils.policy_client import TRANSPORT_REGISTRY, TransportBase, TransportConfig, make_transport
-from eden.utils.policy_client.transport import HttpTransportBase
 
 if TYPE_CHECKING:
     from eden.envs.base import EnvBase
     from eden.extensions.policies.adapters import ActionAdapter
-    from eden.options.extensions.policies import PolicyOptions
     from eden.options.managers.actions import ActionTermOptions
     from eden.options.managers.observations import ObservationGroupOptions
 
@@ -416,7 +416,10 @@ class FrameHistory:
 # ---------------------------------------------------------------------------
 
 
-class ClientMixin(ConfigurableMixin[ClientOptions]):
+TClientOptions = TypeVar("TClientOptions", bound=ClientOptions, default=ClientOptions)
+
+
+class ClientMixin(ConfigurableMixin[TClientOptions]):
     """Mixin for policy extensions that delegate inference to a remote policy server.
 
     Concrete subclasses implement :meth:`pack_observations` and :meth:`unpack_actions`
@@ -431,8 +434,9 @@ class ClientMixin(ConfigurableMixin[ClientOptions]):
 
     1. ``ClientMixin`` must appear **before** ``PolicyBase`` so that its concrete
        :meth:`step` takes precedence over the abstract one.
-    2. The subclass must re-parameterize ``ConfigurableMixin`` with the merged options
-       type ``RemotePolicyOptions``; otherwise ``__init_subclass__`` inherits
+    2. Both bases must be parameterized with the merged options type
+       ``RemotePolicyOptions`` (``class FooPolicy(ClientMixin[RemotePolicyOptions],
+       PolicyBase[RemotePolicyOptions]):``); otherwise ``__init_subclass__`` inherits
        ``_options_class_`` from whichever parent is first in MRO and :meth:`configure`
        rejects the other parent's fields.
 
@@ -510,8 +514,8 @@ class ClientMixin(ConfigurableMixin[ClientOptions]):
     # Class-level facts fixed by the subclass: never configure() parameters.
     _non_parameter_names: ClassVar[frozenset[str]] = frozenset({"supports_batch", "action_dim"})
 
-    def __init__(self, env: EnvBase, options: PolicyOptions):
-        super().__init__(env, options)
+    def __init__(self, env: EnvBase, options: TClientOptions):
+        super().__init__(env, options)  # ty: ignore[too-many-positional-arguments]
         if not self.supports_batch and env.num_envs != 1:
             raise ValueError(
                 f"{type(self).__name__} has supports_batch=False and only supports "
@@ -596,11 +600,6 @@ class ClientMixin(ConfigurableMixin[ClientOptions]):
     def _action_queues(self) -> tuple[tuple[np.ndarray, ...], ...]:
         """Read-only snapshot of the per-env queued actions (queue through ``accept_chunk``)."""
         return tuple(tuple(q) for q in self._scheduler.queues)
-
-    @property
-    def _action_plan(self) -> tuple[np.ndarray, ...]:
-        """Read-only snapshot of env 0's queued actions (what single-env evaluators read)."""
-        return tuple(self._scheduler.queues[0])
 
     @property
     def last_prediction_chunk_length(self) -> int:
@@ -821,19 +820,6 @@ class ClientMixin(ConfigurableMixin[ClientOptions]):
             return actions
         raise ValueError(f"Unexpected action ndim={actions.ndim}, shape={actions.shape}.")
 
-    # ------------------------------------------------------------------
-    # HTTP helper
-    # ------------------------------------------------------------------
-
-    def _send_request(self, endpoint: str, payload: dict | None = None) -> dict:
-        """POST JSON to the server and return the parsed reply (HTTP transports only)."""
-        if not isinstance(self._transport, HttpTransportBase):
-            raise TypeError(
-                f"{type(self).__name__}._send_request posts JSON over HTTP; transport={self.transport!r} is "
-                f"{type(self._transport).__name__}. Call the transport's own request method instead."
-            )
-        return self._transport.post_json(endpoint, payload)
-
 
 # ---------------------------------------------------------------------------
 # Per-embodiment setups
@@ -923,7 +909,7 @@ class PolicySetupBase(ABC):
         return self.adapter(raw_action, env=self.policy.env)
 
 
-class SetupClientMixin(ClientMixin):
+class SetupClientMixin(ClientMixin[TClientOptions]):
     """``ClientMixin`` whose serialization contract is delegated to a ``policy_setup``.
 
     Subclasses set ``SETUP_REGISTRY`` (name -> :class:`PolicySetupBase` subclass) and the
@@ -938,7 +924,7 @@ class SetupClientMixin(ClientMixin):
         Image size sent to the server; ``None`` takes the setup's training default.
     """
 
-    SETUP_REGISTRY: ClassVar[dict[str, type[PolicySetupBase]]] = {}
+    SETUP_REGISTRY: ClassVar[Mapping[str, type[PolicySetupBase]]] = {}
     # The setup registry is a table of classes, not a configure() parameter (nor serialisable).
     _non_parameter_names: ClassVar[frozenset[str]] = frozenset({"SETUP_REGISTRY"})
 

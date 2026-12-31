@@ -18,7 +18,7 @@ from eden.utils.configs import (
     CurriculumManagerOptions,
 )
 import eden as en
-from eden.options import ObservationGroupOptions
+from eden.options import CudaGraphOptions, ObservationGroupOptions
 from eden.options.learning.rsl_rl import (
     RslRlOnPolicyRunnerOptions,
     RslRlActorOptions,
@@ -147,6 +147,7 @@ class ReacherConfig(EdenRLConfig):
         max_collision_pairs=30,
         multiplier_collision_broad_phase=12,
         enable_multi_contact=True,
+        cuda_graph_options=CudaGraphOptions(require_cuda=False),
     )
 
     scene_options: SceneOptions = en.scenes.Empty(

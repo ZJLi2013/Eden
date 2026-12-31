@@ -105,3 +105,22 @@ def test_the_open_and_close_targets_are_readable_in_this_terms_dof_order(panda_e
     # Column i is dofs_name[i], the joint genesis_dofs_idx[i] drives.
     torch.testing.assert_close(term.open_targets, torch.tensor([[0.03, OPEN]]))
     torch.testing.assert_close(term.close_targets, torch.tensor([[CLOSED, CLOSED]]))
+
+
+def test_rate_limited_gripper_ramps_across_consecutive_commands(panda_env, make_term):
+    from eden.tasks.mochi.custom_terms.grasp import RateLimitedGripper
+
+    step = OPEN / 4
+    term = make_term(
+        RateLimitedGripper,
+        panda_env,
+        entity_name="robot",
+        dofs_name=FINGERS,
+        open_action=OPEN,
+        close_action=CLOSED,
+        speed=step / panda_env.dt,
+    )
+    close = torch.ones((panda_env.num_envs, 1), device=panda_env.device)
+    for distance in (step, 2 * step, 3 * step):
+        term.compute(close)
+        torch.testing.assert_close(term.processed_action, torch.full_like(term.processed_action, OPEN - distance))

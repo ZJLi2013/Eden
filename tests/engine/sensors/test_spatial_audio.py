@@ -79,15 +79,13 @@ def test_propagation_delay_arrives_in_a_later_block(field):
     assert float(heard[4]["origin"].abs().max()) > 0.0, "never arrived"
 
 
-def test_scene_read_sensors_cannot_name_an_out_of_tree_sensor(field):
-    """Pin a Genesis limitation the engine-addons guide documents: ``scene.read_sensors()`` raises.
+def test_scene_read_sensors_includes_out_of_tree_sensors(field):
+    """Out-of-tree sensors register with ``genesis.options.sensors.types``, so ``scene.read_sensors()`` returns them."""
+    from genesis.options.sensors import types as sensor_types
 
-    It labels results through ``genesis.options.sensors.types``, which only resolves Genesis-defined names. When a
-    Genesis bump makes this pass, drop the caveat from ``docs/guides/engine-addons.md`` and this test.
-    """
     env, _ = field
-    with pytest.raises(AttributeError, match="SpatialAudio"):
-        env.scene.read_sensors()
+    readings = env.scene.read_sensors()
+    assert sensor_types.get_id(SpatialAudio) in readings
 
 
 def test_attached_microphone_rides_its_link_with_a_link_local_offset(probe_source, audio_context):

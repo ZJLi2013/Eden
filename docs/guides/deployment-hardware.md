@@ -61,17 +61,21 @@ does not list, these included: reinstall them after one, or sync with `--inexact
 
 ### State-check recipes
 
-Before running a policy on a new robot, run its state-check recipe under
-`examples/recipes/deployment/`: each reads the real robot through its backend, mirrors it in sim and
-prints a side-by-side comparison of every quantity the observation terms use, flagging mismatches.
+Use the matching read-only recipe in `examples/recipes/deployment/` to compare real and simulated
+observations. Resolve mismatches before running a policy. If none exists, ask the operator for a
+verified read-only procedure.
 
-| Recipe | Robot |
+| Robot | Read-only recipe |
 |---|---|
-| `real_g1_states.py` | Unitree G1 |
-| `real_oli_states.py`, `real_oli_teleoperation_slider.py` (joint sliders in the viewer) | LimX Oli |
-| `real_franka_states.py`, `real_franka_teleoperation_keyboard.py` | Franka Panda |
-| `real_xhand.py` (same sinusoid to sim and real) | XHand |
-| `real_wuji_hand2.py` (open and close, reports tracking) | Wuji Hand 2 |
+| Unitree G1 | `real_g1_states.py` |
+| LimX Oli | `real_oli_states.py` |
+| Franka Panda | `real_franka_states.py` |
+
+**The following scripts move hardware.** Keep them out of state checks. `real_xhand.py` drives a
+sinusoidal finger sweep and `real_wuji_hand2.py` opens and closes the hand. The checkout also contains
+`real_oli_teleoperation_slider.py` and `real_franka_teleoperation_keyboard.py`, which command joints.
+Follow the [hardware safety guidance](deployment.md#safety) and obtain explicit operator confirmation
+before each motion command.
 
 The G1 and Franka recipes are run with `LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libstdc++.so.6`, as
 their headers show. The headers do not say why. If `eden deploy` on the same machine fails to import the robot's
@@ -137,8 +141,12 @@ variable. The same applies to the Go2.
 ### Connecting
 
 `connect()` first releases any high-level motion mode the robot is running (through the SDK's
-`MotionSwitcherClient`), then waits up to `connect_timeout_s` (`eden deploy` passes 10 s) for the
-first `LowState_`. Nothing goes on the wire before the first command. <!-- TODO(material): the G1's physical bring-up procedure (hoist, damping/debug mode on the remote) before connect -->
+`MotionSwitcherClient`; a G1 boots in `ai`) and logs which one it released. The motors are free from that
+moment until the first command, so the robot has to be on its hoist before `eden deploy` starts. If the robot
+does not answer the query, or the mode is still active after five release requests, `connect()` raises: with the
+onboard controller still commanding the motors, every joint shakes and holds a fraction of the commanded torque.
+[`eden g1 mode`](../reference/cli.md#eden-g1-mode) prints the mode and changes it by hand. `connect()` then
+waits up to `connect_timeout_s` (`eden deploy` passes 10 s) for the first `LowState_`. Nothing goes on the wire before the first command. <!-- TODO(material): the G1's physical bring-up procedure (hoist, damping/debug mode on the remote) before connect -->
 
 Remote: **A** START, **B** STOP, **Y** INIT, **L1 + R1** KILL, **Select** next policy slot (L1 +
 Select is ignored so it does not collide with other chords). The keyboard keys work alongside it.

@@ -77,6 +77,7 @@ from eden.options.learning.rsl_rl import (
     RslRlPpoAlgorithmOptions,
 )
 from eden.options.materials import KinematicMaterialOptions, RigidMaterialOptions
+from eden.options.envs import CudaGraphOptions
 from eden.options.objects.mujoco_playground import DexCube
 from eden.options.robots import WujiHand1Simplified_L, WujiHand1Simplified_R
 from eden.tasks.registry import TASK_REGISTRY, TaskMod
@@ -329,6 +330,7 @@ class ReorientConfig(EdenRLConfig):
         # inertial properties once for the whole batch otherwise.
         batch_dofs_info=True,
         batch_links_info=True,
+        cuda_graph_options=CudaGraphOptions(require_cuda=False),
     )
 
     scene_options: SceneOptions = _reorient_scene()

@@ -91,23 +91,28 @@ class GainScale(ObservationTerm):
         self._kd_zero, self._kd_safe = self._zero_mask_and_safe(self._kd0)
         self._guard_conflicting_gain_events()
         self._warn_zero_baseline_dofs(entity)
+        self._buf = torch.zeros(self.num_envs, 2 * self._kp0.shape[-1], dtype=torch.float32, device=self.device)
 
     def _ensure_2d(self, t: torch.Tensor) -> torch.Tensor:
         """Normalize ``(ndof,)`` / ``(1, ndof)`` / ``(num_envs, ndof)`` to 2D."""
         t = torch.as_tensor(t, device=self.device, dtype=torch.float32)
         return t if t.ndim == 2 else t.unsqueeze(0)
 
-    def compute(self) -> torch.Tensor:
+    def prepare_observation_graph(self) -> None:
+        """Stage Genesis gain getters on their own stream before capture and each replay."""
         entity = self.resolve_entity(self.entity_name)
-        # The getters already reach the full env count, which fixes the output shape; the
-        # ``(1, ndof)`` denominators then broadcast against them.
         kp = entity.get_dofs_kp()
         kd = entity.get_dofs_kd()
         dev = torch.cat(
             [self._rel_dev(kp, self._kp_zero, self._kp_safe), self._rel_dev(kd, self._kd_zero, self._kd_safe)],
             dim=-1,
         )
-        return dev.float()
+        self._buf.copy_(dev.float())
+
+    def compute(self) -> torch.Tensor:
+        if not (self._buf.is_cuda and torch.cuda.is_current_stream_capturing()):
+            self.prepare_observation_graph()
+        return self._buf
 
     @staticmethod
     def _zero_mask_and_safe(baseline: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

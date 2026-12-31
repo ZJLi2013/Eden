@@ -360,12 +360,18 @@ def test_options_that_could_never_work_are_rejected_at_construction():
 
 
 def test_unattached_voice_raises():
-    _build_expecting(_keyboard(), {"strings": SensorOptions(sensor=PianoAudio())}, match="entity_idx is still -1")
+    _build_expecting(
+        _keyboard(),
+        {"strings": SensorOptions(sensor=PianoAudio())},
+        match="added as a static sensor.*attach_entity_name",
+    )
 
 
 def test_link_attachment_raises():
     sensor = SensorOptions(sensor=PianoAudio(), attach_entity_name="piano", attach_link_name="key_3")
-    _build_expecting(_keyboard(), {"strings": sensor}, match="radiates from its base link.*link_idx_local")
+    _build_expecting(
+        _keyboard(), {"strings": sensor}, match="radiates from its base link.*'key_3'.*Drop `attach_link_name`"
+    )
 
 
 def test_unknown_key_joint_raises_naming_it():

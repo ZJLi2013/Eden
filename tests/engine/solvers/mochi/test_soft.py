@@ -12,6 +12,7 @@ from genesis.utils.misc import qd_to_numpy, tensor_to_array
 
 from eden.engine.solvers.mochi import MochiOptions, create_mochi_scene
 from eden.engine.solvers.mochi import materials as mochi_materials
+from eden.engine.solvers.mochi.data import MochiSoftState
 from eden.engine.solvers.mochi.linear_solver import kernel_condense_dense
 from eden.engine.solvers.mochi.mochi_solver import _kernel_activate_all_envs
 from eden.engine.solvers.mochi.soft import kernel_soft_condense_dense
@@ -209,7 +210,7 @@ def test_soft_rigid_stack_batched(show_viewer):
 
 
 @qd.kernel
-def _kernel_shift_vertex(i_v: int, k: int, delta: float, soft_state: qd.template()):
+def _kernel_shift_vertex(i_v: int, k: int, delta: float, soft_state: MochiSoftState):
     soft_state.verts_pos[i_v, 0][k] += delta
 
 
@@ -259,6 +260,7 @@ def test_soft_hessian_finite_difference(show_viewer):
         solver.eq_state,
         solver.rigid_config,
         solver.mochi_config.has_equalities,
+        solver.mochi_config.has_spherical_joints,
     )
     kernel_soft_condense_dense(
         solver.dyn_state,
@@ -267,7 +269,9 @@ def test_soft_hessian_finite_difference(show_viewer):
         solver.soft_info,
         solver.soft_state,
         solver.island_state,
+        solver.skinned_info,
         solver.rigid_config,
+        solver.mochi_config,
     )
     dof_start = solver.n_dofs
     H = qd_to_numpy(solver.mochi_state.H_dense)[0][dof_start:, dof_start:].copy()
@@ -393,6 +397,7 @@ def test_soft_soft_hessian_finite_difference(show_viewer):
         solver.eq_state,
         solver.rigid_config,
         solver.mochi_config.has_equalities,
+        solver.mochi_config.has_spherical_joints,
     )
     kernel_soft_condense_dense(
         solver.dyn_state,
@@ -401,7 +406,9 @@ def test_soft_soft_hessian_finite_difference(show_viewer):
         solver.soft_info,
         solver.soft_state,
         solver.island_state,
+        solver.skinned_info,
         solver.rigid_config,
+        solver.mochi_config,
     )
     n_verts = solver.n_soft_verts
     H = qd_to_numpy(solver.mochi_state.H_dense)[0].copy()

@@ -1,4 +1,4 @@
-"""RMA-style teacher training and depth-student distillation on rsl-rl-lib 5 (the extreme-parkour stack).
+"""RMA-style teacher training and depth-student distillation on rsl-rl-lib >= 6.1 (the extreme-parkour stack).
 
 - :mod:`.model` — :class:`~.model.RmaActorModel`: estimator + scan / privileged / history encoders + backbone over one
   flat ``[prop | scan | priv_explicit | priv_latent | history]`` observation; its default forward is the deployed
@@ -11,7 +11,7 @@
 
 A task selects them through the option classes re-exported here (``actor=RslRlRmaActorOptions(...)``,
 ``algorithm=RslRlRmaPpoAlgorithmOptions(...)``, or ``runner_options=RslRlRmaDepthDistillationRunnerOptions(...)``).
-Only the options are re-exported: importing this package needs neither rsl-rl-lib >= 5.5.1 nor the models.
+Only the options are re-exported here so config imports stay lightweight.
 """
 
 from eden.learning.wrappers.rsl_rl.rma.options import (

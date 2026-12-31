@@ -86,7 +86,7 @@ an example, use `eden smoke --task <name>`.
 Some examples need a package that is not part of Eden's core install. The metadata names them, and
 `eden examples list --json` shows them as `optional_deps`; the most common are `onnx` (most published policies), `nyx`, `viser`, `gello`,
 `metaquest`, `pico`, `wuji`, `sb3`, `skrl`, `graspgen` and `graspgenx`, which are Eden extras
-([Installation](../getting-started/installation.md#optional-extras)), and `libuipc`, `curobo`, `ompl`,
+([Installation](../getting-started/installation.md#optional-extras)), and `libuipc`,
 `spacemouse` and `metamotivo`, which are installed separately. `eden examples smoke` prints the install command for
 a missing one.
 
@@ -154,7 +154,7 @@ Recipes are grouped by the capability they show. `eden examples list --tier reci
 | `recipes/datasets/` | `amass`, `amass_ground_first_frame`, `arctic`, `dex_ycb`, `hhi_assist`, `lafan1`, `lafan1_smooth_start`, `omomo`, `phuma`, `seed` | Loading and replaying motion datasets, and dataset modifiers |
 | `recipes/motion_optimization/` | `tcrs/adapt_clip`, `tcrs/adapt_dataset`, `tcrs/render_on_terrain` | Adapting flat-ground motion to terrain with TCRS |
 | `recipes/pose_estimation/` | `gvhmr/video_to_motion` | SMPL-X motion from monocular video |
-| `recipes/planning/` | `path_planning_ompl`, `path_planning_curobo`, `grasp_sampling_graspgen`, `grasp_sampling_graspgenx`, `grasp_sampling_graspgenx_hands` | Motion planning and grasp sampling |
+| `recipes/planning/` | `path_planning_genesis`, `grasp_sampling_graspgen`, `grasp_sampling_graspgenx`, `grasp_sampling_graspgenx_hands` | Motion planning and grasp sampling |
 | `recipes/rl_libraries/` | `cleanrl_ppo`, `sb3_ppo`, `skrl_ppo` | Training a task with CleanRL, Stable-Baselines3 or skrl ([Other RL libraries](../guides/rl-libraries.md)) |
 | `recipes/terms/` | `termination`, `reacher_taskmod`, `rl_step_profile` | A custom term, building a task through its mods, profiling the step |
 | `recipes/scenes/` | `asset_placement`, `lbm_eval` | Placing objects on support surfaces, a benchmark station |

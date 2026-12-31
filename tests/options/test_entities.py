@@ -829,3 +829,192 @@ def test_fetch_family_asset_refuses_a_family_with_no_hub_dataset():
 
     with pytest.raises(ValueError, match=r"LocalOnly\.fetch_family_asset\('table\.png'\).*dataset=None"):
         LocalOnly.fetch_family_asset("table.png")
+
+
+def test_capsule_and_ellipsoid_primitives_validate_and_build_morphs():
+    """Genesis 1.5.1's Capsule and Ellipsoid primitive morphs validate positive dimensions and build cleanly."""
+    import genesis as gs
+    from eden.options import CapsuleOptions, EllipsoidOptions
+
+    capsule = CapsuleOptions(radius=0.05, height=0.3, default_root_pos=(0.0, 0.0, 0.5))
+    capsule_morph = capsule.get_morph()
+    assert type(capsule_morph) is gs.morphs.Capsule
+    assert capsule_morph.radius == pytest.approx(0.05)
+    assert capsule_morph.height == pytest.approx(0.3)
+    assert tuple(capsule_morph.pos) == (0.0, 0.0, 0.5)
+
+    ellipsoid = EllipsoidOptions(radii=(0.05, 0.1, 0.2), fixed=True)
+    ellipsoid_morph = ellipsoid.get_morph()
+    assert type(ellipsoid_morph) is gs.morphs.Ellipsoid
+    assert tuple(ellipsoid_morph.radii) == pytest.approx((0.05, 0.1, 0.2))
+    assert ellipsoid_morph.fixed is True
+
+    with pytest.raises(ValidationError):
+        CapsuleOptions(radius=-0.1)
+    with pytest.raises(ValidationError):
+        CapsuleOptions(height=0.0)
+    with pytest.raises(ValidationError):
+        EllipsoidOptions(radii=(0.1, 0.0, 0.1))
+
+
+# ── sol_params 2-tuple shorthand & glob matching ──────────────────────────────────────────────────
+
+
+def test_sol_params_accepts_two_tuple_shorthand_and_expands_defaults(tmp_path):
+    """A 2-tuple ``(timeconst, dampratio)`` expands to MuJoCo/Genesis's canonical 7-tuple and round-trips cleanly."""
+    import numpy as np
+    import torch
+
+    from eden.options.entities import DEFAULT_SOLIMP, normalize_sol_params
+
+    box = BoxOptions(size=(0.1, 0.1, 0.1), default_geoms_sol_params={"*": (0.005, 1.0)})
+    expected = (0.005, 1.0, *DEFAULT_SOLIMP)
+    assert box.default_geoms_sol_params == {"*": expected}
+
+    # Lists, 1-D numpy arrays, 1-D torch tensors, and arbitrary iterables all expand to the canonical 7-tuple.
+    for shorthand in (
+        [0.005, 1.0],
+        np.array([0.005, 1.0]),
+        torch.tensor([0.005, 1.0], dtype=torch.float64),
+        (x for x in (0.005, 1.0)),
+    ):
+        assert BoxOptions(size=(0.1, 0.1, 0.1), default_geoms_sol_params={"*": shorthand}).default_geoms_sol_params == {
+            "*": expected
+        }
+    assert normalize_sol_params(torch.tensor([0.005, 1.0], dtype=torch.float64)) == expected
+
+    # Explicit 7-tuple (and 7-element 1-D array/tensor) stay untouched.
+    custom = (0.002, 1.0, 0.95, 0.999, 0.001, 0.5, 2.0)
+    box7 = BoxOptions(size=(0.1, 0.1, 0.1), default_geoms_sol_params={".*": custom})
+    assert box7.default_geoms_sol_params == {".*": custom}
+    box7_arr = BoxOptions(size=(0.1, 0.1, 0.1), default_geoms_sol_params={".*": np.array(custom)})
+    assert box7_arr.default_geoms_sol_params == {".*": custom}
+    assert normalize_sol_params(torch.tensor(custom, dtype=torch.float64)) == custom
+
+    # Equality sol_params also accepts the 2-tuple shorthand (and keeps None as None).
+    ent = EntityOptions(file="x.urdf", default_equalities_sol_params=(0.004, 0.9))
+    assert ent.default_equalities_sol_params == (0.004, 0.9, *DEFAULT_SOLIMP)
+    assert EntityOptions(file="x.urdf", default_equalities_sol_params=None).default_equalities_sol_params is None
+
+    # Save/load round-trip preserves the normalized 7-tuple, and dict/YAML-style 2-element list overrides expand.
+    config = EdenConfig(
+        env_options=EnvOptions(num_envs=1),
+        scene_options=SceneOptions(plane=PlaneOptions(), box=box),
+    )
+    path = tmp_path / "sol_params.json"
+    config.save_as_file(str(path))
+    reloaded = EdenConfig.load_from_file(str(path))
+    assert reloaded.scene_options.box.default_geoms_sol_params == {"*": expected}
+
+    overridden = config.with_overrides_from_dict(
+        {"scene_options": {"box": {"default_geoms_sol_params": {"*": [0.006, 0.8]}}}}
+    )
+    assert overridden.scene_options.box.default_geoms_sol_params == {"*": (0.006, 0.8, *DEFAULT_SOLIMP)}
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        (),
+        (0.005,),
+        (0.005, 1.0, 0.9),
+        [0.005, 1.0, 0.9],
+        (0.005, 1.0, 0.9, 0.95, 0.001, 0.5),
+        (0.005,) * 8,
+    ],
+)
+def test_sol_params_rejects_lengths_other_than_two_or_seven(bad):
+    with pytest.raises(ValidationError, match=r"2-tuple.*7-tuple"):
+        BoxOptions(size=(0.1, 0.1, 0.1), default_geoms_sol_params={"*": bad})
+
+
+def test_sol_params_rejects_invalid_array_and_tensor_shapes():
+    import numpy as np
+    import torch
+
+    from eden.options.entities import normalize_sol_params
+
+    for bad in (
+        np.array([0.005, 1.0, 0.9]),
+        np.array(0.005),
+        np.array([[0.005], [1.0]]),
+        np.array([[0.005, 1.0]]),
+        torch.tensor([0.005, 1.0, 0.9]),
+        torch.tensor([[0.005], [1.0]]),
+    ):
+        with pytest.raises(ValidationError, match=r"2-tuple.*7-tuple"):
+            BoxOptions(size=(0.1, 0.1, 0.1), default_geoms_sol_params={"*": bad})
+        with pytest.raises(ValueError, match=r"2-tuple.*7-tuple"):
+            normalize_sol_params(bad)
+
+
+def test_sol_params_two_tuple_with_glob_star_applies_at_build():
+    """Glob ``"*"`` with a 2-tuple shorthand applies at build (including post-construction ``updated()`` and events)."""
+    import torch
+
+    from eden.managers.terms.events.solver import set_contact_sol_params
+
+    mutated_box = BoxOptions(size=(0.1, 0.1, 0.1), default_root_pos=(0.5, 0.0, 0.05)).updated(
+        default_geoms_sol_params={"*": (0.006, 0.8)}
+    )
+    env = build_env(
+        EdenConfig(
+            env_options=EnvOptions(num_envs=1, sim_dt=0.01, sim_substeps=5),
+            scene_options=SceneOptions(
+                plane=PlaneOptions(),
+                box=BoxOptions(
+                    size=(0.1, 0.1, 0.1),
+                    default_root_pos=(0.0, 0.0, 0.05),
+                    default_geoms_sol_params={"*": (0.004, 1.0)},
+                ),
+                mutated_box=mutated_box,
+            ),
+        )
+    )
+    try:
+        sol = env.entities["box"].geoms[0].get_sol_params().cpu()
+        torch.testing.assert_close(sol, torch.tensor([0.004, 1.0, 0.9, 0.95, 0.001, 0.5, 2.0]))
+
+        mutated_sol = env.entities["mutated_box"].geoms[0].get_sol_params().cpu()
+        torch.testing.assert_close(mutated_sol, torch.tensor([0.006, 0.8, 0.9, 0.95, 0.001, 0.5, 2.0]))
+
+        # set_contact_sol_params accepts 2-tuple shorthands and 1-D torch tensors, and rejects other lengths.
+        set_contact_sol_params(env, None, sol_params=(0.008, 0.9), entity_links={"box": None})
+        event_sol = env.entities["box"].geoms[0].get_sol_params().cpu()
+        torch.testing.assert_close(event_sol, torch.tensor([0.008, 0.9, 0.9, 0.95, 0.001, 0.5, 2.0]))
+
+        set_contact_sol_params(env, None, sol_params=mutated_sol, entity_links={"box": None})
+        torch.testing.assert_close(env.entities["box"].geoms[0].get_sol_params().cpu(), mutated_sol)
+
+        set_contact_sol_params(env, None, sol_params=torch.tensor([0.005, 0.7]), entity_links={"box": None})
+        torch.testing.assert_close(
+            env.entities["box"].geoms[0].get_sol_params().cpu(),
+            torch.tensor([0.005, 0.7, 0.9, 0.95, 0.001, 0.5, 2.0]),
+        )
+        with pytest.raises(ValueError, match=r"2-tuple.*7-tuple"):
+            set_contact_sol_params(env, None, sol_params=(0.008, 0.9, 0.9), entity_links={"box": None})
+    finally:
+        env.destroy()
+
+
+def test_robot_metadata_uses_metadata_options():
+    """Robot presets store class-level metadata as ``MetadataOptions`` so attribute access is uniform."""
+    from eden.options.entities import MetadataOptions
+    from eden.options.robots.limx_oli import Oli
+    from eden.options.robots.unitree_g1 import G1Dofs23, G1Dofs29
+
+    for cls, expected_height in ((G1Dofs23, 1.32), (G1Dofs29, 1.32), (Oli, 1.65)):
+        assert isinstance(cls.metadata, MetadataOptions)
+        assert cls.metadata.robot_height == pytest.approx(expected_height)
+
+
+def test_terrain_uv_repeats_accepts_numpy_scalars():
+    """``TerrainOptions.uv_repeats`` treats numpy scalars as scalars even if assigned post-init."""
+    import numpy as np
+
+    opts = TerrainOptions(uv_scale=np.float32(4.0))
+    assert opts.uv_repeats == (4.0, 4.0)
+    opts.uv_scale = np.float32(6.0)
+    assert opts.uv_repeats == (6.0, 6.0)
+    opts.uv_scale = np.int32(3)
+    assert opts.uv_repeats == (3.0, 3.0)

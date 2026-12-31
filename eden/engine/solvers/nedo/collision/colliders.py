@@ -1,9 +1,7 @@
-"""Body-particle contact: the NeDO particles against Genesis' rigid geoms (one way) and against NeDO bodies (two way).
+"""Body-particle contact: the NeDO particles against Genesis' rigid geoms (one way).
 
-What ``SolverNeDO`` of newton-neural PR 8 does with the soft contacts of Newton's collision pipeline (spec 2.8 and
-12.3), with the records made here instead of by the pipeline. The geoms of Genesis' RigidSolver are the colliders of
-the first part below; the shapes of NeDO bodies have records of their own (:class:`NedoBodyShapeContacts`, last part
-of this docstring), because a particle pushes them back.
+What ``SolverNeDO`` of newton-neural PR 8 does with the soft contacts of Newton's collision pipeline (spec 2.8), with
+the records made here instead of by the pipeline. The geoms of Genesis' RigidSolver are the colliders below.
 
 Colliders (RigidSolver geoms), one way:
 
@@ -36,27 +34,7 @@ with self-contact. A Genesis geom has no surface velocity, Newton's
 Each particle sums its records in slot order and writes the total to the force pass's ``body_contact`` buffer
 (:mod:`eden.engine.solvers.nedo.forces`), every row, so no float atomic is involved and a rerun, or environment ``b``
 alone, gives the same bits. Each record also keeps the Genesis link of its geom, the world contact point ``bx`` and the
-force on the particle. Nothing pushes a RigidSolver link back: its geoms are fixed or kinematic in a NeDO scene (spec
-12.6).
-
-NeDO body shapes, two way (:class:`NedoBodyShapeContacts`, spec 12.3 "Body-particle contact, two-way"). The shapes are
-Newton's (``NedoRigidShapesInfo``: Newton ``GeoType`` codes, a pose in the body frame, Newton's sizes), and the body
-poses Newton transforms ``(px, py, pz, qx, qy, qz, qw)``. Detection runs with the collider detection, at the step-start
-particle positions and body poses: the shape's world pose ``X_ws = body_q * X_bs``, the point in its frame, the same
-SDFs, the same reach; a record holds the surface point in the body frame (Newton's ``body_pos``, ``X_bs * (x_local - n
-d)``) and the world normal. Records again fill fixed slots per particle, in shape order, past the slots flagging
-``NEDO_BODY_CONTACT_OVERFLOW``.
-
-The force of a record is the collider law with the body pose ``X = body_q`` at the iterate and ``X_prev =
-body_q_prev`` (``PR/solver:871-883``), the shape's own material and margin; a primitive has no surface velocity. Each
-particle adds the sum of its records, in slot order, to the collider forces already in ``out`` (or writes it when the
-scene has no collider). The record keeps the force on the particle and the torque on the body about its centre of
-mass, ``(bx - X * com) x (-f)`` (``write_body``, ``PR/K:803-805``).
-
-The reaction on each body is a sum in a fixed order with no float atomic (spec 12.5): one thread per block of
-:data:`REACTION_BLOCK` particles, body and environment sums the records of its block that name the body, particle by
-particle and slot by slot; then one thread per body and environment sums the blocks in order. A scene without NeDO
-bodies builds none of this and launches nothing for it.
+force on the particle. Nothing pushes a RigidSolver link back: its geoms are fixed or kinematic in a NeDO scene.
 """
 
 import dataclasses
@@ -65,16 +43,9 @@ import genesis as gs
 import numpy as np
 import quadrants as qd
 from genesis.utils.data import ENVS, Config, Data, DataKind, Size, field
+from genesis.utils.geom import qd_inv_quat, qd_transform_by_quat_fast, qd_transform_by_trans_quat_fast
+from genesis.utils.sdf import func_box_sdf_and_grad
 
-from eden.engine.solvers.nedo.collision.rigid_pairs import (
-    func_cross,
-    func_tf_multiply,
-    func_tf_point,
-    func_tf_point_inv,
-    func_tf_pos,
-    func_tf_quat,
-)
-from eden.engine.solvers.nedo.collision.rigid_pairs import func_quat_rotate as func_quat_rotate_xyzw
 from eden.engine.solvers.nedo.data import (
     BODIES,
     PARTICLE_FLAG_ACTIVE,
@@ -92,7 +63,17 @@ from eden.engine.solvers.nedo.forces import (
     func_projected_isotropic_friction,
 )
 from eden.engine.solvers.nedo.options import NedoColliderContact
-from eden.engine.solvers.nedo.rigid_model import GEO_BOX, GEO_CAPSULE, GEO_CYLINDER, GEO_SPHERE
+from eden.engine.solvers.nedo.rigid.geom import (
+    func_cross,
+    func_length,
+    func_quat_rotate,
+    func_tf_multiply,
+    func_tf_point,
+    func_tf_point_inv,
+    func_tf_pos,
+    func_tf_quat,
+)
+from eden.engine.solvers.nedo.rigid.model import GEO_BOX, GEO_CAPSULE, GEO_CYLINDER, GEO_PLANE, GEO_SPHERE
 
 #: The contact slots of one particle.
 BODY_CONTACT_SLOTS = Size("body_contact_slots")
@@ -230,59 +211,6 @@ class BodyContactConfig(Config):
 
 
 # ----------------------------------------------------------------------------------------------------------------
-# Rigid transforms (wxyz quaternions), as Warp computes them
-#
-# Every float literal is wrapped in qd.f32: a bare literal takes Genesis' precision, and at precision 64 it would
-# promote the arithmetic around it to float64.
-# ----------------------------------------------------------------------------------------------------------------
-
-
-@qd.func
-def func_quat_rotate(q, v):
-    """``v`` rotated by the unit quaternion ``q`` (w, x, y, z): Warp's ``quat_rotate``, its operations in its order."""
-    axis = qd.Vector([q[1], q[2], q[3]], dt=qd.f32)
-    c = qd.f32(2.0) * q[0] * q[0] - qd.f32(1.0)
-    d = qd.f32(2.0) * axis.dot(v)
-    return v * c + axis * d + axis.cross(v) * q[0] * qd.f32(2.0)
-
-
-@qd.func
-def func_quat_rotate_inv(q, v):
-    """``v`` rotated by the inverse of ``q``: Warp's ``quat_rotate_inv``, its operations in its order."""
-    axis = qd.Vector([q[1], q[2], q[3]], dt=qd.f32)
-    c = qd.f32(2.0) * q[0] * q[0] - qd.f32(1.0)
-    d = qd.f32(2.0) * axis.dot(v)
-    return v * c + axis * d - axis.cross(v) * q[0] * qd.f32(2.0)
-
-
-@qd.func
-def func_length(v):
-    """Warp's ``length``. ``Vector.norm`` is avoided: at Genesis precision 64 it computes in float64."""
-    return qd.sqrt(v.norm_sqr())
-
-
-@qd.func
-def func_normalize(v):
-    """Warp's ``normalize``: ``v / |v|``, or 0 for a zero vector."""
-    length = func_length(v)
-    out = qd.Vector([0.0, 0.0, 0.0], dt=qd.f32)
-    if length > qd.f32(0.0):
-        out = v / length
-    return out
-
-
-@qd.func
-def func_transform_point(pos, quat, point):
-    return func_quat_rotate(quat, point) + pos
-
-
-@qd.func
-def func_world_to_local(pos, quat, point):
-    """``transform_point(transform_inverse(X), point)`` for ``X = (pos, quat)``."""
-    return func_quat_rotate_inv(quat, point) - func_quat_rotate_inv(quat, pos)
-
-
-# ----------------------------------------------------------------------------------------------------------------
 # Signed distances and outward normals in the frame of the geom (Newton's sdf_* and sdf_*_grad, NW/gk:276-760)
 # ----------------------------------------------------------------------------------------------------------------
 
@@ -308,25 +236,8 @@ def func_sdf_sphere(p, radius):
 
 @qd.func
 def func_sdf_box(p, hx, hy, hz):
-    qx = qd.abs(p[0]) - hx
-    qy = qd.abs(p[1]) - hy
-    qz = qd.abs(p[2]) - hz
-    zero = qd.f32(0.0)
-    e = qd.Vector([qd.max(qx, zero), qd.max(qy, zero), qd.max(qz, zero)], dt=qd.f32)
-    d = func_length(e) + qd.min(qd.max(qx, qd.max(qy, qz)), zero)
-    n = qd.Vector([0.0, 0.0, 0.0], dt=qd.f32)
-    if qx > zero or qy > zero or qz > zero:
-        clamped = qd.Vector(
-            [qd.math.clamp(p[0], -hx, hx), qd.math.clamp(p[1], -hy, hy), qd.math.clamp(p[2], -hz, hz)], dt=qd.f32
-        )
-        n = func_normalize(p - clamped)
-    elif (qx > qy and qx > qz) or (qy == zero and qz == zero):
-        n = qd.Vector([func_sign(p[0]), 0.0, 0.0], dt=qd.f32)
-    elif (qy > qx and qy > qz) or (qx == zero and qz == zero):
-        n = qd.Vector([0.0, func_sign(p[1]), 0.0], dt=qd.f32)
-    else:
-        n = qd.Vector([0.0, 0.0, func_sign(p[2])], dt=qd.f32)
-    return d, n
+    d, n = func_box_sdf_and_grad(p, qd.Vector([hx, hy, hz], dt=qd.f32), qd.f32(0.0), True)
+    return qd.cast(d, qd.f32), qd.cast(n, qd.f32)
 
 
 @qd.func
@@ -373,44 +284,73 @@ def func_sdf_cylinder(p, radius, half_height):
 
 @qd.func
 def func_triangle_closest_point(a, b, c, p):
-    """The point of triangle ``abc`` closest to ``p`` (the regions of Ericson's ``ClosestPtPointTriangle``, as Newton's
-    ``triangle_closest_point_barycentric``).
+    """Closest point of triangle ``(a, b, c)`` to ``p`` and its barycentric weights (register-only Ericson/Warp
+    ``ClosestPtPointTriangle``, with zero-denominator guards for degenerate triangles).
     """
     zero = qd.f32(0.0)
+    one = qd.f32(1.0)
     ab = b - a
     ac = c - a
     ap = p - a
     d1 = ab.dot(ap)
     d2 = ac.dot(ap)
+    d3 = zero
+    d4 = zero
+    d5 = zero
+    d6 = zero
+    va = zero
+    vb = zero
+    vc = zero
     closest = a
-    if not (d1 <= zero and d2 <= zero):
+    bary = qd.Vector([one, zero, zero], dt=qd.f32)
+    done = 0
+    if d1 <= zero and d2 <= zero:
+        done = 1
+    if done == 0:
         bp = p - b
         d3 = ab.dot(bp)
         d4 = ac.dot(bp)
         if d3 >= zero and d4 <= d3:
             closest = b
-        else:
-            vc = d1 * d4 - d3 * d2
-            if vc <= zero and d1 >= zero and d3 <= zero:
-                closest = a + ab * (d1 / (d1 - d3))
-            else:
-                cp = p - c
-                d5 = ab.dot(cp)
-                d6 = ac.dot(cp)
-                if d6 >= zero and d5 <= d6:
-                    closest = c
-                else:
-                    vb = d5 * d2 - d1 * d6
-                    if vb <= zero and d2 >= zero and d6 <= zero:
-                        closest = a + ac * (d2 / (d2 - d6))
-                    else:
-                        va = d3 * d6 - d5 * d4
-                        if va <= zero and (d4 - d3) >= zero and (d5 - d6) >= zero:
-                            closest = b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)))
-                        else:
-                            denom = qd.f32(1.0) / (va + vb + vc)
-                            closest = a + ab * (vb * denom) + ac * (vc * denom)
-    return closest
+            bary = qd.Vector([zero, one, zero], dt=qd.f32)
+            done = 1
+    if done == 0:
+        vc = d1 * d4 - d3 * d2
+        if vc <= zero and d1 >= zero and d3 <= zero and d1 - d3 > zero:
+            v = d1 / (d1 - d3)
+            closest = a + v * ab
+            bary = qd.Vector([one - v, v, zero], dt=qd.f32)
+            done = 1
+    if done == 0:
+        cp = p - c
+        d5 = ab.dot(cp)
+        d6 = ac.dot(cp)
+        if d6 >= zero and d5 <= d6:
+            closest = c
+            bary = qd.Vector([zero, zero, one], dt=qd.f32)
+            done = 1
+    if done == 0:
+        vb = d5 * d2 - d1 * d6
+        if vb <= zero and d2 >= zero and d6 <= zero and d2 - d6 > zero:
+            w = d2 / (d2 - d6)
+            closest = a + w * ac
+            bary = qd.Vector([one - w, zero, w], dt=qd.f32)
+            done = 1
+    if done == 0:
+        va = d3 * d6 - d5 * d4
+        edge_denom = (d4 - d3) + (d5 - d6)
+        if va <= zero and (d4 - d3) >= zero and (d5 - d6) >= zero and edge_denom > zero:
+            w = (d4 - d3) / edge_denom
+            closest = b + w * (c - b)
+            bary = qd.Vector([zero, one - w, w], dt=qd.f32)
+            done = 1
+    if done == 0 and va + vb + vc > zero:
+        denom = one / (va + vb + vc)
+        v = vb * denom
+        w = vc * denom
+        closest = a + ab * v + ac * w
+        bary = qd.Vector([one - v - w, v, w], dt=qd.f32)
+    return closest, bary
 
 
 @qd.func
@@ -443,16 +383,37 @@ def func_sdf_mesh(p, face_start, face_end, max_dist, meshes: NedoColliderMeshes)
     """
     best = qd.f32(3.0e38)
     closest = p
+    best_face_normal = qd.Vector([0.0, 0.0, 1.0], dt=qd.f32)
+    aabb_min = qd.Vector([3.0e38, 3.0e38, 3.0e38], dt=qd.f32)
+    aabb_max = qd.Vector([-3.0e38, -3.0e38, -3.0e38], dt=qd.f32)
     for i_f in range(face_start, face_end):
         face = meshes.faces[i_f]
-        candidate = func_triangle_closest_point(meshes.verts[face[0]], meshes.verts[face[1]], meshes.verts[face[2]], p)
+        va = meshes.verts[face[0]]
+        vb = meshes.verts[face[1]]
+        vc = meshes.verts[face[2]]
+        aabb_min = qd.min(aabb_min, qd.min(va, qd.min(vb, vc)))
+        aabb_max = qd.max(aabb_max, qd.max(va, qd.max(vb, vc)))
+        candidate, _ = func_triangle_closest_point(va, vb, vc, p)
         dist2 = (p - candidate).dot(p - candidate)
         if dist2 < best:
             best = dist2
             closest = candidate
+            # Assumes outward (CCW) triangle winding; used only when p lies directly on a face (length == 0).
+            fn = (vb - va).cross(vc - va)
+            fn_len = func_length(fn)
+            if fn_len > qd.f32(0.0):
+                best_face_normal = fn / fn_len
     d = max_dist
     n = qd.Vector([0.0, 0.0, 1.0], dt=qd.f32)
-    if best < max_dist * max_dist:
+    in_aabb = (
+        p[0] >= aabb_min[0]
+        and p[0] <= aabb_max[0]
+        and p[1] >= aabb_min[1]
+        and p[1] <= aabb_max[1]
+        and p[2] >= aabb_min[2]
+        and p[2] <= aabb_max[2]
+    )
+    if face_end > face_start and (best < max_dist * max_dist or in_aabb):
         # Three directions in no plane of the usual meshes, so that a ray rarely grazes an edge
         votes = 0
         for i_r in qd.static(range(3)):
@@ -472,11 +433,14 @@ def func_sdf_mesh(p, face_start, face_end, max_dist, meshes: NedoColliderMeshes)
         sign = qd.f32(1.0)
         if votes >= 2:
             sign = qd.f32(-1.0)
-        delta = p - closest
-        length = func_length(delta)
-        d = length * sign
-        if length > qd.f32(0.0):
-            n = delta / length * sign
+        if sign < qd.f32(0.0) or best < max_dist * max_dist:
+            delta = p - closest
+            length = func_length(delta)
+            d = length * sign
+            if length > qd.f32(0.0):
+                n = delta / length * sign
+            else:
+                n = best_face_normal
     return d, n
 
 
@@ -545,14 +509,14 @@ def func_nedo_detect_body_contacts(
                 bound = colliders_info.bound[i_c]
                 # A point farther from the geom's origin than its bounding sphere plus the reach has no record
                 if bound < qd.f32(0.0) or func_length(x - geom_pos) < bound + reach:
-                    x_local = func_world_to_local(geom_pos, geom_quat, x)
+                    x_local = qd.cast(qd_transform_by_quat_fast(x - geom_pos, qd_inv_quat(geom_quat)), qd.f32)
                     d, n = func_collider_sdf(i_c, x_local, reach, cfg, colliders_info, meshes)
                     if d < reach:
                         if count < cfg.slots:
                             records.collider[i_p, count, i_b] = i_c
                             records.link_idx[i_p, count, i_b] = colliders_info.link_idx[i_c]
                             records.body_pos[i_p, count, i_b] = x_local - n * d
-                            records.normal[i_p, count, i_b] = func_quat_rotate(geom_quat, n)
+                            records.normal[i_p, count, i_b] = qd.cast(qd_transform_by_quat_fast(n, geom_quat), qd.f32)
                             count += 1
                         else:
                             qd.atomic_or(errno[i_b], overflow_code)
@@ -593,7 +557,9 @@ def func_nedo_body_contact_forces(
             i_c = records.collider[i_p, k, i_b]
             body_pos = records.body_pos[i_p, k, i_b]
             n = records.normal[i_p, k, i_b]
-            bx = func_transform_point(colliders.pos[i_c, i_b], colliders.quat[i_c, i_b], body_pos)
+            bx = qd.cast(
+                qd_transform_by_trans_quat_fast(body_pos, colliders.pos[i_c, i_b], colliders.quat[i_c, i_b]), qd.f32
+            )
             distance = n.dot(x - bx)
             band = radius + colliders_info.margin[i_c]
             force = qd.Vector([0.0, 0.0, 0.0], dt=qd.f32)
@@ -603,7 +569,12 @@ def func_nedo_body_contact_forces(
                 mu = qd.sqrt(soft_mu * colliders_info.mu[i_c])
                 load = func_contact_load(cfg.contact_penalty, distance, band, ke)
                 force = load * n
-                bx_prev = func_transform_point(colliders.pos_prev[i_c, i_b], colliders.quat_prev[i_c, i_b], body_pos)
+                bx_prev = qd.cast(
+                    qd_transform_by_trans_quat_fast(
+                        body_pos, colliders.pos_prev[i_c, i_b], colliders.quat_prev[i_c, i_b]
+                    ),
+                    qd.f32,
+                )
                 bv = (bx - bx_prev) / dt
                 u = (x - x_prev) - bv * dt
                 approach = n.dot(u)
@@ -795,8 +766,10 @@ class BodyShapeContactConfig(Config):
     blocks: int
     contact_penalty: int
     after_colliders: bool
+    include_static_owned: bool = False
     block_size: int = REACTION_BLOCK
     active_flag: int = PARTICLE_FLAG_ACTIVE
+    plane: int = GEO_PLANE
     sphere: int = GEO_SPHERE
     capsule: int = GEO_CAPSULE
     cylinder: int = GEO_CYLINDER
@@ -806,12 +779,14 @@ class BodyShapeContactConfig(Config):
 @qd.func
 def func_body_shape_sdf(cfg: qd.template(), shape_type, scale, p):
     """Signed distance and outward normal of the point ``p`` (in the frame of the shape) to a shape of Newton type
-    ``shape_type`` and size ``scale``: Newton's ``sdf_*`` and ``sdf_*_grad`` for a sphere, a box, a capsule and a
-    straight cylinder along z.
+    ``shape_type`` and size ``scale``: Newton's ``sdf_*`` and ``sdf_*_grad`` for a sphere, a box, a capsule, a
+    straight cylinder along z, and a welded static plane (normal ``+z``).
     """
     d = qd.f32(1.0e6)
     n = qd.Vector([0.0, 0.0, 1.0], dt=qd.f32)
-    if shape_type == cfg.sphere:
+    if shape_type == cfg.plane:
+        d = p[2]
+    elif shape_type == cfg.sphere:
         d, n = func_sdf_sphere(p, scale[0])
     elif shape_type == cfg.box:
         d, n = func_sdf_box(p, scale[0], scale[1], scale[2])
@@ -848,9 +823,14 @@ def func_nedo_detect_body_shape_contacts(
             radius = particles_info.radius[i_p]
             for i_s in range(cfg.shapes):
                 body = shapes.body[i_s]
-                if body >= 0:
+                active = body >= 0
+                if qd.static(cfg.include_static_owned):
+                    active = active or shapes.collider[i_s] < 0
+                if active:
                     X_bs = shapes.transform[i_s]
-                    X_ws = func_tf_multiply(body_q[body, i_b], X_bs)
+                    X_ws = X_bs
+                    if body >= 0:
+                        X_ws = func_tf_multiply(body_q[body, i_b], X_bs)
                     reach = gap + shapes.margin[i_s] + radius
                     # A point farther from the shape's origin than its bounding sphere plus the reach has no record;
                     # the factor keeps the float32 rounding of the bound from dropping one at the edge of the reach
@@ -862,7 +842,7 @@ def func_nedo_detect_body_shape_contacts(
                             if count < cfg.slots:
                                 records.shape[i_p, count, i_b] = i_s
                                 records.body_pos[i_p, count, i_b] = func_tf_point(X_bs, x_local - n * d)
-                                records.normal[i_p, count, i_b] = func_quat_rotate_xyzw(func_tf_quat(X_ws), n)
+                                records.normal[i_p, count, i_b] = func_quat_rotate(func_tf_quat(X_ws), n)
                                 count += 1
                             else:
                                 qd.atomic_or(errno[i_b], overflow_code)
@@ -904,10 +884,11 @@ def func_nedo_body_shape_contact_forces(
         for k in range(records.count[i_p, i_b]):
             i_s = records.shape[i_p, k, i_b]
             body = shapes.body[i_s]
-            X = body_q[body, i_b]
             body_pos = records.body_pos[i_p, k, i_b]
             n = records.normal[i_p, k, i_b]
-            bx = func_tf_point(X, body_pos)
+            bx = body_pos
+            if body >= 0:
+                bx = func_tf_point(body_q[body, i_b], body_pos)
             distance = n.dot(x - bx)
             band = radius + shapes.margin[i_s]
             force = zero
@@ -918,14 +899,17 @@ def func_nedo_body_shape_contact_forces(
                 mu = qd.sqrt(soft_mu * shapes.mu[i_s])
                 load = func_contact_load(cfg.contact_penalty, distance, band, ke)
                 force = load * n
-                bx_prev = func_tf_point(body_q_prev[body, i_b], body_pos)
-                bv = (bx - bx_prev) / dt
+                bv = zero
+                if body >= 0:
+                    bx_prev = func_tf_point(body_q_prev[body, i_b], body_pos)
+                    bv = (bx - bx_prev) / dt
                 u = (x - x_prev) - bv * dt
                 approach = n.dot(u)
                 if approach < qd.f32(0.0):
                     force = force - (kd / dt) * approach * n
                 force = force + func_projected_isotropic_friction(mu, load, n, u, eps_u)
-                torque = func_cross(bx - func_tf_point(X, body_com[body]), -force)
+                if body >= 0:
+                    torque = func_cross(bx - func_tf_point(body_q[body, i_b], body_com[body]), -force)
             records.force[i_p, k, i_b] = force
             records.torque[i_p, k, i_b] = torque
             total = total + force
@@ -987,7 +971,7 @@ def kernel_nedo_detect_body_shape_contacts(
     func_nedo_detect_body_shape_contacts(cfg, gap, overflow_code, pos, particles_info, body_q, shapes, records, errno)
 
 
-@qd.kernel(fastcache=True)
+@qd.kernel(graph=True)
 def kernel_nedo_body_shape_contact_forces(
     cfg: qd.template(),
     dt: qd.f32,
@@ -1013,6 +997,16 @@ def kernel_nedo_body_shape_contact_forces(
         body_com, shapes, records, out,
     )  # fmt: skip
     func_nedo_body_shape_contact_reaction(cfg, shapes, records, out_force, out_torque)
+
+
+def owned_body_shape_mask(shape_body: np.ndarray, shape_collider: np.ndarray | None = None) -> np.ndarray:
+    """Boolean mask of rigid shapes owned by NeDO (body shapes, plus welded static links when ``shape_collider`` is
+    provided, i.e. ``shape_body >= 0`` or ``shape_collider < 0``).
+    """
+    mask = np.asarray(shape_body, dtype=np.int64) >= 0
+    if shape_collider is not None:
+        mask = mask | (np.asarray(shape_collider, dtype=np.int64) < 0)
+    return mask
 
 
 class NedoBodyShapeContacts:
@@ -1047,7 +1041,7 @@ class NedoBodyShapeContacts:
             rigid_forces.buffers.soft_contact_torque, dt, friction_epsilon, soft_ke, soft_kd, soft_mu,
         )
 
-    The reaction is not masked for kinematic bodies: the rigid force pass (``rigid_forces.py``) folds the
+    The reaction is not masked for kinematic bodies: the rigid force pass (``rigid/forces.py``) folds the
     ``soft_contact_*`` buffers in and applies the kinematic mask.
     """
 
@@ -1063,13 +1057,14 @@ class NedoBodyShapeContacts:
         slots: int,
         contact_penalty: str,
         after_colliders: bool,
+        shape_collider: np.ndarray | None = None,
     ) -> None:
         from eden.engine.solvers.nedo.solver import NedoErrorCode  # the solver imports this module
 
         shape_type = np.asarray(shape_type, dtype=np.int64)
         shape_body = np.asarray(shape_body, dtype=np.int64)
         shape_scale = np.asarray(shape_scale, dtype=np.float64).reshape(-1, 3)
-        body_shapes = np.flatnonzero(shape_body >= 0)
+        body_shapes = np.flatnonzero(owned_body_shape_mask(shape_body, shape_collider))
         if len(body_shapes) == 0:
             gs.raise_exception(
                 f"NedoBodyShapeContacts got {len(shape_body)} rigid shapes and none on a NeDO body (shape_body "
@@ -1078,6 +1073,8 @@ class NedoBodyShapeContacts:
             )
         for i_s in body_shapes.tolist():
             geo_type, body = int(shape_type[i_s]), int(shape_body[i_s])
+            if geo_type == GEO_PLANE and body < 0:
+                continue
             if geo_type not in BODY_SHAPE_TYPES:
                 gs.raise_exception(
                     f"Shape {i_s} of NeDO body {body} has Newton type {geo_type}, which the NeDO particles cannot "
@@ -1101,6 +1098,7 @@ class NedoBodyShapeContacts:
             blocks=blocks,
             contact_penalty=CONTACT_PENALTY_CODES[contact_penalty],
             after_colliders=bool(after_colliders),
+            include_static_owned=shape_collider is not None,
         )
         self.records = NedoBodyShapeContactRecords(
             sizes={

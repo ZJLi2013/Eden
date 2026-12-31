@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from eden.entities.camera_overlays import CAMERA_OVERLAY_REGISTRY
-from eden.options.camera import CameraOptions, CameraOverlayOptions
+from eden.options.camera import CameraOptions, CameraOverlayOptions, CamerasOptions
 
 
 @pytest.mark.parametrize("kwargs", [{"cam_near": 0.1}, {"cam_near": 0.1, "cam_far": 7.0}, {"cam_far": 7.0}])
@@ -85,3 +85,12 @@ def test_a_paint_overlay_with_no_colour_is_left_to_its_metric():
     """
     options = CAMERA_OVERLAY_REGISTRY.get("plane_paint_overlay").configure(metric_name="painting")
     assert options.color is None
+
+
+def test_cameras_options_rejects_non_mapping_entry_naming_key():
+    from types import MappingProxyType
+
+    opts = CamerasOptions(front=MappingProxyType({"cam_fov": 60.0}))
+    assert opts.front.cam_fov == 60.0
+    with pytest.raises(TypeError, match=r"CamerasOptions entry 'front'.*got 'bad' \(str\)"):
+        CamerasOptions(front="bad")

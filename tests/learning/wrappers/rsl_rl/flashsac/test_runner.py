@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import sys
+import builtins
 
 import pytest
 import torch
@@ -12,7 +12,7 @@ from eden.learning.wrappers.rsl_rl.flashsac import (
     RslRlFlashSacCriticOptions,
     RslRlFlashSacRunnerOptions,
 )
-from eden.learning.wrappers.rsl_rl.flashsac.runner import _import_runner
+from eden.learning.wrappers.rsl_rl.flashsac.runner import _check_nan, _FlashSacRslRl61CompatMixin, _import_runner
 from eden.tasks import TASK_REGISTRY
 from eden.utils.distribution import pip_install_extra, uv_sync_extra
 from tests.envs.conftest import PENDULUM_MJCF
@@ -20,6 +20,11 @@ from tests.envs.wrappers.conftest import ending, gym_pendulum_config
 
 # rsl-rl-flashsac is not on PyPI, so the `flashsac` extra does not bring it: these skip unless the group is synced.
 NEEDS_FLASHSAC = f"rsl_rl_flashsac is not installed: {uv_sync_extra('flashsac')}"
+
+
+def _require_flashsac() -> None:
+    pytest.importorskip("rsl_rl_flashsac", reason=NEEDS_FLASHSAC)
+
 
 pytestmark = [pytest.mark.requires_genesis]
 
@@ -86,7 +91,7 @@ def test_an_env_that_failed_on_the_step_it_timed_out_is_stored_as_terminated_not
     observation, so an env the wrapper also reported as timed out would have its failure valued as if the episode
     went on. Env 0 fails and both time out: only env 1 is truncated.
     """
-    pytest.importorskip("rsl_rl_flashsac", reason=NEEDS_FLASHSAC)
+    _require_flashsac()
     from eden.learning.wrappers.rsl_rl.flashsac.runner import FlashSacVecEnvWrapper, make_flashsac_runner
 
     config = gym_pendulum_config(pendulum_file, num_envs=2)
@@ -124,7 +129,7 @@ def test_actions_are_bounded_to_the_unit_box_by_default(env):
 
 
 def test_the_off_policy_runner_fills_its_buffer_and_updates(env, tmp_path):
-    pytest.importorskip("rsl_rl_flashsac", reason=NEEDS_FLASHSAC)
+    _require_flashsac()
     from eden.learning.wrappers.rsl_rl.flashsac.runner import make_flashsac_runner
 
     runner = make_flashsac_runner(env, log_dir=str(tmp_path))
@@ -151,7 +156,7 @@ def test_inference_loads_a_flashsac_checkpoint_into_a_runner_without_the_trainin
     """``eden inference`` builds the off-policy runner for a FlashSAC config (not rsl_rl's on-policy one) and loads
     the checkpoint strictly, with a replay buffer of one row per env instead of ``replay_buffer_size``.
     """
-    pytest.importorskip("rsl_rl_flashsac", reason=NEEDS_FLASHSAC)
+    _require_flashsac()
     from eden.learning.wrappers.rsl_rl.flashsac.runner import FlashSacVecEnvWrapper, make_flashsac_runner
     from eden.utils.cli.tasks import _rsl_rl_env_and_runner
 
@@ -174,7 +179,7 @@ def test_the_flashsac_runner_keeps_the_newest_checkpoints_and_writes_progress(tm
     """The features Eden adds to every rsl_rl runner reach FlashSAC's: ``keep_last_checkpoints`` (a 500M-step run
     saving every 5,000 iterations would otherwise keep all 24 checkpoints, 598 MB each) and ``progress.json``.
     """
-    pytest.importorskip("rsl_rl_flashsac", reason=NEEDS_FLASHSAC)
+    _require_flashsac()
     import json
 
     from eden.learning.wrappers.rsl_rl.flashsac.runner import make_flashsac_runner
@@ -239,11 +244,81 @@ def test_inference_runs_a_config_whose_motions_were_mined(mining_library):
     assert play_env.unwrapped.motion_manager.has_adaptive_motion_weights
 
 
+def _fail_runner_import(monkeypatch, error):
+    real_import = builtins.__import__
+
+    def fake_import(name, *args, **kwargs):
+        if name == "rsl_rl_flashsac.runners":
+            raise error
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+
+
 def test_a_missing_backend_names_both_install_commands(monkeypatch):
     """rsl-rl-flashsac is not on PyPI, so `pip install 'eden-world[flashsac]'` alone does not bring it."""
-    for module in ("rsl_rl_flashsac", "rsl_rl_flashsac.runners"):  # an earlier test may have imported both
-        monkeypatch.setitem(sys.modules, module, None)
+    _fail_runner_import(monkeypatch, ModuleNotFoundError(name="rsl_rl_flashsac"))
     with pytest.raises(ImportError) as info:
         _import_runner()
-    assert pip_install_extra("flashsac") in str(info.value)
-    assert uv_sync_extra("flashsac") in str(info.value)
+    message = str(info.value)
+    assert pip_install_extra("flashsac") in message
+    assert uv_sync_extra("flashsac") in message
+
+
+def test_an_unrelated_import_error_is_preserved(monkeypatch):
+    error = ImportError("cannot import name 'OffPolicyRunner'")
+    _fail_runner_import(monkeypatch, error)
+    with pytest.raises(ImportError) as info:
+        _import_runner()
+    assert info.value is error
+
+
+@pytest.mark.parametrize("name", ["rsl_rl_flashsac.runners", "wandb"])
+def test_a_missing_submodule_or_dependency_is_not_a_missing_backend(monkeypatch, name):
+    error = ModuleNotFoundError(name=name)
+    _fail_runner_import(monkeypatch, error)
+    with pytest.raises(ModuleNotFoundError) as info:
+        _import_runner()
+    assert info.value is error
+
+
+def test_check_nan_shim_batches_checks_and_names_nonfinite_nested_groups():
+    from tensordict import TensorDict
+
+    obs = TensorDict({"policy": torch.zeros(2, 3), "critic": {"dofs_pos": torch.zeros(2, 1)}}, batch_size=[2])
+    rewards = torch.zeros(2)
+    dones = torch.zeros(2)
+    _check_nan(obs, rewards, dones)  # finite: no error
+
+    obs["critic", "dofs_pos"][1] = float("nan")
+    rewards[0] = float("inf")
+    with pytest.raises(ValueError, match=r"arg\[0\]/critic/dofs_pos, arg\[1\]"):
+        _check_nan(obs, rewards, dones)
+
+
+def test_compat_process_env_step_handles_both_5x_and_6x_signatures():
+    import types
+
+    from eden.envs.wrappers.rsl_rl_compat import MEAN_REWARD_KEY
+
+    calls = []
+
+    class _Base:
+        def __init__(self):
+            self.logger = types.SimpleNamespace(
+                process_env_step=lambda dones, extras, step_dict: calls.append((dones, extras, step_dict)),
+                log=lambda **kwargs: None,
+            )
+
+    class _Runner(_FlashSacRslRl61CompatMixin, _Base):
+        pass
+
+    runner = _Runner()
+    rewards, dones, extras = torch.ones(2), torch.zeros(2), {"log": {}}
+    # 5.x call signature (what rsl_rl_flashsac.runners.OffPolicyRunner makes)
+    runner.logger.process_env_step(rewards, dones, extras, intrinsic_rewards=None)
+    assert calls[-1][0] is dones and calls[-1][1] is extras and calls[-1][2] == {MEAN_REWARD_KEY: rewards}
+    # 6.x call signature (forward-compatible if upstream OffPolicyRunner adopts it)
+    step_dict = {MEAN_REWARD_KEY: rewards}
+    runner.logger.process_env_step(dones, extras, step_dict)
+    assert calls[-1] == (dones, extras, step_dict)

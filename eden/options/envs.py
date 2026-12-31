@@ -45,6 +45,18 @@ class CudaGraphOptions(ConfigurableOptions):
     require_cuda : bool
         Raise at build when the env is not on a CUDA device. ``False`` runs the graded phase eagerly there, for a
         task config that must also build on a CPU or Metal host. Defaults to True.
+    capture_observations : bool
+        Also capture phase 19 (``observation_manager.compute(update_history=True)``) into a CUDA graph when the
+        observation manager is graph-compatible (no cameras, no host-syncing ``nan_policy``). Defaults to True.
+    capture_motion : bool
+        Also capture ``motion_manager.fill_data()`` into a CUDA graph on mimic environments. Defaults to True.
+    fast_masked_reset : bool
+        Use a sync-free, CUDA-graphed masked ``scene.reset`` on pure rigid-body CUDA scenes instead of the
+        per-step ``reset_buf.nonzero()`` GPU->CPU sync. Note that when active, ``RLEnvBase.step()`` emits
+        ``extras["log"]`` on every step (with zeroed episode averages on 0-reset steps); Eden's ``rsl_rl``
+        runners filter those out once per iteration via :class:`MaskedResetLogFilterMixin`, while direct
+        ``RLEnvBase.step()`` callers or custom loggers that average ``extras["log"]`` should filter on
+        ``reset_buf.any()`` or set ``fast_masked_reset=False``. Defaults to True.
     """
 
     warmup_steps: PositiveInt = 2
@@ -52,6 +64,9 @@ class CudaGraphOptions(ConfigurableOptions):
     recapture_window: PositiveInt = 100
     max_recaptures_per_window: NonNegativeInt = 2
     require_cuda: bool = True
+    capture_observations: bool = True
+    capture_motion: bool = True
+    fast_masked_reset: bool = True
 
 
 class EnvOptions(ConfigurableOptions):
@@ -71,8 +86,10 @@ class EnvOptions(ConfigurableOptions):
         Whether to enable differentiable mode. Defaults to False.
     episode_length_s: float
         Length of the episode in seconds.
-    use_gjk_collision: bool
-        Whether to use GJK collision detection. Defaults to True. If False, MPR+GJK will be used.
+    use_gjk_collision: bool | None
+        Whether to use GJK for convex collision detection instead of MPR. ``None`` (default) lets Genesis pick:
+        MPR when ``requires_grad=False`` and GJK when ``requires_grad=True`` (MPR is not differentiable). Set
+        ``True`` to force GJK or ``False`` to force MPR.
     solver: Literal["newton", "cg"]
         Constraint solver (Newton or conjugate gradient).
     integrator: Literal["approximate_implicitfast", "implicitfast", "euler"]
@@ -134,11 +151,13 @@ class EnvOptions(ConfigurableOptions):
         is per geom like the torsional axis, from ``RigidMaterialOptions.friction_rolling`` or
         ``default_geoms_friction_rolling``. Defaults to False. Enable it when rolling resistance
         matters (e.g. a ball settling on a plane).
-    friction_cone: Literal["pyramidal", "elliptic"]
-        Shape of the friction cone. ``"pyramidal"`` (default) is robust and easy to solve;
-        ``"elliptic"`` is the exact isotropic cone, harder to solve but the only one that
-        supports ``contact_resolution="signorini"``. Unsupported with the noslip solver
-        (``noslip_iterations > 0``) or ``requires_grad``.
+    friction_cone: Literal["pyramidal", "elliptic"] | None
+        Shape of the friction cone. ``"pyramidal"`` is robust and easy to solve; ``"elliptic"``
+        is the exact isotropic cone, harder to solve but the only one that supports
+        ``contact_resolution="signorini"``. Unsupported with the noslip solver
+        (``noslip_iterations > 0``) or ``requires_grad``. Defaults to None, which Genesis
+        resolves to ``"elliptic"`` under ``contact_resolution="signorini"`` and to
+        ``"pyramidal"`` otherwise.
     contact_resolution: Literal["convex", "signorini"] | None
         How a contact's normal force and friction force are resolved against each other.
         ``"signorini"`` bounds friction against the normal force the contact has developed, so
@@ -222,7 +241,7 @@ class EnvOptions(ConfigurableOptions):
         Holosoma-style PPO runner that bootstraps from ``V(s_{t+1}^{phys})``
         instead of rsl_rl's ``V(s_t)`` proxy.
 
-    cuda_graph_options: CudaGraphOptions | None = None
+    cuda_graph_options : CudaGraphOptions | None, optional
         Replay the graded phase of ``RLEnvBase.step`` — ``metric_manager.compute``, the observation
         terms' ``post_physics_refresh``, ``termination_manager.compute`` and ``reward_manager.compute`` —
         from a CUDA graph instead of launching its kernels one by one; ``None`` (the default)
@@ -238,19 +257,19 @@ class EnvOptions(ConfigurableOptions):
         training-throughput switch: the replay commands (``eden inference``, ``eden export``,
         ``eden deploy``) reset it in a run's config (see :attr:`training_only_fields`).
 
-    coupler_options : gs.options.BaseCouplerOptions | None = None
+    coupler_options : gs.options.BaseCouplerOptions | None, optional
         The options configuring the coupler. Defaults to None (LegacyCouplerOptions).
 
-    fem_options: gs.options.FEMOptions | None = None
+    fem_options : gs.options.FEMOptions | None, optional
         The options configuring the fem_solver. Defaults to None.
-    mpm_options: gs.options.MPMOptions | None = None
+    mpm_options : gs.options.MPMOptions | None, optional
         The options configuring the mpm_solver. Defaults to None.
-    sph_options: gs.options.SPHOptions | None = None
+    sph_options : gs.options.SPHOptions | None, optional
         The options configuring the sph_solver. Defaults to None.
-    pbd_options: gs.options.PBDOptions | None = None
+    pbd_options : gs.options.PBDOptions | None, optional
         The options configuring the pbd_solver (Position-Based Dynamics: liquids,
         cloth, soft bodies, free particles). Defaults to None.
-    mochi_options: MochiOptions | None = None
+    mochi_options : MochiOptions | None, optional
         The options configuring the mochi_solver (Meta's implicit multi-physics solver:
         rigid/articulated bodies, tetrahedral solids, shells and rods in one Newton system
         with penalty contact). A scene with a Mochi entity may hold only Mochi and kinematic
@@ -266,7 +285,7 @@ class EnvOptions(ConfigurableOptions):
     decimation: int = 4
     requires_grad: bool = False
     episode_length_s: float = 20.0
-    use_gjk_collision: bool | None = True
+    use_gjk_collision: bool | None = None
     solver: Literal["newton", "cg"] = "newton"
     integrator: Literal["approximate_implicitfast", "implicitfast", "euler"] = "approximate_implicitfast"
     impratio: PositiveFloat | None = None
@@ -286,7 +305,7 @@ class EnvOptions(ConfigurableOptions):
     enable_multi_contact: bool = True
     enable_torsional_friction: bool = False
     enable_rolling_friction: bool = False
-    friction_cone: Literal["pyramidal", "elliptic"] = "pyramidal"
+    friction_cone: Literal["pyramidal", "elliptic"] | None = None
     contact_resolution: Literal["convex", "signorini"] | None = None
     noslip_iterations: int = 0
     use_hibernation: bool = False

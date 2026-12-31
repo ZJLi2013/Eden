@@ -4,7 +4,6 @@ from __future__ import annotations
 from typing import Any, ClassVar, TYPE_CHECKING
 
 import struct
-import time
 
 import numpy as np
 
@@ -23,10 +22,10 @@ from eden.extensions.deployment.utils.operator_input import (
     CMD_START,
     CMD_STOP,
 )
+from eden.extensions.deployment.utils.unitree_motion_mode import open_motion_switcher, release_motion_mode
 from eden.extensions.deployment.utils.unitree_sdk2 import (
     LowCmd_hg,
     LowState_hg,
-    MotionSwitcherClient,
     unitree_hg_msg_dds__LowCmd_,
 )
 
@@ -174,10 +173,21 @@ class UnitreeG1Deployment(_UnitreeDdsDeployment):
         return LowState_hg, LowCmd_hg, unitree_hg_msg_dds__LowCmd_
 
     def connect(self) -> None:
-        # Release any running high-level mode first, and re-learn ``mode_machine`` from the new stream.
+        # Re-learn ``mode_machine`` from the new stream.
         self._mode_machine = None
-        self._release_motion_mode()
         super().connect()
+
+    def _on_channel_ready(self) -> None:
+        # The onboard controller has to be off before the first ``LowCmd_``: both commanding the motors shakes
+        # every joint. The SDK client needs the channel, so this cannot run any earlier in ``connect``.
+        released = release_motion_mode(open_motion_switcher(self.connect_timeout_s))
+        if released:
+            en.logger.warning(
+                f"Released the G1's onboard motion mode ({', '.join(released)}); its motors are free until the "
+                "first command. No onboard mode is active now."
+            )
+        else:
+            en.logger.info("The G1 has no onboard motion mode active (develop mode).")
 
     # ------------------------------------------------------------------
     # Operator remote and shutdown
@@ -205,7 +215,7 @@ class UnitreeG1Deployment(_UnitreeDdsDeployment):
         en.logger.info("=" * 60)
 
     # ------------------------------------------------------------------
-    # The G1's own packet fields (``mode_pr`` / ``mode_machine``) and motion-mode release
+    # The G1's own packet fields (``mode_pr`` / ``mode_machine``)
     # ------------------------------------------------------------------
 
     def _prepare_low_cmd(self) -> None:
@@ -224,22 +234,6 @@ class UnitreeG1Deployment(_UnitreeDdsDeployment):
         if self._mode_machine is None and hasattr(msg, "mode_machine"):
             self._mode_machine = msg.mode_machine
         super()._on_low_state(msg)
-
-    def _release_motion_mode(self) -> None:
-        # NOTE: release any currently running high-level mode before low-level control.
-        if MotionSwitcherClient is None:
-            return
-        try:
-            msc = MotionSwitcherClient()
-            msc.SetTimeout(self.connect_timeout_s)
-            msc.Init()
-            _, result = msc.CheckMode()
-            while result and result.get("name"):
-                msc.ReleaseMode()
-                time.sleep(0.5)
-                _, result = msc.CheckMode()
-        except Exception:
-            return
 
 
 # All G1 robot variants are driven by the same deployment backend; ``eden

@@ -13,8 +13,10 @@ from eden.options import BoxOptions, EnvOptions, PlaneOptions, SceneOptions
 from eden.options.surfaces import (
     BSDFSurfaceOptions,
     EmissionSurfaceOptions,
+    GlassSurfaceOptions,
     PlasticSurfaceOptions,
     SurfaceOptions,
+    WaterSurfaceOptions,
     resolve_surface,
 )
 from eden.utils.configs import EdenConfig
@@ -59,8 +61,14 @@ def test_a_config_holding_surfaces_constructs_before_gs_init():
             {"metallic": 0.0, "roughness": 0.25},
             (0.2, 0.4, 0.85),
         ),
+        (
+            WaterSurfaceOptions(color=(0.1, 0.5, 0.8), roughness=0.05),
+            gs.surfaces.Water,
+            {"roughness": 0.05},
+            None,
+        ),
     ],
-    ids=["plastic", "emission", "default", "bsdf"],
+    ids=["plastic", "emission", "default", "bsdf", "water"],
 )
 def test_to_genesis_surface_builds_the_matching_surface(options, genesis_cls, fields, color):
     surface = options.to_genesis_surface()
@@ -68,6 +76,8 @@ def test_to_genesis_surface_builds_the_matching_surface(options, genesis_cls, fi
     assert {name: getattr(surface, name) for name in fields} == fields
     if color is not None:
         assert tuple(surface.diffuse_texture.color) == color
+    if isinstance(surface, gs.surfaces.Water):
+        assert tuple(surface.transmission_texture.color) == (0.1, 0.5, 0.8)
 
 
 def test_resolve_surface_passes_a_built_surface_and_none_through():
@@ -100,3 +110,25 @@ def test_surface_and_color_shortcut_reach_the_built_entity():
             assert tuple(surface.diffuse_texture.color) == color
     finally:
         env.destroy()
+
+
+@pytest.mark.parametrize(
+    ("opacity", "expected_mode"),
+    [
+        ("opaque", gs.OPACITY_MODE.OPAQUE),
+        ("transparent", gs.OPACITY_MODE.TRANSPARENT),
+        (gs.OPACITY_MODE.OPAQUE, gs.OPACITY_MODE.OPAQUE),
+        (0.5, gs.OPACITY_MODE.TRANSPARENT),
+    ],
+)
+def test_diffuse_surface_options_accept_static_opacity_modes(opacity, expected_mode):
+    """Genesis 1.6.0 (#4097) extends DiffuseSurface.opacity to accept static OPACITY_MODE values."""
+    surface = PlasticSurfaceOptions(color=(1.0, 0.0, 0.0), opacity=opacity).to_genesis_surface()
+    assert surface.opacity_mode == expected_mode
+
+
+@pytest.mark.parametrize("cls", [GlassSurfaceOptions, EmissionSurfaceOptions])
+def test_non_diffuse_surfaces_reject_opacity(cls):
+    """Genesis 1.6.0 (#4097) rejects `opacity` on Glass and Emission surfaces."""
+    with pytest.raises(gs.GenesisException, match="opacity"):
+        cls(opacity=0.5).to_genesis_surface()

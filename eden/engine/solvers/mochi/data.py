@@ -71,11 +71,26 @@ class LINESEARCH(IntEnum):
     NONE = 0
     RESIDUAL_NORM = 1
     ARMIJO = 2
+    WOLFE_WEAK = 3
+    WOLFE_STRONG = 4
+
+
+def linesearch_uses_merit(linesearch_type: int) -> bool:
+    return linesearch_type in (LINESEARCH.ARMIJO, LINESEARCH.WOLFE_WEAK, LINESEARCH.WOLFE_STRONG)
+
+
+def linesearch_is_wolfe(linesearch_type: int) -> bool:
+    return linesearch_type in (LINESEARCH.WOLFE_WEAK, LINESEARCH.WOLFE_STRONG)
 
 
 class LINEAR_TOLERANCE(IntEnum):
     CONSTANT = 0
     ADAPTIVE = 1
+
+
+class PCG_STOPPING_NORM(IntEnum):
+    PRECONDITIONED_RESIDUAL = 0
+    RESIDUAL_PER_ACTOR_WEIGHTED = 1
 
 
 class SOLVE_STATUS(IntEnum):
@@ -106,6 +121,7 @@ class MochiConfig(Config):
     friction_model: int
     linesearch_type: int
     linear_tolerance: int
+    pcg_stopping_norm: int
     use_fitted_friction_hessian: bool
     friction_with_collider_normal: bool
     fade_friction: bool
@@ -131,6 +147,17 @@ class MochiConfig(Config):
     tet_tree_levels: int
     # bodies at rest are put to sleep (the sleep bookkeeping and the work skipping are compiled only then)
     use_sleeping: bool
+    # any body prefers elasto-plastic contact friction (anchor tables and updates are compiled only then)
+    has_elasto_plastic_friction: bool
+    max_friction_anchors_per_sample: int
+    # any spherical joint present (3x3 rotational joint friction Hessian blocks are compiled only then)
+    has_spherical_joints: bool
+    # any articulated LBS skin or blended outer skin present
+    has_skinned: bool
+    # any nested soft actor attached in an articulated actor's skinned frame
+    has_nested_soft: bool
+    # any outer skin blended over nested soft actor vertices
+    has_blended_skin: bool
 
 
 # =========================================== collision geometry ===========================================
@@ -172,6 +199,9 @@ class MochiLinksInfo:
     sample_end: qd.Tensor
     samples_aabb_min: qd.Tensor
     samples_aabb_max: qd.Tensor
+    # Link-frame bounds of the full collision geometry, independent of contact sampling.
+    sleep_aabb_min: qd.Tensor
+    sleep_aabb_max: qd.Tensor
     # Node range of the link's contact-sample hierarchy (depth-first order, see sample_tree.py).
     tree_start: qd.Tensor
     tree_end: qd.Tensor
@@ -189,6 +219,8 @@ def get_mochi_links_info(solver):
         tree_start=V(dtype=gs.qd_int, shape=(n_links_,)),
         tree_end=V(dtype=gs.qd_int, shape=(n_links_,)),
         sample_end=V(dtype=gs.qd_int, shape=(n_links_,)),
+        sleep_aabb_min=V(dtype=gs.qd_vec3, shape=(n_links_ if solver._options.use_sleeping else 1,)),
+        sleep_aabb_max=V(dtype=gs.qd_vec3, shape=(n_links_ if solver._options.use_sleeping else 1,)),
         samples_aabb_min=V(dtype=gs.qd_vec3, shape=(n_links_,)),
         samples_aabb_max=V(dtype=gs.qd_vec3, shape=(n_links_,)),
     )
@@ -203,9 +235,12 @@ class MochiGeomsInfo:
     penalty_threshold: qd.Tensor
     friction: qd.Tensor
     friction_falloff_vel: qd.Tensor
+    prefer_elasto_plastic_friction: qd.Tensor
+    presliding_displacement: qd.Tensor
     viscous_friction: qd.Tensor
     normal_viscous_damping: qd.Tensor
     max_alignment_normals: qd.Tensor
+    alignment_smoothing_fraction: qd.Tensor
 
 
 def get_mochi_geoms_info(solver):
@@ -217,9 +252,12 @@ def get_mochi_geoms_info(solver):
         penalty_threshold=V(dtype=gs.qd_float, shape=(n_geoms_,)),
         friction=V(dtype=gs.qd_float, shape=(n_geoms_,)),
         friction_falloff_vel=V(dtype=gs.qd_float, shape=(n_geoms_,)),
+        prefer_elasto_plastic_friction=V(dtype=gs.qd_bool, shape=(n_geoms_,)),
+        presliding_displacement=V(dtype=gs.qd_float, shape=(n_geoms_,)),
         viscous_friction=V(dtype=gs.qd_float, shape=(n_geoms_,)),
         normal_viscous_damping=V(dtype=gs.qd_float, shape=(n_geoms_,)),
         max_alignment_normals=V(dtype=gs.qd_float, shape=(n_geoms_,)),
+        alignment_smoothing_fraction=V(dtype=gs.qd_float, shape=(n_geoms_,)),
     )
 
 
@@ -266,7 +304,7 @@ def get_mochi_samples_info(solver):
 class MochiInfo:
     kind: ClassVar[DataKind] = DataKind.CONSTANT
     links: MochiLinksInfo
-    geoms: MochiGeomsInfo
+    geoms: MochiGeomsInfo = field(kind=DataKind.INFO)
     samples: MochiSamplesInfo
     # Whether contact between two links is enabled (layer and entity filters folded in).
     links_pair_enabled: qd.Tensor = field(kind=DataKind.INFO)
@@ -276,6 +314,7 @@ class MochiInfo:
     dt: qd.Tensor
     joint_limit_stiffness: qd.Tensor
     joint_limit_damping: qd.Tensor
+    joint_friction_presliding_displacement: qd.Tensor
     equality_stiffness: qd.Tensor
     equality_damping: qd.Tensor
     gravity: qd.Tensor = field(kind=DataKind.INFO)
@@ -286,13 +325,17 @@ class MochiInfo:
     explosion_rel_tol: qd.Tensor
     linesearch_alpha: qd.Tensor
     linesearch_wolfe1: qd.Tensor
+    linesearch_wolfe2: qd.Tensor
     pcg_rel_tol: qd.Tensor
     pcg_abs_tol: qd.Tensor
     n_newton_iterations: qd.Tensor
     # Sleeping of bodies at rest (see MochiOptions.use_sleeping).
-    sleep_threshold: qd.Tensor
     sleep_min_steps: qd.Tensor
+    sleep_min_time: qd.Tensor
     sleep_max_speed: qd.Tensor
+    sleep_max_displacement: qd.Tensor
+    sleep_rounding_noise_steps: qd.Tensor
+    sleep_real_eps: qd.Tensor
     EPS: qd.Tensor
 
 
@@ -307,6 +350,7 @@ def get_mochi_info(solver):
         dt=_scalar(gs.qd_float, solver._substep_dt),
         joint_limit_stiffness=_scalar(gs.qd_float, options.joint_limit_stiffness),
         joint_limit_damping=_scalar(gs.qd_float, options.joint_limit_damping),
+        joint_friction_presliding_displacement=_scalar(gs.qd_float, options.joint_friction_presliding_displacement),
         equality_stiffness=_scalar(gs.qd_float, options.equality_stiffness),
         equality_damping=_scalar(gs.qd_float, options.equality_damping),
         gravity=V(dtype=gs.qd_vec3, shape=(solver.n_envs_,)),
@@ -317,12 +361,16 @@ def get_mochi_info(solver):
         explosion_rel_tol=_scalar(gs.qd_float, options.explosion_rel_tol),
         linesearch_alpha=_scalar(gs.qd_float, options.linesearch_alpha),
         linesearch_wolfe1=_scalar(gs.qd_float, options.linesearch_wolfe1),
+        linesearch_wolfe2=_scalar(gs.qd_float, options.linesearch_wolfe2),
         pcg_rel_tol=_scalar(gs.qd_float, options.pcg_rel_tol),
         pcg_abs_tol=_scalar(gs.qd_float, options.pcg_abs_tol),
         n_newton_iterations=_scalar(gs.qd_int, options.n_newton_iterations),
-        sleep_threshold=_scalar(gs.qd_float, options.sleep_threshold),
         sleep_min_steps=_scalar(gs.qd_int, options.sleep_min_steps),
+        sleep_min_time=_scalar(gs.qd_float, options.sleep_min_time),
         sleep_max_speed=_scalar(gs.qd_float, options.sleep_max_speed),
+        sleep_max_displacement=_scalar(gs.qd_float, options.sleep_max_displacement),
+        sleep_rounding_noise_steps=_scalar(gs.qd_float, options.sleep_rounding_noise_steps),
+        sleep_real_eps=_scalar(gs.qd_float, float(np.finfo(gs.np_float).eps)),
         EPS=_scalar(gs.qd_float, gs.EPS),
     )
 
@@ -366,12 +414,19 @@ class MochiIslandState:
     # environment converges when every one of its entities does, as in mochi.
     nodes_res_w_sq: qd.Tensor
     nodes_res_norm0_w: qd.Tensor
-    # Sleeping (allocated only when enabled): consecutive steps at rest of every node, whether it sleeps, whether it
-    # moved too fast or is actuated this step, and whether an island holds an awake node (scratch of the island-wise
-    # decisions, indexed by island).
+    # Per-actor scaling factors for PCG_STOPPING_NORM.RESIDUAL_PER_ACTOR_WEIGHTED (previous iteration's scales).
+    nodes_pcg_scale: qd.Tensor
+    # Sleeping (allocated only when enabled): consecutive steps and simulated duration at rest of every node, whether
+    # a rest pose has been recorded for the current rest window, whether it sleeps, and per-step scratch flags for the
+    # velocity/displacement checks, rest-pose snapshot, parking, and island-wise decisions.
     nodes_rest_steps: qd.Tensor = field(kind=DataKind.STATE)
+    nodes_rest_time: qd.Tensor = field(kind=DataKind.STATE)
+    nodes_has_rest_pose: qd.Tensor = field(kind=DataKind.STATE)
     nodes_is_asleep: qd.Tensor = field(kind=DataKind.STATE)
     nodes_is_restless: qd.Tensor
+    nodes_exceeded_disp: qd.Tensor
+    nodes_record_rest_pose: qd.Tensor
+    nodes_just_slept: qd.Tensor
     islands_is_awake: qd.Tensor
 
 
@@ -380,6 +435,7 @@ def get_mochi_island_state(solver, links_node, dofs_node):
     n_nodes_ = max(1, len(solver._entities) + len(solver._soft_entities))
     n_dofs_ = solver.n_dofs_total_
     use_sleeping = solver._options.use_sleeping
+    use_actor_pcg_norm = solver._options.pcg_stopping_norm == "residual_per_actor_weighted"
     state = MochiIslandState(
         links_node=V(dtype=gs.qd_int, shape=(solver.n_links_,)),
         dofs_node=V(dtype=gs.qd_int, shape=(n_dofs_,)),
@@ -394,9 +450,15 @@ def get_mochi_island_state(solver, links_node, dofs_node):
         uses_dense=V(dtype=gs.qd_bool, shape=(_B,)),
         nodes_res_w_sq=V(dtype=gs.qd_float, shape=(n_nodes_, _B)),
         nodes_res_norm0_w=V(dtype=gs.qd_float, shape=(n_nodes_, _B)),
+        nodes_pcg_scale=V(dtype=gs.qd_float, shape=(n_nodes_, _B) if use_actor_pcg_norm else (1, 1)),
         nodes_rest_steps=V(dtype=gs.qd_int, shape=_state_shape(use_sleeping, n_nodes_, _B)),
+        nodes_rest_time=V(dtype=gs.qd_float, shape=_state_shape(use_sleeping, n_nodes_, _B)),
+        nodes_has_rest_pose=V(dtype=gs.qd_bool, shape=_state_shape(use_sleeping, n_nodes_, _B)),
         nodes_is_asleep=V(dtype=gs.qd_bool, shape=_state_shape(use_sleeping, n_nodes_, _B)),
         nodes_is_restless=V(dtype=gs.qd_bool, shape=(n_nodes_, _B) if use_sleeping else (1, 1)),
+        nodes_exceeded_disp=V(dtype=gs.qd_bool, shape=(n_nodes_, _B) if use_sleeping else (1, 1)),
+        nodes_record_rest_pose=V(dtype=gs.qd_bool, shape=(n_nodes_, _B) if use_sleeping else (1, 1)),
+        nodes_just_slept=V(dtype=gs.qd_bool, shape=(n_nodes_, _B) if use_sleeping else (1, 1)),
         islands_is_awake=V(dtype=gs.qd_bool, shape=(n_nodes_, _B) if use_sleeping else (1, 1)),
     )
     if len(links_node) > 0:
@@ -426,6 +488,7 @@ class MochiState:
     links_vel: qd.Tensor = field(kind=DataKind.STATE)
     links_ang: qd.Tensor = field(kind=DataKind.STATE)
     links_vsym: qd.Tensor = field(kind=DataKind.STATE)
+    links_contact_force: qd.Tensor = field(kind=DataKind.DERIVED)
     # Step-start extrapolation and stage-start reference of the current solve (identical for single-stage schemes).
     qpos_step_start: qd.Tensor
     qpos_stage_start: qd.Tensor
@@ -439,6 +502,12 @@ class MochiState:
     geoms_quat_stage_start: qd.Tensor
     # Reference iterate of the line search (the last accepted iterate).
     qpos_ls_ref: qd.Tensor
+    # Elasto-plastic dry joint friction anchors in qpos layout (fixed during a step, advanced by radial return at
+    # step end) and per-environment validity flag (False on init, after external geometry edits, or after divergence).
+    qpos_joint_anchor: qd.Tensor = field(kind=DataKind.STATE)
+    joint_anchors_valid: qd.Tensor = field(kind=DataKind.STATE)
+    # 3x3 rotational joint friction Hessian blocks for spherical joints (compiled only when spherical joints exist).
+    joints_H_rot: qd.Tensor
     # Number of valid previous steps (multistep schemes fall back to backward Euler while it is short) and the stage
     # time step of the current solve.
     n_hist: qd.Tensor = field(kind=DataKind.STATE)
@@ -448,6 +517,10 @@ class MochiState:
     # to the residual and to the diagonal of the projected Hessian directly.
     links_res: qd.Tensor
     res: qd.Tensor
+    # Non-potential terms' link-space and DOF-space residuals and energy (contact dissipation, Newton-Euler inertia),
+    # used by merit-based line searches to replace approximate non-potential energy with trapezoidal work along -dx.
+    links_non_pot_res: qd.Tensor
+    non_pot_res: qd.Tensor
     dx: qd.Tensor
     conv_w: qd.Tensor
     dofs_H_diag: qd.Tensor
@@ -474,19 +547,31 @@ class MochiState:
     gate_post_ls: qd.Tensor
     gate_pcg: qd.Tensor
     res_norm_sq: qd.Tensor
-    res_w_sq: qd.Tensor
     res_norm0: qd.Tensor
     ls_alpha: qd.Tensor
+    ls_alpha_min: qd.Tensor
+    ls_alpha_max: qd.Tensor
+    ls_accept_next: qd.Tensor
     ls_ref_norm_sq: qd.Tensor
     ls_is_done: qd.Tensor
     ls_slope: qd.Tensor
+    ls_trial_slope: qd.Tensor
+    ls_non_pot_obj_ref: qd.Tensor
+    ls_non_pot_slope_ref: qd.Tensor
+    ls_trial_non_pot_slope: qd.Tensor
+    ls_dx_norm_sq: qd.Tensor
+    ls_x_norm_sq: qd.Tensor
     obj: qd.Tensor
     obj_ref: qd.Tensor
+    non_pot_obj: qd.Tensor
     # Residual norm of the previous Newton iterate, driving the adaptive linear tolerance.
     res_norm_prev: qd.Tensor
     # Preconditioned conjugate gradient scratch. The stopping criterion monitors the preconditioned residual
-    # z = M^-1 r, whose squared norm starts at pcg_zTz0; pcg_rTz_cross holds r_new . z_old for the Polak-Ribiere beta.
+    # z = M^-1 r (or per-actor weighted residual r when PCG_STOPPING_NORM.RESIDUAL_PER_ACTOR_WEIGHTED), whose squared
+    # norm starts at pcg_zTz0; pcg_rTz_cross holds r_new . z_old for the Polak-Ribiere beta.
     pcg_rel_tol: qd.Tensor
+    pcg_abs_tol_eff: qd.Tensor
+    pcg_res_w: qd.Tensor
     pcg_diag: qd.Tensor
     pcg_r: qd.Tensor
     pcg_z: qd.Tensor
@@ -500,17 +585,23 @@ class MochiState:
     pcg_zTz: qd.Tensor
     pcg_zTz0: qd.Tensor
     pcg_is_active: qd.Tensor
-    # Whether the node of every link sleeps (allocated only when sleeping is enabled, see MochiIslandState). A step
-    # copies it from the nodes before reading it, but a contact query between two steps reads it as it stands.
+    # Whether the node of every link sleeps and the link world pose recorded at the start of its rest window
+    # (allocated only when sleeping is enabled, see MochiIslandState). A step copies links_is_asleep from the nodes
+    # before reading it, but a contact query between two steps reads it as it stands.
     links_is_asleep: qd.Tensor = field(kind=DataKind.STATE)
+    links_rest_pos: qd.Tensor = field(kind=DataKind.STATE)
+    links_rest_quat: qd.Tensor = field(kind=DataKind.STATE)
 
 
 def get_mochi_state(solver, max_pairs, has_dense):
     _B = solver.n_envs_
-    n_qs_, n_links_, n_geoms_ = solver.n_qs_, solver.n_links_, solver.n_geoms_
+    n_qs_, n_links_, n_geoms_, n_joints_ = solver.n_qs_, solver.n_links_, solver.n_geoms_, solver.n_joints_
     # Rigid degrees of freedom of the kinematic tree, then 3 per vertex of the deformable bodies.
     n_dofs_rigid_, n_dofs_ = solver.n_dofs_, solver.n_dofs_total_
     H_dense_shape = (_B, n_dofs_, n_dofs_) if has_dense else ()
+    uses_merit = solver._options.linesearch_type in ("armijo", "wolfe_weak", "wolfe_strong")
+    use_actor_pcg_norm = solver._options.pcg_stopping_norm == "residual_per_actor_weighted"
+    has_spherical = solver._has_spherical_joints
     return MochiState(
         qpos_prev=V(dtype=gs.qd_float, shape=(N_HISTORY, n_qs_, _B)),
         dofs_vel_prev=V(dtype=gs.qd_float, shape=(N_HISTORY, n_dofs_rigid_, _B)),
@@ -520,6 +611,7 @@ def get_mochi_state(solver, max_pairs, has_dense):
         links_vel=V(dtype=gs.qd_vec3, shape=(n_links_, _B)),
         links_ang=V(dtype=gs.qd_vec3, shape=(n_links_, _B)),
         links_vsym=V(dtype=gs.qd_mat3, shape=(n_links_, _B)),
+        links_contact_force=V(dtype=gs.qd_vec3, shape=(n_links_, _B)),
         qpos_step_start=V(dtype=gs.qd_float, shape=(n_qs_, _B)),
         qpos_stage_start=V(dtype=gs.qd_float, shape=(n_qs_, _B)),
         dofs_vel_stage_start=V(dtype=gs.qd_float, shape=(n_dofs_rigid_, _B)),
@@ -531,10 +623,15 @@ def get_mochi_state(solver, max_pairs, has_dense):
         geoms_pos_stage_start=V(dtype=gs.qd_vec3, shape=(n_geoms_, _B)),
         geoms_quat_stage_start=V(dtype=gs.qd_vec4, shape=(n_geoms_, _B)),
         qpos_ls_ref=V(dtype=gs.qd_float, shape=(n_qs_, _B)),
+        qpos_joint_anchor=V(dtype=gs.qd_float, shape=(n_qs_, _B)),
+        joint_anchors_valid=V(dtype=gs.qd_bool, shape=(_B,)),
+        joints_H_rot=V(dtype=gs.qd_mat3, shape=(n_joints_, _B) if has_spherical else (1, 1)),
         n_hist=V(dtype=gs.qd_int, shape=(_B,)),
         dt_stage=V(dtype=gs.qd_float, shape=(_B,)),
         links_res=V(dtype=gs.qd_vec6, shape=(n_links_, _B)),
         res=V(dtype=gs.qd_float, shape=(n_dofs_, _B)),
+        links_non_pot_res=V(dtype=gs.qd_vec6, shape=(n_links_, _B) if uses_merit else (1, 1)),
+        non_pot_res=V(dtype=gs.qd_float, shape=(n_dofs_, _B) if uses_merit else (1, 1)),
         dx=V(dtype=gs.qd_float, shape=(n_dofs_, _B)),
         conv_w=V(dtype=gs.qd_float, shape=(n_dofs_, _B)),
         dofs_H_diag=V(dtype=gs.qd_float, shape=(n_dofs_, _B)),
@@ -558,16 +655,27 @@ def get_mochi_state(solver, max_pairs, has_dense):
         gate_post_ls=_scalar(gs.qd_int, 0),
         gate_pcg=_scalar(gs.qd_int, 0),
         res_norm_sq=V(dtype=gs.qd_float, shape=(_B,)),
-        res_w_sq=V(dtype=gs.qd_float, shape=(_B,)),
         res_norm0=V(dtype=gs.qd_float, shape=(_B,)),
         ls_alpha=V(dtype=gs.qd_float, shape=(_B,)),
+        ls_alpha_min=V(dtype=gs.qd_float, shape=(_B,)),
+        ls_alpha_max=V(dtype=gs.qd_float, shape=(_B,)),
+        ls_accept_next=V(dtype=gs.qd_bool, shape=(_B,)),
         ls_ref_norm_sq=V(dtype=gs.qd_float, shape=(_B,)),
         ls_is_done=V(dtype=gs.qd_bool, shape=(_B,)),
         ls_slope=V(dtype=gs.qd_float, shape=(_B,)),
+        ls_trial_slope=V(dtype=gs.qd_float, shape=(_B,)),
+        ls_non_pot_obj_ref=V(dtype=gs.qd_float, shape=(_B,)),
+        ls_non_pot_slope_ref=V(dtype=gs.qd_float, shape=(_B,)),
+        ls_trial_non_pot_slope=V(dtype=gs.qd_float, shape=(_B,)),
+        ls_dx_norm_sq=V(dtype=gs.qd_float, shape=(_B,)),
+        ls_x_norm_sq=V(dtype=gs.qd_float, shape=(_B,)),
         obj=V(dtype=gs.qd_float, shape=(_B,)),
         obj_ref=V(dtype=gs.qd_float, shape=(_B,)),
+        non_pot_obj=V(dtype=gs.qd_float, shape=(_B,)),
         res_norm_prev=V(dtype=gs.qd_float, shape=(_B,)),
         pcg_rel_tol=V(dtype=gs.qd_float, shape=(_B,)),
+        pcg_abs_tol_eff=V(dtype=gs.qd_float, shape=(_B,)),
+        pcg_res_w=V(dtype=gs.qd_float, shape=(n_dofs_, _B) if use_actor_pcg_norm else (1, 1)),
         pcg_diag=V(dtype=gs.qd_float, shape=(n_dofs_, _B)),
         pcg_r=V(dtype=gs.qd_float, shape=(n_dofs_, _B)),
         pcg_z=V(dtype=gs.qd_float, shape=(n_dofs_, _B)),
@@ -582,6 +690,8 @@ def get_mochi_state(solver, max_pairs, has_dense):
         pcg_zTz0=V(dtype=gs.qd_float, shape=(_B,)),
         pcg_is_active=V(dtype=gs.qd_bool, shape=(_B,)),
         links_is_asleep=V(dtype=gs.qd_bool, shape=_state_shape(solver._options.use_sleeping, n_links_, _B)),
+        links_rest_pos=V(dtype=gs.qd_vec3, shape=_state_shape(solver._options.use_sleeping, n_links_, _B)),
+        links_rest_quat=V(dtype=gs.qd_vec4, shape=_state_shape(solver._options.use_sleeping, n_links_, _B)),
     )
 
 
@@ -606,11 +716,22 @@ class MochiContactState:
     links_step_aabb_min: qd.Tensor
     links_step_aabb_max: qd.Tensor
     links_step_pad: qd.Tensor
+    # Elasto-plastic contact friction anchors for rigid samples on rigid colliders (allocated only when any body
+    # prefers elasto-plastic friction): active anchors are read-only during the Newton solve and updated
+    # deterministically via the next_* scratch buffers at the end of the step.
+    anchor_geom: qd.Tensor = field(kind=DataKind.STATE)
+    anchor_point: qd.Tensor = field(kind=DataKind.STATE)
+    next_anchor_count: qd.Tensor
+    next_anchor_geom: qd.Tensor
+    next_anchor_point: qd.Tensor
 
 
 def get_mochi_contact_state(solver, max_pairs):
     _B = solver.n_envs_
     n_links_ = solver.n_links_
+    n_samples_ = solver.n_samples_
+    has_ep = solver._has_elasto_plastic_friction
+    max_anchors = solver._options.max_friction_anchors_per_sample
     return MochiContactState(
         n_pairs=V(dtype=gs.qd_int, shape=(_B,)),
         pair_link_a=V(dtype=gs.qd_int, shape=(max_pairs, _B)),
@@ -626,6 +747,11 @@ def get_mochi_contact_state(solver, max_pairs):
         links_step_aabb_min=V(dtype=gs.qd_vec3, shape=(n_links_, _B)),
         links_step_aabb_max=V(dtype=gs.qd_vec3, shape=(n_links_, _B)),
         links_step_pad=V(dtype=gs.qd_float, shape=(n_links_, _B)),
+        anchor_geom=V(dtype=gs.qd_int, shape=_state_shape(has_ep, n_samples_, max_anchors, _B)),
+        anchor_point=V(dtype=gs.qd_vec3, shape=_state_shape(has_ep, n_samples_, max_anchors, _B)),
+        next_anchor_count=V(dtype=gs.qd_int, shape=(n_samples_, _B) if has_ep else (1, 1)),
+        next_anchor_geom=V(dtype=gs.qd_int, shape=(n_samples_, max_anchors, _B) if has_ep else (1, 1, 1)),
+        next_anchor_point=V(dtype=gs.qd_vec3, shape=(n_samples_, max_anchors, _B) if has_ep else (1, 1, 1)),
     )
 
 
@@ -641,6 +767,7 @@ class MochiHitReadback:
     # rigid samples on rigid colliders
     n_hits_total: qd.Tensor
     hit_link_a: qd.Tensor
+    hit_multi_link: qd.Tensor
     hit_geom_a: qd.Tensor
     hit_link_b: qd.Tensor
     hit_geom_b: qd.Tensor
@@ -673,6 +800,7 @@ def get_mochi_hit_readback(solver, max_hits, max_soft_hits, max_sc_hits, max_pc_
     return MochiHitReadback(
         n_hits_total=V(dtype=gs.qd_int, shape=(_B,)),
         hit_link_a=V(dtype=gs.qd_int, shape=(max_hits, _B)),
+        hit_multi_link=V(dtype=gs.qd_bool, shape=(max_hits, _B)),
         hit_geom_a=V(dtype=gs.qd_int, shape=(max_hits, _B)),
         hit_link_b=V(dtype=gs.qd_int, shape=(max_hits, _B)),
         hit_geom_b=V(dtype=gs.qd_int, shape=(max_hits, _B)),
@@ -721,6 +849,7 @@ class MochiSoftInfo:
     shell_elems_v: qd.Tensor
     shell_elems_hinge: qd.Tensor
     shell_elems_entity_idx: qd.Tensor
+    shell_elems_density: qd.Tensor
     shell_elems_area: qd.Tensor
     shell_elems_A_inv: qd.Tensor
     shell_elems_B: qd.Tensor
@@ -801,10 +930,13 @@ class MochiSoftInfo:
     entities_membrane_lambda: qd.Tensor
     entities_bending_alpha: qd.Tensor
     entities_bending_beta: qd.Tensor
+    entities_membrane_collapse_barrier_stiffness: qd.Tensor
+    entities_membrane_strain_stiffening_stiffness: qd.Tensor
     entities_collider_radius: qd.Tensor
     entities_axial_stiffness: qd.Tensor
     entities_torsional_stiffness: qd.Tensor
     entities_rot_inertia: qd.Tensor
+    entities_axial_collapse_barrier_stiffness: qd.Tensor
     entities_self_contact: qd.Tensor
     entities_self_contact_exclusion_ratio: qd.Tensor
     # whether the samples of the entity can hit the tetrahedra / the collider spheres of some entity at all
@@ -815,9 +947,12 @@ class MochiSoftInfo:
     entities_penalty_threshold: qd.Tensor = field(kind=DataKind.INFO)
     entities_friction: qd.Tensor = field(kind=DataKind.INFO)
     entities_friction_falloff_vel: qd.Tensor = field(kind=DataKind.INFO)
+    entities_prefer_elasto_plastic_friction: qd.Tensor = field(kind=DataKind.INFO)
+    entities_presliding_displacement: qd.Tensor = field(kind=DataKind.INFO)
     entities_viscous_friction: qd.Tensor = field(kind=DataKind.INFO)
     entities_normal_viscous_damping: qd.Tensor = field(kind=DataKind.INFO)
-    entities_max_alignment_normals: qd.Tensor
+    entities_max_alignment_normals: qd.Tensor = field(kind=DataKind.INFO)
+    entities_alignment_smoothing_fraction: qd.Tensor = field(kind=DataKind.INFO)
     entities_vert_start: qd.Tensor
     entities_vert_end: qd.Tensor
     entities_sample_start: qd.Tensor
@@ -879,6 +1014,7 @@ def get_mochi_soft_info(solver):
         shell_elems_v=V(dtype=gs.qd_ivec3, shape=(n_sh_,)),
         shell_elems_hinge=V(dtype=gs.qd_ivec3, shape=(n_sh_,)),
         shell_elems_entity_idx=V(dtype=gs.qd_int, shape=(n_sh_,)),
+        shell_elems_density=V(dtype=gs.qd_float, shape=(n_sh_,)),
         shell_elems_area=V(dtype=gs.qd_float, shape=(n_sh_,)),
         shell_elems_A_inv=V_MAT(n=2, m=2, dtype=gs.qd_float, shape=(n_sh_,)),
         shell_elems_B=V_MAT(n=2, m=2, dtype=gs.qd_float, shape=(n_sh_,)),
@@ -928,10 +1064,13 @@ def get_mochi_soft_info(solver):
         entities_membrane_lambda=V(dtype=gs.qd_float, shape=(n_se_,)),
         entities_bending_alpha=V(dtype=gs.qd_float, shape=(n_se_,)),
         entities_bending_beta=V(dtype=gs.qd_float, shape=(n_se_,)),
+        entities_membrane_collapse_barrier_stiffness=V(dtype=gs.qd_float, shape=(n_se_,)),
+        entities_membrane_strain_stiffening_stiffness=V(dtype=gs.qd_float, shape=(n_se_,)),
         entities_collider_radius=V(dtype=gs.qd_float, shape=(n_se_,)),
         entities_axial_stiffness=V(dtype=gs.qd_float, shape=(n_se_,)),
         entities_torsional_stiffness=V(dtype=gs.qd_float, shape=(n_se_,)),
         entities_rot_inertia=V(dtype=gs.qd_float, shape=(n_se_,)),
+        entities_axial_collapse_barrier_stiffness=V(dtype=gs.qd_float, shape=(n_se_,)),
         entities_self_contact=V(dtype=gs.qd_int, shape=(n_se_,)),
         entities_self_contact_exclusion_ratio=V(dtype=gs.qd_float, shape=(n_se_,)),
         entities_queries_tets=V(dtype=gs.qd_int, shape=(n_se_,)),
@@ -941,9 +1080,12 @@ def get_mochi_soft_info(solver):
         entities_penalty_threshold=V(dtype=gs.qd_float, shape=(n_se_,)),
         entities_friction=V(dtype=gs.qd_float, shape=(n_se_,)),
         entities_friction_falloff_vel=V(dtype=gs.qd_float, shape=(n_se_,)),
+        entities_prefer_elasto_plastic_friction=V(dtype=gs.qd_bool, shape=(n_se_,)),
+        entities_presliding_displacement=V(dtype=gs.qd_float, shape=(n_se_,)),
         entities_viscous_friction=V(dtype=gs.qd_float, shape=(n_se_,)),
         entities_normal_viscous_damping=V(dtype=gs.qd_float, shape=(n_se_,)),
         entities_max_alignment_normals=V(dtype=gs.qd_float, shape=(n_se_,)),
+        entities_alignment_smoothing_fraction=V(dtype=gs.qd_float, shape=(n_se_,)),
         entities_vert_start=V(dtype=gs.qd_int, shape=(n_se_,)),
         entities_vert_end=V(dtype=gs.qd_int, shape=(n_se_,)),
         entities_sample_start=V(dtype=gs.qd_int, shape=(n_se_,)),
@@ -1085,16 +1227,29 @@ class MochiSoftState:
 
     # Attachment violation at the stage start, the reference of the penalty damping.
     att_c_start: qd.Tensor
-    # Whether every deformable entity sleeps (allocated only when sleeping is enabled, see MochiIslandState).
+    # Whether every deformable entity sleeps and the rest-window pose snapshot (allocated only when sleeping is
+    # enabled, see MochiIslandState).
     entities_is_asleep: qd.Tensor = field(kind=DataKind.STATE)
+    verts_rest_pose: qd.Tensor = field(kind=DataKind.STATE)
+    rod_elems_rest_axis: qd.Tensor = field(kind=DataKind.STATE)
+    # Elasto-plastic contact friction anchors for deformable samples on rigid colliders (allocated only when both
+    # deformable bodies and elasto-plastic friction are present).
+    anchor_geom: qd.Tensor = field(kind=DataKind.STATE)
+    anchor_point: qd.Tensor = field(kind=DataKind.STATE)
+    next_anchor_count: qd.Tensor
+    next_anchor_geom: qd.Tensor
+    next_anchor_point: qd.Tensor
 
 
 def get_mochi_soft_state(solver, max_soft_pairs, max_soft_hits, max_sc_hits, max_pc_hits):
     _B = solver.n_envs_
     n_sv_, n_el_, n_se_ = solver.n_soft_verts_, solver.n_soft_elems_, solver.n_soft_entities_
+    n_ss_ = solver.n_soft_samples_
     n_sh_ = solver.n_shell_elems_
     n_re_, n_rs_ = solver.n_rod_elems_, solver.n_rod_stencils_
     has_rods = solver.n_rod_elems > 0
+    has_ep_soft = solver.has_soft and solver._has_elasto_plastic_friction
+    max_anchors = solver._options.max_friction_anchors_per_sample
     return MochiSoftState(
         verts_pos=V(dtype=gs.qd_vec3, shape=(n_sv_, _B)),
         verts_vel=V(dtype=gs.qd_vec3, shape=(n_sv_, _B)),
@@ -1103,6 +1258,10 @@ def get_mochi_soft_state(solver, max_soft_pairs, max_soft_hits, max_sc_hits, max
         verts_pos_stage_start=V(dtype=gs.qd_vec3, shape=(n_sv_, _B)),
         att_c_start=V(dtype=gs.qd_vec3, shape=(solver.n_attachments_, _B)),
         entities_is_asleep=V(dtype=gs.qd_bool, shape=_state_shape(solver._options.use_sleeping, n_se_, _B)),
+        verts_rest_pose=V(dtype=gs.qd_vec3, shape=_state_shape(solver._options.use_sleeping, n_sv_, _B)),
+        rod_elems_rest_axis=V(
+            dtype=gs.qd_vec3, shape=_state_shape(solver._options.use_sleeping and has_rods, n_re_, _B)
+        ),
         verts_vel_stage_start=V(dtype=gs.qd_vec3, shape=(n_sv_, _B)),
         verts_pos_ls_ref=V(dtype=gs.qd_vec3, shape=(n_sv_, _B)),
         verts_is_fixed=V(dtype=gs.qd_bool, shape=(n_sv_, _B)),
@@ -1170,4 +1329,9 @@ def get_mochi_soft_state(solver, max_soft_pairs, max_soft_hits, max_sc_hits, max
         pc_hash_next=V(dtype=gs.qd_int, shape=(8 * n_sv_, _B)),
         tet_tree_min=V(dtype=gs.qd_vec3, shape=(solver.n_tet_nodes_, _B)),
         tet_tree_max=V(dtype=gs.qd_vec3, shape=(solver.n_tet_nodes_, _B)),
+        anchor_geom=V(dtype=gs.qd_int, shape=_state_shape(has_ep_soft, n_ss_, max_anchors, _B)),
+        anchor_point=V(dtype=gs.qd_vec3, shape=_state_shape(has_ep_soft, n_ss_, max_anchors, _B)),
+        next_anchor_count=V(dtype=gs.qd_int, shape=(n_ss_, _B) if has_ep_soft else (1, 1)),
+        next_anchor_geom=V(dtype=gs.qd_int, shape=(n_ss_, max_anchors, _B) if has_ep_soft else (1, 1, 1)),
+        next_anchor_point=V(dtype=gs.qd_vec3, shape=(n_ss_, max_anchors, _B) if has_ep_soft else (1, 1, 1)),
     )

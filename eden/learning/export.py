@@ -1,4 +1,4 @@
-"""Export a trained policy for a runtime outside Eden: an ONNX / TorchScript graph plus ``policy_spec.json``.
+"""Export a trained policy for a runtime outside Eden: an ONNX graph plus ``policy_spec.json``.
 
 ``eden export`` (:func:`eden.utils.cli.tasks.export_task`) builds the checkpoint's own env, loads the runner, and
 hands both to :func:`export_policy`, which writes
@@ -7,14 +7,12 @@ hands both to :func:`export_policy`, which writes
   ``actions`` (the raw policy output, before the action terms scale it), with a dynamic batch axis. A recurrent
   policy also takes ``h_in`` (and ``c_in`` for an LSTM), shaped ``(num_layers, batch, hidden)``, and returns
   ``h_out`` (``c_out``): the caller threads the state, starting from zeros;
-- ``policy.pt`` — the same composition as TorchScript, batch 1 when recurrent: its hidden state lives in the
-  module, and ``reset()`` zeroes it;
 - ``policy_spec.json`` — the contract around the graph (:func:`build_policy_spec`): what fills ``obs``, how
   ``actions`` becomes joint targets, the control rate, and where the graph came from.
 
-The observation normalizer is part of both graphs. The graph comes from the policy model's own ``as_onnx()`` /
-``as_jit()`` (rsl-rl-lib >= 4's export hooks), which is also how a learner overrides the default: RMA's
-:class:`~eden.learning.wrappers.rsl_rl.rma.model.RmaActorModel` defines both to export its deployment composition
+The observation normalizer is part of the graph. The graph comes from the policy model's own ``as_onnx()``
+(rsl-rl-lib >= 4's export hook), which is also how a learner overrides the default: RMA's
+:class:`~eden.learning.wrappers.rsl_rl.rma.model.RmaActorModel` defines it to export its deployment composition
 (estimator injected). An inherited hook can export something other than what the model runs, so every export is
 checked against the runner's inference policy on the env's own observations before anything is written
 (:func:`verify_export`). The files are written into a staging directory and moved into place only once checked, so a
@@ -29,7 +27,6 @@ from __future__ import annotations
 
 import hashlib
 import importlib
-import inspect
 import json
 import os
 import shutil
@@ -46,9 +43,9 @@ if TYPE_CHECKING:
     from eden.utils.configs import EdenRLConfig
 
 #: The formats ``eden export --format`` accepts, in the order they are written.
-EXPORT_FORMATS = ("onnx", "jit")
+EXPORT_FORMATS = ("onnx",)
 #: The file each format is written to, inside the output directory.
-EXPORT_FILENAMES = {"onnx": "policy.onnx", "jit": "policy.pt"}
+EXPORT_FILENAMES = {"onnx": "policy.onnx"}
 POLICY_SPEC_FILENAME = "policy_spec.json"
 #: Bumped on any change a consumer of ``policy_spec.json`` would have to handle. v2: ``provenance`` records Eden and
 #: Genesis each as ``{"version", "commit"}`` (Eden adds ``dirty``).
@@ -79,8 +76,8 @@ def export_policy(
     env:
         The env the runner was built on: the observations the export is checked on, and what the spec describes.
     out_dir:
-        Directory to write into (created if missing). An earlier export there is replaced, and a graph of a format
-        not exported this time is removed with it; on a failure the directory is left as it was.
+        Directory to write into (created if missing). Only ``policy.onnx`` and ``policy_spec.json`` are replaced.
+        If export or verification fails, the previous files are left in place.
     formats:
         Any of :data:`EXPORT_FORMATS`.
     task:
@@ -106,8 +103,7 @@ def export_policy(
     if get_policy is None:
         raise TypeError(
             f"{type(runner).__qualname__} has no `alg.get_policy()`, so there is no policy model to export. Export "
-            f"reads the model through it, as rsl-rl-lib >= 4's algorithms provide it; under rsl-rl-lib 3, upgrade "
-            f"(a 3.x checkpoint loads into a 4.x to 6.x runner)."
+            f"reads the model through it, as rsl-rl-lib's algorithms provide it."
         )
     policy = get_policy()
     obs_groups = policy_obs_groups(policy)
@@ -117,11 +113,8 @@ def export_policy(
     # not land where a deployment could pick it up, nor beside the files of an earlier export.
     staging = tempfile.mkdtemp(prefix=".eden-export-", dir=out_dir)
     try:
-        staged = {}
-        for fmt in EXPORT_FORMATS:
-            if fmt in formats:
-                staged[fmt] = os.path.join(staging, EXPORT_FILENAMES[fmt])
-                (_export_onnx if fmt == "onnx" else _export_jit)(policy, staged[fmt])
+        staged = {"onnx": os.path.join(staging, EXPORT_FILENAMES["onnx"])}
+        _export_onnx(policy, staged["onnx"])
         if verify:
             verify_export(staged, runner.get_inference_policy(device=env.device), env, obs_groups)
         spec = build_policy_spec(env.unwrapped, policy, staged, task=task, checkpoint=checkpoint, runner_env=env)
@@ -134,14 +127,10 @@ def export_policy(
             os.replace(path, files[key])
     finally:
         shutil.rmtree(staging, ignore_errors=True)
-    for fmt in EXPORT_FORMATS:
-        stale = os.path.join(out_dir, EXPORT_FILENAMES[fmt])
-        if fmt not in files and os.path.exists(stale):
-            os.remove(stale)  # an earlier export's graph, which the new spec does not describe
     return files
 
 
-def check_export_dependencies(formats: tuple[str, ...], *, verify: bool) -> None:
+def check_export_dependencies(formats: tuple[str, ...] = EXPORT_FORMATS, *, verify: bool) -> None:
     """Raise ``ImportError`` if a package ``formats`` needs is missing: ``onnx`` for the ONNX graph's spec, and
     ``onnxruntime`` to check it.
 
@@ -159,7 +148,7 @@ def check_export_dependencies(formats: tuple[str, ...], *, verify: bool) -> None
         skip = " onnxruntime only runs the parity check, which --no_verify (verify=False) skips." if verify else ""
         raise ImportError(
             f"Exporting the ONNX graph needs {' and '.join(missing)}. Install the extra with {install_hint('onnx')} "
-            f"(for the GPU wheel: {install_hint('onnx-gpu')}). Or export TorchScript only with --format jit.{skip}"
+            f"(for the GPU wheel: {install_hint('onnx-gpu')}).{skip}"
         )
 
 
@@ -231,21 +220,11 @@ def _export_hook(policy: Any, hook: str) -> Any:
     if method is None:
         raise TypeError(
             f"{type(policy).__module__}.{type(policy).__qualname__} has no `{hook}()`, so it cannot be exported. "
-            f"rsl-rl-lib >= 4 models define `as_onnx()` and `as_jit()` (`as_onnx(verbose)` before rsl-rl-lib 5.5.2; "
-            f"either form exports); a learner's own model exports by defining them, returning a module that runs the "
-            f"deployed composition on the concatenated observation (see RmaActorModel in "
+            f"rsl-rl-lib models define `as_onnx()`; a learner's own model exports by defining it, returning a module "
+            f"that runs the deployed composition on the concatenated observation (see RmaActorModel in "
             f"eden/learning/wrappers/rsl_rl/rma/model.py)."
         )
-    module = method(verbose=False) if hook == "as_onnx" and _takes_verbose(method) else method()
-    return module.cpu().eval()
-
-
-def _takes_verbose(as_onnx: Any) -> bool:
-    """Whether an ``as_onnx`` hook takes ``verbose``: rsl-rl-lib 4.x to 5.5.1 declare ``as_onnx(verbose)`` (required on
-    ``MLPModel``), 5.5.2 dropped the argument. Read from the bound method itself, so a model written against either
-    contract exports under either rsl-rl-lib.
-    """
-    return "verbose" in inspect.signature(as_onnx).parameters
+    return method().cpu().eval()
 
 
 def _export_onnx(policy: Any, path: str) -> None:
@@ -268,11 +247,6 @@ def _export_onnx(policy: Any, path: str) -> None:
         dynamic_axes=dynamic_axes,
         dynamo=False,
     )
-
-
-def _export_jit(policy: Any, path: str) -> None:
-    """Write ``policy.as_jit()``, scripted, to ``path``."""
-    torch.jit.script(_export_hook(policy, "as_jit")).save(path)
 
 
 def verify_export(files: dict[str, str], inference_policy: Any, env: RslRlVecEnvWrapper, obs_groups: list[str]) -> None:
@@ -302,7 +276,7 @@ def verify_export(files: dict[str, str], inference_policy: Any, env: RslRlVecEnv
             expected.append(actions.cpu())
             obs, *_ = env.step(actions)
     for fmt, path in files.items():
-        produced = _run_onnx(path, observations) if fmt == "onnx" else _run_jit(path, observations)
+        produced = _run_onnx(path, observations)
         name = os.path.basename(path)
         for step, (got, want) in enumerate(zip(produced, expected, strict=True)):
             if got.shape != want.shape:
@@ -351,20 +325,6 @@ def _run_onnx(path: str, observations: list[torch.Tensor]) -> list[torch.Tensor]
         state = {name: value for name, value in zip(state_names, new_state, strict=True)}
         produced.append(torch.from_numpy(actions))
     return produced
-
-
-def _run_jit(path: str, observations: list[torch.Tensor]) -> list[torch.Tensor]:
-    """Run the TorchScript module at ``path`` over ``observations`` in order, one env at a time from a reset state.
-
-    One at a time because a recurrent module keeps a batch-1 state of its own.
-    """
-    module = torch.jit.load(path)
-    rows = []
-    with torch.inference_mode():
-        for row in range(observations[0].shape[0]):
-            module.reset()
-            rows.append([module(obs[row : row + 1]) for obs in observations])
-    return [torch.cat(step) for step in zip(*rows, strict=True)]
 
 
 def build_policy_spec(
@@ -427,8 +387,6 @@ def _model_spec(files: dict[str, str]) -> dict[str, Any]:
             "inputs": tensors(graph.input),
             "outputs": tensors(graph.output),
         }
-    if "jit" in files:
-        spec["jit"] = {"file": os.path.basename(files["jit"])}
     return spec
 
 

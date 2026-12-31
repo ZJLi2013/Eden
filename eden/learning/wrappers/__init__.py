@@ -1,6 +1,6 @@
 """Algorithms built on an RL library, one subpackage per library.
 
-- :mod:`.rsl_rl` — models, algorithms and runners for rsl-rl-lib >= 5.
+- :mod:`.rsl_rl` — models, algorithms and runners for rsl-rl-lib >= 6.1.
 - :mod:`.rsl_rl_contrack` — the seam to ConTrack's CMDP-PPO fork of rsl_rl (an external backend).
 
 Each algorithm is task-agnostic: whatever ties it to a task (a mirror function for one observation

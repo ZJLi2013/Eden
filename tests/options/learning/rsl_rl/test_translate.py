@@ -1,15 +1,25 @@
-"""``eden.options.learning.rsl_rl.translate``: the v5 runner dict rewritten for rsl-rl-lib 3.x and 4.x."""
+"""``eden.options.learning.rsl_rl.translate``: runner-dict preparation and version checks for ``rsl-rl-lib >= 6.1``."""
 
 from __future__ import annotations
 
 import copy
+import types
+from importlib.metadata import PackageNotFoundError, version
 
 import pytest
+from packaging.version import Version
 
-from eden.options.learning.rsl_rl.translate import translate_runner_dict_to_v3, translate_runner_dict_to_v4
+from eden.options.learning.rsl_rl import translate
+from eden.options.learning.rsl_rl.translate import (
+    MIN_RSL_RL_VERSION,
+    detect_rsl_rl_major_version,
+    detect_rsl_rl_version,
+    require_rsl_rl_version,
+    translate_runner_dict,
+)
 
 
-def _v5_runner_dict() -> dict:
+def _runner_dict() -> dict:
     return {
         "seed": 7100,
         "device": "cuda:0",
@@ -19,6 +29,7 @@ def _v5_runner_dict() -> dict:
         "clip_actions": None,
         "save_interval": 50,
         "check_for_nan": True,
+        "torch_compile_mode": None,
         "experiment_name": "test",
         "run_name": "",
         "logger": "tensorboard",
@@ -35,178 +46,100 @@ def _v5_runner_dict() -> dict:
             "class_name": "PPO",
             "learning_rate": 1e-3,
             "share_cnn_encoders": False,
+            "use_mixed_precision": False,
+            "use_cuda_graph": False,
             "rnd_cfg": None,
             "symmetry_cfg": None,
         },
     }
 
 
-def test_v3_merges_actor_and_critic_into_one_policy_with_noise_params():
-    out = translate_runner_dict_to_v3(_v5_runner_dict())
-
-    assert "actor" not in out and "critic" not in out
-    policy = out["policy"]
-    assert policy["class_name"] == "ActorCritic"
-    assert (policy["actor_hidden_dims"], policy["critic_hidden_dims"]) == ([256, 128], [512, 256])
-    assert (policy["init_noise_std"], policy["noise_std_type"]) == (1.0, "log")
-    assert policy["actor_obs_normalization"] is policy["critic_obs_normalization"] is True
-    assert "policy" in out["obs_groups"] and "actor" not in out["obs_groups"]
-    assert "empirical_normalization" in out
-    assert "check_for_nan" not in out and "share_cnn_encoders" not in out["algorithm"]
-
-
-@pytest.mark.parametrize(
-    ("actor_class", "extra", "expected_class", "expected_extra"),
-    [
-        (
-            "RNNModel",
-            {"rnn_type": "lstm", "rnn_hidden_dim": 128, "rnn_num_layers": 2},
-            "ActorCriticRecurrent",
-            {"rnn_type": "lstm", "rnn_hidden_dim": 128, "rnn_num_layers": 2},
-        ),
-        # v3's ActorCriticCNN has no `cnn_cfg`: forwarded bare it lands in **kwargs and the model has no CNN.
-        (
-            "CNNModel",
-            {"cnn_cfg": {"output_channels": [16]}},
-            "ActorCriticCNN",
-            {"actor_cnn_cfg": {"output_channels": [16]}, "critic_cnn_cfg": {"output_channels": [16]}},
-        ),
-    ],
-    ids=["rnn", "cnn"],
-)
-def test_v3_picks_the_actor_critic_class_for_the_model_kind(actor_class, extra, expected_class, expected_extra):
-    runner = _v5_runner_dict()
-    runner["actor"] |= {"class_name": actor_class, **extra}
-    runner["critic"] |= extra
-
-    policy = translate_runner_dict_to_v3(runner)["policy"]
-
-    assert policy["class_name"] == expected_class
-    assert {k: policy[k] for k in expected_extra} == expected_extra
-    assert "cnn_cfg" not in policy
-
-
-def test_v4_flattens_the_distribution_into_the_actor():
-    out = translate_runner_dict_to_v4(_v5_runner_dict())
-
-    assert "distribution_cfg" not in out["actor"]
-    assert (out["actor"]["stochastic"], out["actor"]["init_noise_std"], out["actor"]["noise_std_type"]) == (
-        True,
-        1.0,
-        "log",
-    )
-    assert out["actor"]["state_dependent_std"] is False
-    assert "check_for_nan" not in out
-
-
-def test_v4_maps_a_heteroscedastic_distribution_to_state_dependent_std_and_strips_a_critic_one():
-    runner = _v5_runner_dict()
-    runner["actor"]["distribution_cfg"] = {"class_name": "HeteroscedasticGaussianDistribution", "std_type": "scalar"}
-    runner["critic"]["distribution_cfg"] = {"class_name": "GaussianDistribution"}
-
-    out = translate_runner_dict_to_v4(runner)
-
-    assert out["actor"]["state_dependent_std"] is True and out["actor"]["stochastic"] is True
-    assert "distribution_cfg" not in out["critic"]
-
-
-def _v5_distillation_runner_dict() -> dict:
-    runner = _v5_runner_dict()
-    actor, critic = runner.pop("actor"), runner.pop("critic")
-    return runner | {
-        "class_name": "DistillationRunner",
-        "obs_groups": {"student": ["policy"], "teacher": ["privileged"]},
-        "student": actor,
-        "teacher": critic,
-        "algorithm": {"class_name": "Distillation", "learning_rate": 1e-3, "loss_type": "mse"},
-    }
-
-
-def test_v4_flattens_a_distillation_runners_student_and_teacher():
-    """rsl-rl 4.x's DistillationRunner splats each model dict into ``MLPModel``, which has no ``distribution_cfg``."""
-    out = translate_runner_dict_to_v4(_v5_distillation_runner_dict())
-
-    assert out["student"] == {
-        "class_name": "MLPModel",
-        "hidden_dims": [256, 128],
-        "activation": "elu",
-        "obs_normalization": True,
-        "stochastic": True,
-        "init_noise_std": 1.0,
-        "noise_std_type": "log",
-        "state_dependent_std": False,
-    }
-    assert out["teacher"] == {
-        "class_name": "MLPModel",
-        "hidden_dims": [512, 256],
-        "activation": "elu",
-        "obs_normalization": True,
-        "stochastic": False,
-    }
-    assert "actor" not in out and "critic" not in out  # a distillation dict gains no PPO heads
-    assert "check_for_nan" not in out
-
-
-@pytest.mark.parametrize(
-    ("translate", "model"), [(translate_runner_dict_to_v3, "policy"), (translate_runner_dict_to_v4, "actor")]
-)
-def test_no_distribution_means_no_noise_params(translate, model):
-    runner = _v5_runner_dict()
-    runner["actor"]["distribution_cfg"] = None
-
-    out = translate(runner)[model]
-
-    assert "init_noise_std" not in out and "noise_std_type" not in out
-    if model == "actor":
-        assert out["stochastic"] is False
-
-
-@pytest.mark.parametrize("translate", [translate_runner_dict_to_v3, translate_runner_dict_to_v4])
-def test_translation_leaves_its_input_alone(translate):
-    runner = _v5_runner_dict()
+def test_translation_deep_copies_its_input_and_preserves_runner_fields():
+    runner = _runner_dict() | {"keep_last_checkpoints": 1, "torch_compile_mode": "default"}
     original = copy.deepcopy(runner)
 
-    translate(runner)
+    out = translate_runner_dict(runner)
 
     assert runner == original
+    assert out["keep_last_checkpoints"] == 1
+    assert out["torch_compile_mode"] == "default"
+    assert out["actor"]["distribution_cfg"] == original["actor"]["distribution_cfg"]
+    assert "use_cuda_graph" not in out["algorithm"]
 
 
-@pytest.mark.parametrize("translate", [translate_runner_dict_to_v3, translate_runner_dict_to_v4])
-def test_the_runner_level_keep_last_checkpoints_survives_translation(translate):
-    """Eden's checkpoint retention reads it off the runner's ``cfg`` whatever rsl_rl major built it."""
-    assert translate(_v5_runner_dict() | {"keep_last_checkpoints": 1})["keep_last_checkpoints"] == 1
+def test_translation_runs_the_algorithms_optional_adapt_runner_dict_hook():
+    seen: list[tuple[dict, int]] = []
+
+    def adapt(runner_dict: dict, major: int) -> dict:
+        seen.append((runner_dict, major))
+        runner_dict["custom_flag"] = True
+        return runner_dict
+
+    out = translate_runner_dict(_runner_dict(), algorithm=types.SimpleNamespace(adapt_runner_dict=adapt))
+
+    assert out["custom_flag"] is True
+    assert len(seen) == 1 and seen[0][1] == detect_rsl_rl_major_version()
 
 
-def test_an_already_translated_dict_passes_through():
-    v3 = {"policy": {"class_name": "ActorCritic"}, "algorithm": {"class_name": "PPO"}}
-    v4 = _v5_runner_dict() | {"actor": {"class_name": "MLPModel", "stochastic": True, "init_noise_std": 1.0}}
+@pytest.fixture
+def installed_version(monkeypatch):
+    def set_version(value):
+        def metadata_version(name):
+            assert name == "rsl-rl-lib"
+            if value is None:
+                raise PackageNotFoundError(name)
+            return value
 
-    assert translate_runner_dict_to_v3(v3)["policy"]["class_name"] == "ActorCritic"
-    assert translate_runner_dict_to_v4(v4)["actor"] == {
-        "class_name": "MLPModel",
-        "stochastic": True,
-        "init_noise_std": 1.0,
-    }
+        monkeypatch.setattr(translate, "version", metadata_version)
+        translate._installed_version.cache_clear()
+
+    yield set_version
+    translate._installed_version.cache_clear()
 
 
-def test_a_module_needing_a_newer_rsl_rl_names_the_upgrade_not_a_missing_name(monkeypatch):
-    from eden.options.learning.rsl_rl import translate
+@pytest.mark.parametrize("old_version", ["3.3.0", "4.0.1", "5.5.2", "6.0.0", "6.1.0rc1", "6.1.dev0"])
+def test_translation_refuses_rsl_rl_below_minimum_with_upgrade_fix(installed_version, old_version):
+    installed_version(old_version)
+    assert detect_rsl_rl_major_version() == Version(old_version).major
+    with pytest.raises(
+        ValueError,
+        match=r"Eden requires rsl-rl-lib >= 6\.1\. Fix: `uv pip install 'rsl-rl-lib>=6\.1'`\.",
+    ) as exc:
+        translate_runner_dict(_runner_dict())
+    assert old_version in str(exc.value)
+    with pytest.raises(ImportError):
+        require_rsl_rl_version(MIN_RSL_RL_VERSION, "my.module", "foo")
 
-    monkeypatch.setattr(translate, "detect_rsl_rl_version", lambda: (5, 4, 2))
+
+@pytest.mark.parametrize("supported", ["6.1", "6.1.0", "6.1.0+local", "6.1.post1"])
+def test_translation_accepts_the_minimum_release_and_its_builds(installed_version, supported):
+    installed_version(supported)
+    translate_runner_dict(_runner_dict())
+    require_rsl_rl_version((6, 1, 0), "my.module", "foo")
+
+
+def test_translation_names_missing_metadata_when_version_is_unknown(installed_version):
+    installed_version(None)
+    with pytest.raises(
+        ValueError,
+        match=r"package metadata missing.*Eden requires rsl-rl-lib >= 6\.1",
+    ):
+        translate_runner_dict(_runner_dict())
+
+
+def test_a_module_needing_a_newer_rsl_rl_names_the_upgrade_not_a_missing_name(installed_version):
+    installed_version("6.0.0")
     with pytest.raises(
         ImportError,
-        match=r"^my\.module needs rsl-rl-lib >= 5\.5\.1 \(resolve_class\); the installed version is 5\.4\.2\. "
-        r"Upgrade with `uv pip install 'rsl-rl-lib>=5\.5\.1'`\.$",
+        match=r"^my\.module needs rsl-rl-lib >= 6\.1 \(foo\); the installed version is 6\.0\.0\. "
+        r"Upgrade with `uv pip install 'rsl-rl-lib>=6\.1'`\.$",
     ):
-        translate.require_rsl_rl_version((5, 5, 1), "my.module", "resolve_class")
-    translate.require_rsl_rl_version((5, 4), "my.module", "resolve_class")  # new enough: no error
+        require_rsl_rl_version((6, 1), "my.module", "foo")
+    require_rsl_rl_version((6, 0), "my.module", "foo")  # new enough: no error
 
 
 def test_the_installed_rsl_rl_version_is_a_comparable_release_tuple():
-    from importlib.metadata import version
-
-    from eden.options.learning.rsl_rl.translate import detect_rsl_rl_major_version, detect_rsl_rl_version
-
     release = detect_rsl_rl_version()
+    assert release >= MIN_RSL_RL_VERSION
     assert release[0] == detect_rsl_rl_major_version()
-    assert ".".join(map(str, release)) == version("rsl-rl-lib").split("+")[0]
+    assert release == Version(version("rsl-rl-lib")).release

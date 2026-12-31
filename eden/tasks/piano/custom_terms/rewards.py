@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import math
 from typing import TYPE_CHECKING
+from weakref import WeakKeyDictionary
 
 import torch
 from genesis.utils.geom import transform_by_quat
@@ -82,6 +83,9 @@ def key_press(env: EnvBase, *, command_name: str = "song", bound: float = 0.05, 
     return 0.5 * pressed + 0.5 * (~wrong_key_down).float()
 
 
+_DRIVEN_DOFS_CACHE: WeakKeyDictionary[object, torch.Tensor] = WeakKeyDictionary()
+
+
 def _driven_dofs_idx(entity: RigidEntity) -> torch.Tensor:
     """Local indices of every DOF a controller drives: the joints, plus a floating base's six if it has one.
 
@@ -102,8 +106,13 @@ def _driven_dofs_idx(entity: RigidEntity) -> torch.Tensor:
     joints_idx = entity.dofs_idx_local
     if not entity.free_joints:
         return joints_idx
+    cached = _DRIVEN_DOFS_CACHE.get(entity)
+    if cached is not None:
+        return cached
     base_idx = torch.as_tensor(entity.find_free_base_dofs_idx_local(), dtype=joints_idx.dtype, device=joints_idx.device)
-    return torch.cat((base_idx, joints_idx))
+    combined = torch.cat((base_idx, joints_idx))
+    _DRIVEN_DOFS_CACHE[entity] = combined
+    return combined
 
 
 @REWARD_TERM_REGISTRY.register()

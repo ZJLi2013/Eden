@@ -16,6 +16,7 @@ import torch
 from eden.constants import ReferenceSource
 from eden.managers.action_manager import ActionManager
 from eden.managers.modifiers.actions.actuators import ActionDelay, EnvelopeClip, TorqueOffset
+from eden.managers.modifiers.base import ACTION_MODIFIER_REGISTRY, ActionModifier
 from eden.managers.terms.actions.joint_actions import (
     ExplicitPDController,
     ExplicitVelocityController,
@@ -474,6 +475,32 @@ def test_a_delayed_step_input_reaches_the_actuator_exactly_k_physics_steps_later
 # ---------------------------------------------------------------------------
 # A modifier reads the controller's own DOFs
 # ---------------------------------------------------------------------------
+
+
+@ACTION_MODIFIER_REGISTRY.register()
+class DropsJointAfterFirstStep(ActionModifier):
+    """Produce a broadcastable one-column target after the first valid command."""
+
+    def build(self, num_envs, device, entity=None, dofs_idx_local=None) -> None:
+        self.first = True
+
+    def modify_processed_action(self, processed_action: torch.Tensor) -> torch.Tensor:
+        if self.first:
+            self.first = False
+            return processed_action
+        return processed_action[:, :1]
+
+
+@pytest.mark.parametrize("cls", [ImplicitPDController, ExplicitPDController, VelocityFeedforwardPDController])
+def test_rejects_broadcastable_modifier_output_before_overwriting_target(controller, cls):
+    term = controller(cls, modifier=DropsJointAfterFirstStep.configure())
+    actions = torch.ones(2, term.action_dim, device=term.device)
+    term.compute(actions)
+    term.apply_actions()
+    previous = term.processed_action.clone()
+    with pytest.raises(ValueError, match=r"DropsJointAfterFirstStep.*\(2, 1\).*\(2, 2\)"):
+        term.compute(-actions)
+    torch.testing.assert_close(term.processed_action, previous)
 
 
 @pytest.mark.parametrize("dofs", [["joint3", "joint4"], ["joint6", "joint4"]], ids=["contiguous", "gappy-reordered"])

@@ -31,6 +31,9 @@ class ArmOverspeed(TerminationTerm):
         return (dofs_vel.abs() > self._limit).any(dim=-1)
 
 
+_ASSEMBLED_OFFSET_CACHE: dict[tuple[tuple[float, ...], torch.device, torch.dtype], torch.Tensor] = {}
+
+
 def assembly_errors(env: EnvBase, pair: Pair, insertive: str, receptive: str) -> tuple[torch.Tensor, torch.Tensor]:
     """Position error (m) and tilt error (rad) of the insertive object from its assembled pose; yaw is free.
 
@@ -39,7 +42,11 @@ def assembly_errors(env: EnvBase, pair: Pair, insertive: str, receptive: str) ->
     """
     receptive_entity, insertive_entity = env.get_entity(receptive), env.get_entity(insertive)
     receptive_pos, receptive_quat = receptive_entity.get_pos(relative=True), receptive_entity.get_quat(relative=True)
-    offset = torch.tensor(pair.assembled_pos, device=receptive_pos.device, dtype=receptive_pos.dtype)
+    cache_key = (tuple(pair.assembled_pos), receptive_pos.device, receptive_pos.dtype)
+    offset = _ASSEMBLED_OFFSET_CACHE.get(cache_key)
+    if offset is None:
+        offset = torch.tensor(pair.assembled_pos, device=receptive_pos.device, dtype=receptive_pos.dtype)
+        _ASSEMBLED_OFFSET_CACHE[cache_key] = offset
     target_pos = receptive_pos + transform_by_quat(offset.expand_as(receptive_pos), receptive_quat)
     pos, quat = subtract_frame_transforms(
         target_pos, receptive_quat, insertive_entity.get_pos(relative=True), insertive_entity.get_quat(relative=True)

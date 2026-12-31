@@ -293,7 +293,7 @@ def test_a_silenced_mode_does_not_alias_into_the_signal(band_limited, name):
             "n_modes=4.*n_modes=2",
         ),
         ({"tap": _contact_mic("ball0")}, "declares a material"),
-        ({"tap": SensorOptions(sensor=ContactAudio(audio_substeps=K))}, "entity_idx is still -1"),
+        ({"tap": SensorOptions(sensor=ContactAudio(audio_substeps=K))}, "added as a static sensor.*attach_entity_name"),
     ],
     ids=["unknown_entity", "unknown_link", "declared_twice", "mismatched_n_modes", "no_material", "unattached"],
 )

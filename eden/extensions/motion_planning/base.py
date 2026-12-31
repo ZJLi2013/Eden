@@ -4,8 +4,6 @@ from __future__ import annotations
 from abc import abstractmethod
 from typing import TYPE_CHECKING, Any
 
-import torch
-
 from eden.utils.common import ConfigurableMixin
 from eden.utils.misc import resolve_named_entity
 from eden.options.extensions.motion_planning import PlannerOptions
@@ -16,14 +14,17 @@ if TYPE_CHECKING:
     from eden.envs.base import EnvBase
 
 
-MOTION_PLANNER_REGISTRY = Registry("MOTION_PLANNER")
+MOTION_PLANNER_REGISTRY = Registry(
+    "MOTION_PLANNER",
+    populated_by=("eden.extensions.motion_planning.genesis.planner",),
+)
 
 
 class MotionPlannerBase(ConfigurableMixin[PlannerOptions]):
     """Abstract base class for motion planners.
 
-    Subclasses provide backend-specific goal representations (joint-space, task-space, etc.)
-    and return planned waypoints in joint space. The shared option ``entity_name`` names the
+    Subclasses provide backend-specific goal representations (joint-space, Cartesian, etc.)
+    and return planned trajectories in joint space. The shared option ``entity_name`` names the
     entity to plan motions for (resolved at construction).
 
     Parameters
@@ -47,23 +48,17 @@ class MotionPlannerBase(ConfigurableMixin[PlannerOptions]):
     def entity(self) -> Entity:
         return self._entity
 
-    @property
-    def allow_batch(self) -> bool:
-        """Whether the planner allows batch processing."""
-        return False
-
     @abstractmethod
-    def plan_motion(self, **kwargs: Any) -> list[torch.Tensor]:
+    def plan_motion(self, **kwargs: Any) -> Any:
         """Plan motion to a target configuration.
 
-        Subclasses define their own goal specification (joint-space, task-space, etc.)
+        Subclasses define their own goal specification (joint-space, Cartesian, etc.)
         via keyword arguments.
 
         Returns
         -------
-        list[torch.Tensor]
-            Planned waypoints in joint space. The layout is backend-specific: one
-            ``(num_waypoints, n_dof)`` tensor per environment (cuRobo), or one ``(n_qs,)`` tensor
-            per waypoint of a single environment (OMPL).
+        Any
+            Backend-specific planned trajectory (e.g. Genesis ``PlannerPath`` with ``qpos``,
+            ``dofs_vel``, ``dofs_acc``, ``dt``, and ``is_valid``).
         """
         pass

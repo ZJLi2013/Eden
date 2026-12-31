@@ -118,7 +118,7 @@ def main():
             "pos": (0.0, 0.0, 0.0),
             "lookat": (0.0, 0.0, 0.0),
             "fov": 70.0,
-            "attachment": {"link_idx_local": 0, "offset_T": OFFSET_X},
+            "attachment": {"offset_T": OFFSET_X},
             "lights": [],
         },
         {
@@ -126,7 +126,7 @@ def main():
             "pos": (0.0, 0.0, 0.0),
             "lookat": (0.0, 0.0, 0.0),
             "fov": 70.0,
-            "attachment": {"link_idx_local": 0, "offset_T": OFFSET_Y},
+            "attachment": {"offset_T": OFFSET_Y},
             "lights": [],
         },
     ]
@@ -151,8 +151,6 @@ def main():
 
             attachment = spec["attachment"]
             if attachment is not None:
-                kwargs["entity_idx"] = sphere.idx
-                kwargs["link_idx_local"] = attachment["link_idx_local"]
                 kwargs["offset_T"] = attachment["offset_T"]
 
             if backend_name == "raster":
@@ -172,7 +170,9 @@ def main():
                     ]
 
             name = f"{backend_name}_{spec['name']}"
-            cameras[name] = scene.add_sensor(options_cls(**kwargs))
+            # An attached camera is added through the entity it rides (its base link), a static one through the scene
+            anchor = sphere if attachment is not None else None
+            cameras[name] = scene.add_sensor(anchor, options_cls(**kwargs))
             print(f"  added {name}")
 
     # ------------------------------ Build ------------------------------

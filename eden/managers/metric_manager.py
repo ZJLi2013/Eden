@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, TypeAlias
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -93,10 +93,6 @@ class MetricTerm(ConfigurableTermBase[MetricTermOptions], SuccessCheckerMixin):
 
 class MetricTermFuncWrapper(ConfigurableTermFuncWrapper[MetricTermOptions], SuccessCheckerMixin):
     """Base class for metric terms defined as function. See :class:`SuccessCheckerMixin` for the shared fields."""
-
-
-MetricTermLike: TypeAlias = MetricTerm | MetricTermFuncWrapper
-"""Union of a class-based metric term and its function-wrapper form."""
 
 
 METRIC_TERM_REGISTRY = TermRegistry(

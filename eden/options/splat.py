@@ -3,7 +3,7 @@
 from __future__ import annotations
 from typing import TYPE_CHECKING, Any, Literal
 
-from pydantic import model_validator
+from pydantic import Field, model_validator
 
 from genesis.typing import UnitVec4FType, Vec3FType
 from eden.options.options import ConfigurableOptions, DynamicConfigurableOptions
@@ -155,7 +155,7 @@ class SplatOptions(DynamicConfigurableOptions):
     camera_mode: SplatCameraMode = "auto"
 
     if TYPE_CHECKING:
-        pcds: dict[str, PCDOptions]
+        pcds: dict[str, PCDOptions] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def _validate_camera_mode(self):
@@ -236,7 +236,7 @@ class NyxSplatOptions(DynamicConfigurableOptions):
     exposure_compensation: float = 0.0
 
     if TYPE_CHECKING:
-        pcds: dict[str, PCDOptions]
+        pcds: dict[str, PCDOptions] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def _reject_path_depth(self):

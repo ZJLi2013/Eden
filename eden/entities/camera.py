@@ -6,13 +6,15 @@ import contextlib
 import dataclasses
 import math
 import os
+import types
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, Union, get_args, get_origin
 
 import genesis as gs
 import numpy as np
 import torch
 from genesis.options.sensors import RasterizerCameraOptions
+from genesis.options.vis import FisheyeLens, ThinLens
 from genesis.typing import Vec2IType, Vec3FType
 from genesis.utils.geom import T_to_pos_lookat_up, trans_quat_to_T
 from genesis.utils.misc import tensor_to_array
@@ -34,6 +36,20 @@ if TYPE_CHECKING:
     from eden.envs.base import EnvBase
 
 
+def _allowed_literal_values(annotation) -> tuple[object, ...]:
+    """Flatten ``Literal[...]`` values from a field annotation, including ``Optional`` / ``Union``."""
+    origin = get_origin(annotation)
+    if origin is Literal:
+        return tuple(get_args(annotation))
+    if origin in (Union, types.UnionType):
+        values: list[object] = []
+        for arm in get_args(annotation):
+            if get_origin(arm) is Literal:
+                values.extend(get_args(arm))
+        return tuple(values)
+    return ()
+
+
 def _apply_rasterizer_sensor_shadow_setting(sensor, *, shadow: bool) -> None:
     """Apply Eden's scene shadow mode to a Genesis Rasterizer camera sensor.
 
@@ -49,10 +65,10 @@ def _apply_rasterizer_sensor_shadow_setting(sensor, *, shadow: bool) -> None:
     dropping the setting instead would render shadows back with nothing to say why. The same path is pinned by
     ``tests/entities/test_camera.py``, so a Genesis bump fails there first.
     """
-    context = getattr(sensor._shared_metadata, "context", None)
+    context = getattr(getattr(sensor, "_array", None), "context", None)
     if context is None or not hasattr(context, "shadow"):
         raise RuntimeError(
-            f"Genesis' {type(sensor).__name__} no longer exposes `_shared_metadata.context.shadow`, so "
+            f"Genesis' {type(sensor).__name__} no longer exposes `_array.context.shadow`, so "
             "`EnvOptions.rasterizer_shadows` cannot be applied to a camera sensor. Genesis has reworked its "
             "standalone Rasterizer context: re-point this shim, or delete it if the scene's `VisOptions.shadow` "
             "now reaches camera sensors on its own."
@@ -162,6 +178,7 @@ class Camera(ConfigurableMixin[CameraOptions]):
     """
 
     model: Literal["pinhole", "thinlens", "fisheye"] = "pinhole"
+    lens: ThinLens | FisheyeLens | None = None
     cam_pos: Vec3FType = (5.0, 0.0, 1.8)
     cam_lookat: Vec3FType = (0.0, 0.0, 0.5)
     cam_resolution: Vec2IType = (1280, 720)
@@ -305,21 +322,30 @@ class Camera(ConfigurableMixin[CameraOptions]):
 
     def _pre_build_legacy(self):
         """Build camera using the legacy scene.add_camera() API."""
-        # Only forward near/far when set, so leaving them None keeps Genesis's own defaults.
-        clip_kwargs = {}
+        # Only forward near/far/lens when applicable, so leaving them unset keeps Genesis's own defaults.
+        # Translate deprecated `model="thinlens"` + `cam_aperture` to `model="pinhole", lens=ThinLens(...)`
+        # so Genesis 1.5 emits no deprecation warning while preserving legacy camera configs.
+        extra_kwargs: dict[str, object] = {}
+        model = self.model
+        lens = self.lens
+        if model == "thinlens":
+            model = "pinhole"
+            lens = ThinLens(aperture=self.cam_aperture)
         if self.cam_near is not None:
-            clip_kwargs["near"] = self.cam_near
+            extra_kwargs["near"] = self.cam_near
         if self.cam_far is not None:
-            clip_kwargs["far"] = self.cam_far
+            extra_kwargs["far"] = self.cam_far
+        if lens is not None:
+            extra_kwargs["lens"] = lens
+        if not isinstance(lens, FisheyeLens):
+            extra_kwargs["fov"] = self.cam_fov
         self._cam = self._env.scene.add_camera(
-            model=self.model,
+            model=model,
             pos=self.cam_pos,
             lookat=self.cam_lookat,
             res=self.cam_resolution,
-            fov=self.cam_fov,
             up=self.cam_up,
-            aperture=self.cam_aperture,
-            **clip_kwargs,
+            **extra_kwargs,
             GUI=False,
             debug=self.debug,
         )
@@ -352,18 +378,81 @@ class Camera(ConfigurableMixin[CameraOptions]):
         # `gs_nyx` assets, which `copy.deepcopy` rejects outright ("cannot pickle ...").
         sensor_opts = self._sensor_options.model_copy()
 
+        # Propagate lens (e.g. FisheyeLens) before auto-populating fov, since a calibrated fisheye lens determines
+        # its own field of view and Genesis rejects an explicit fov alongside it.
+        # Note: Genesis 1.5.1's `RasterizerCameraOptions.model_post_init` assigns defaults `model="pinhole"` and
+        # `fov=60.0`, which puts both keys in `model_fields_set` even on a bare `RasterizerCameraOptions()`.
+        _rasterizer_default_fov = 60.0
+        is_rasterizer_sensor = isinstance(sensor_opts, RasterizerCameraOptions)
+        if self.lens is not None:
+            if not hasattr(sensor_opts, "lens"):
+                raise ValueError(
+                    f"lens={type(self.lens).__name__}(...) was set, but {type(sensor_opts).__name__} has no "
+                    "'lens' field. Remove lens, or use a sensor backend that supports it "
+                    "(e.g. RasterizerCameraOptions)."
+                )
+            if is_rasterizer_sensor and not isinstance(self.lens, FisheyeLens):
+                raise ValueError(
+                    f"RasterizerCameraOptions only supports FisheyeLens, got {type(self.lens).__name__}. "
+                    "Remove lens, or use the legacy RayTracer backend for ThinLens."
+                )
+            if "lens" in sensor_opts.model_fields_set and sensor_opts.lens != self.lens:
+                raise ValueError(
+                    "CameraOptions.lens conflicts with sensor_options.lens. "
+                    f"Set lens in exactly one place — either on CameraOptions or on {type(sensor_opts).__name__}."
+                )
+            if isinstance(self.lens, FisheyeLens):
+                if is_rasterizer_sensor and sensor_opts.fov not in (None, _rasterizer_default_fov):
+                    raise ValueError(
+                        f"CameraOptions.lens is a FisheyeLens, which conflicts with "
+                        f"RasterizerCameraOptions.fov={sensor_opts.fov}."
+                    )
+                if hasattr(sensor_opts, "model"):
+                    sensor_opts.model = "fisheye"
+                if hasattr(sensor_opts, "fov"):
+                    sensor_opts.fov = None
+            sensor_opts.lens = self.lens
+
+        # Compare against the default, not `self._options.model_fields_set`: serialized configs write every default
+        # field (including `model="pinhole"`), which would otherwise overwrite `sensor_options.model="fisheye"` on load.
+        if (
+            self.model != CameraOptions.model_fields["model"].default
+            and hasattr(sensor_opts, "model")
+            and self.lens is None
+        ):
+            model_field = type(sensor_opts).model_fields.get("model")
+            allowed_models = _allowed_literal_values(model_field.annotation) if model_field is not None else ()
+            if allowed_models and self.model not in allowed_models:
+                raise ValueError(
+                    f"model={self.model!r} is not supported on {type(sensor_opts).__name__} "
+                    f"(allowed: {list(allowed_models)}). Use one of those models or pick a matching sensor backend."
+                )
+            if getattr(sensor_opts, "lens", None) is None:
+                sensor_opts.model = self.model
+
         # Auto-populate sensor_options fields from CameraOptions for any field
         # the user did not explicitly set when constructing sensor_options.
-        _defaults = {
+        _defaults: dict[str, object] = {
             "pos": list(self.cam_pos),
             "lookat": list(self.cam_lookat),
             "up": list(self.cam_up),
-            "fov": self.cam_fov,
             "res": self.cam_resolution,
         }
         for attr, val in _defaults.items():
             if hasattr(sensor_opts, attr) and attr not in sensor_opts.model_fields_set:
                 setattr(sensor_opts, attr, val)
+
+        # A calibrated FisheyeLens derives its field of view from its intrinsics; overwriting fov=None with
+        # cam_fov would conflict with the lens. Otherwise populate `fov` when unset — treating Genesis 1.5.1's
+        # `RasterizerCameraOptions` post-init default (60.0) as unset so `cam_fov` still reaches it.
+        if hasattr(sensor_opts, "fov") and not isinstance(getattr(sensor_opts, "lens", None), FisheyeLens):
+            fov_unset = (
+                sensor_opts.fov in (None, _rasterizer_default_fov)
+                if is_rasterizer_sensor
+                else "fov" not in sensor_opts.model_fields_set
+            )
+            if fov_unset:
+                sensor_opts.fov = self.cam_fov
 
         # Propagate near/far only when set (None keeps the sensor's own defaults). Unlike the
         # pose/fov defaults above, a clipping plane is part of the trained depth observation, so it
@@ -402,23 +491,22 @@ class Camera(ConfigurableMixin[CameraOptions]):
                 f"A one-sided cam_near/cam_far must still satisfy near < far."
             )
 
-        # Inject entity attachment if configured via CameraOptions
+        # The anchor is what the camera attaches to: the entity (its base link), or one of its links. None for a static
+        # camera.
+        anchor = None
         if self.attach_entity_name != "":
             entity = resolve_named_entity(
                 self._env.entities,
                 self.attach_entity_name,
                 hint="CameraOptions.attach_entity_name names it; set it to one of those.",
             )
-            sensor_opts.entity_idx = entity.idx
-            if self.attach_link_name:
-                link = entity.get_link(self.attach_link_name)
-                sensor_opts.link_idx_local = link.idx_local
+            anchor = entity.get_link(self.attach_link_name) if self.attach_link_name else entity._entity
             if hasattr(self, "attach_T"):
                 sensor_opts.offset_T = self.attach_T
         elif self.attach_link_name:
             raise ValueError("Should provide attach_entity_name if attach_link_name is provided.")
 
-        self._sensor = self._env.scene.add_sensor(sensor_opts)
+        self._sensor = self._env.scene.add_sensor(anchor, sensor_opts)
 
         # A following sensor is moved by Eden before each step's first read (_follow_sensor), through the sensor's
         # public update_camera_pose(), which the Nyx camera sensor has and Genesis' own camera sensors do not.
@@ -693,9 +781,8 @@ class Camera(ConfigurableMixin[CameraOptions]):
     @property
     def is_attached(self) -> bool:
         """Whether this camera is attached to an entity link."""
-        if self._uses_sensor_backend:
-            entity_idx = getattr(self._sensor_options, "entity_idx", None)
-            return entity_idx is not None and entity_idx != -1
+        if self._uses_sensor_backend and self._sensor is not None:
+            return self._sensor.entity is not None
         return bool(self.attach_entity_name)
 
     def start_recording(self, video_path: str | None = None, fps: float = 60.0):

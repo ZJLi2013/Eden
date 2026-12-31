@@ -126,7 +126,7 @@ class FreeBasePoseController(ActionTerm):
 
         self._raw_action = torch.zeros(self.num_envs, self.action_dim, device=self.device)
         self._prev_action = torch.zeros(self.num_envs, self.action_dim, device=self.device)
-        self._processed_action = torch.zeros(self.num_envs, self._n_dofs, device=self.device)
+        self._processed_action = torch.zeros(self.num_envs, self._n_dofs, dtype=gs.tc_float, device=self.device)
 
     def _per_axis(self, value: float | tuple[float, float, float], name: str) -> torch.Tensor:
         values = (value,) * 3 if isinstance(value, float | int) else tuple(value)
@@ -164,13 +164,17 @@ class FreeBasePoseController(ActionTerm):
         solver_pos = pos + transform_by_quat(self._offset_pos, quat)
         solver_quat = quat_mul(quat, self._offset_quat)
         # A free joint's DOF positions are its position and its intrinsic xyz Euler angles.
-        self._processed_action = torch.cat((solver_pos, quat_to_xyz(solver_quat, rpy=False)), dim=-1)
+        self._processed_action.copy_(torch.cat((solver_pos, quat_to_xyz(solver_quat, rpy=False)), dim=-1))
 
     def reset(self, envs_idx: slice | torch.Tensor | None = None) -> None:
         if envs_idx is None:
             envs_idx = slice(None)
         self._prev_action[envs_idx] = 0.0
         self._raw_action[envs_idx] = 0.0
+
+    @property
+    def needs_substep_apply(self) -> bool:
+        return type(self).apply_actions is not FreeBasePoseController.apply_actions
 
     def apply_actions(self) -> None:
         self.verify_command_shape(self._processed_action)

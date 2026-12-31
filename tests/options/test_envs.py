@@ -1,4 +1,4 @@
-"""``EnvOptions`` reaching the built rigid solver: the convergence tolerance and the contact-friction switches."""
+"""``EnvOptions`` reaching the built rigid solver: tolerance, collision detection, and contact-friction switches."""
 
 from __future__ import annotations
 
@@ -49,10 +49,29 @@ def test_the_default_friction_setup_is_a_pyramidal_convex_program(default_env):
     assert solver._contact_resolution == gs.contact_resolution.convex
 
 
+def test_the_default_collision_detection_delegates_to_genesis_mpr(default_env):
+    """``use_gjk_collision=None`` lets Genesis pick MPR for standard scenes and GJK for differentiable ones."""
+    assert EnvOptions(num_envs=1).use_gjk_collision is None
+    assert default_env.rigid_solver._options.use_gjk_collision is False
+
+
+def test_explicit_gjk_and_differentiable_collision_resolution():
+    assert _build(use_gjk_collision=True).rigid_solver._options.use_gjk_collision is True
+    assert _build(requires_grad=True).rigid_solver._options.use_gjk_collision is True
+    with pytest.raises(gs.GenesisException, match="use_gjk_collision"):
+        _build(requires_grad=True, use_gjk_collision=False)
+
+
 def test_explicit_options_reach_the_solver(tuned_env):
     solver = tuned_env.rigid_solver
     assert solver._options.tolerance == pytest.approx(1e-4)
     assert (solver._options.enable_torsional_friction, solver._options.enable_rolling_friction) == (True, True)
+
+
+def test_signorini_contact_resolution_alone_takes_the_elliptic_cone():
+    solver = _build(contact_resolution="signorini").rigid_solver
+    assert solver._options.friction_cone == gs.friction_cone.elliptic
+    assert solver._contact_resolution == gs.contact_resolution.signorini
 
 
 def test_the_elliptic_cone_resolves_contacts_by_signorini():
@@ -65,7 +84,7 @@ def test_the_elliptic_cone_resolves_contacts_by_signorini():
     "env_options, match",
     [
         # Bounding friction against the developed normal force needs a cone that can split.
-        (dict(contact_resolution="signorini"), "friction_cone"),
+        (dict(contact_resolution="signorini", friction_cone="pyramidal"), "friction_cone"),
         # The rolling rows sit after the spin row in the contact row layout.
         (dict(enable_rolling_friction=True), "enable_torsional_friction"),
     ],

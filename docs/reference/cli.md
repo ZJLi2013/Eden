@@ -18,11 +18,13 @@ Eden is installed.
 
 | Command | What it does |
 |---|---|
+| [`eden doctor`](#eden-doctor) | Read-only preflight check for Python/Eden/Genesis versions, renderer extras, GPU visibility and cached task assets |
 | [`eden list`](#eden-list) | List every registered task, or those carrying a tag, with its source, tags and task mods |
+| [`eden skills`](#eden-skills) | Discover and read the agent workflows included with this version of Eden |
 | [`eden terms`](#eden-terms) | List registered terms and the parameters they accept |
 | [`eden train`](#eden-train) | Train a registered task |
 | [`eden inference`](#eden-inference) | Roll out a trained checkpoint, or a published policy, in simulation |
-| [`eden export`](#eden-export) | Export a checkpoint's policy as ONNX / TorchScript plus `policy_spec.json` |
+| [`eden export`](#eden-export) | Export a checkpoint's policy as ONNX plus `policy_spec.json` |
 | [`eden deploy`](#eden-deploy) | Run a policy on hardware, or against a MuJoCo model (`--mujoco`) |
 | [`eden smoke`](#eden-smoke) | Build a task and step it a few times, as a sanity check |
 | [`eden preprocess`](#eden-preprocess) | Build a motion task's dataset cache ahead of training |
@@ -36,6 +38,7 @@ Eden is installed.
 | [`eden pico bridge`](#eden-pico-bridge) | PICO (XRoboToolkit) teleoperation bridge |
 | [`eden teleop sonic ...`](#eden-teleop-sonic-robot) | SONIC whole-body teleoperation (robot process and operator station) |
 | [`eden wuji ...`](#eden-wuji-scan) | Find and monitor Wuji Gloves |
+| [`eden g1 mode`](#eden-g1-mode) | Show or change a Unitree G1's onboard motion mode (develop mode for low-level control) |
 | [`eden view`](#eden-view) / [`arrange`](#eden-arrange) / [`snap`](#eden-snap) | Look at an entity, arrange a scene, take a snapshot |
 | [`eden audit`](#eden-audit) | Check an entity or an asset file for physics problems before using it in a task |
 | [`eden gif`](#eden-gif) | Convert an `.mp4` to a `.gif` |
@@ -79,11 +82,51 @@ config already decides it.
 
 ## Tasks
 
+### `eden skills`
+
+```bash
+eden skills list
+eden skills list --json
+eden skills show eden-rl-task
+```
+
+Run these commands in the environment where you installed `eden-world`. They read local files and
+do not run the workflows. No checkout or network connection is required.
+
+Agents such as Astra can read `skills` from the JSON object, select an entry by `name` and `description`,
+then run `eden skills show NAME` for instructions and applicable hardware precautions. Each entry also
+has an absolute `path` to its original Markdown. Resolve references beginning with `.agents/`, `docs/`
+or `examples/` against `root`. The `package` field points to the `eden/` directory itself. Treat installed
+files as read-only. Use a checkout to contribute changes to Eden.
+
+### `eden doctor`
+
+```bash
+eden doctor --cpu --json
+eden doctor --task reacher --renderer nyx --offline --json
+```
+
+Runs read-only preflight checks without initializing Genesis, building a scene, or downloading from the network.
+Detects source-vs-distribution `eden-world` version mismatches, Genesis API/pin mismatches, renderer extra mismatches
+(e.g. `nyx`, `madrona`), CUDA visibility, and uncached task assets (explicitly marking unknown transitive dependencies
+when an offline root file is missing). Exits 0 on pass, 1 when blocked, 2 on invalid input.
+
+| Flag | Meaning |
+|---|---|
+| `--task TASK` | Check cached assets for this registered task without building it. |
+| `--renderer {rasterizer,raytracer,batch,nyx}` | Validate optional packages and GPU requirements for this renderer. |
+| `--extra NAME` | Validate installed versions for this optional extra (repeatable). |
+| `--offline` | Treat uncached task assets as a hard blocker (never downloads). |
+| `--cpu` | Indicate a CPU-only run (do not fail when CUDA is unavailable, unless the renderer requires GPU). |
+| `--json` | Emit the structured `CommandResult` JSON envelope to stdout (alias for `--result-json -`). |
+| `--result-json [PATH]` | Emit the unified JSON result envelope to stdout (`-`) or `PATH`. |
+
 ### `eden list`
 
 ```bash
 eden list
 eden list --tag manipulation --tag dexterous
+eden list --json
 ```
 
 Prints every registered task with its source (`eden` for a built-in task, otherwise the distribution or module it
@@ -93,6 +136,8 @@ needs no network.
 | Flag | Meaning |
 |---|---|
 | `--tag TAG` | Show only the tasks that carry `TAG`. Repeat it to require several. The tags and their rules are in `eden list --help` and under [Tags](../guides/task-config.md#tags). |
+| `--json` | Emit the matching tasks as a JSON list instead of a formatted table. |
+| `--result-json [PATH]` | Emit the unified JSON result envelope (`schema_version`, `status`, `reason_code`, `data`, `next_actions`) to stdout (`-`) or `PATH`. |
 
 ### `eden terms`
 
@@ -193,9 +238,9 @@ environment. See [Exporting a policy](../guides/policy-export.md).
 
 | Flag | Meaning |
 |---|---|
-| `--format FORMAT` | Comma-separated formats from `onnx` and `jit`. Default: all of them. |
+| `--format FORMAT` | Comma-separated export format(s) from `onnx`. Default: `onnx`. |
 | `--out DIR` | The output directory. Default: `exported/<checkpoint name>/` beside the checkpoint. |
-| `--no_verify` | Skip checking each exported graph against the policy on the environment's observations. The ONNX check needs the `onnx` extra. |
+| `--no_verify` | Skip checking the exported ONNX graph against the policy on the environment's observations (`onnxruntime`). |
 
 ### `eden deploy`
 
@@ -303,6 +348,7 @@ so a wrong name in the config fails here in seconds rather than in a training ru
 | `--profile` | Time each term's `compute()` instead, and write `term_cost.json`. |
 | `--profile_warmup N` | Warm-up steps before measuring, with `--profile`. Default 10. |
 | `--profile_steps N` | Measured steps, with `--profile`. Default 50. |
+| `--result-json [PATH]` | Emit the unified JSON result envelope to stdout (`-`) or `PATH` (keeps logs on stderr). |
 
 ### `eden preprocess`
 
@@ -351,8 +397,9 @@ These read the `examples/` directory of a clone; a PyPI install has none. See [E
 | `--tier {project,policy,recipe}` | Only this tier. |
 | `--capability TAG` | Only examples with this capability: a full `namespace.leaf` tag (`sensor.lidar`) or a namespace (`sensor`). |
 | `--hardware {cpu,gpu,gpu-fp64,real-robot}` | Only examples with this hardware requirement. |
-| `--search QUERY` | A substring search over key, purpose and capabilities. |
+| `--search QUERY` | Substring search over key, purpose and capabilities; intersects with any supplied `--tier`, `--capability` and `--hardware` filters. |
 | `--json` | Print JSON records instead of a table. |
+| `--result-json [PATH]` | Emit the unified JSON result envelope to stdout (`-`) or `PATH`. |
 
 ### `eden examples smoke`
 
@@ -367,6 +414,7 @@ optional dependency, or a GPU the machine lacks.
 | Flag | Meaning |
 |---|---|
 | `--timeout SECONDS` | Per-example timeout. Default 900. |
+| `--result-json [PATH]` | Emit the unified JSON result envelope to stdout (`-`) or `PATH`. |
 
 ## Data
 
@@ -639,6 +687,29 @@ Shows a Wuji Glove's live hand pose and tactile sheet in the terminal, the first
 | `--seconds S` | Run for this long; 0 runs until Ctrl-C. |
 | `--exclusive` | Take the glove for this process alone. |
 
+### `eden g1 mode`
+
+Shows which onboard motion mode a Unitree G1 is running, or changes it and prints what the robot reports
+afterwards. A G1 boots with its own controller active (`ai`); low-level control, which is what `eden deploy`
+sends, needs it released. That released state is what the remote calls develop mode. `eden deploy` releases the
+mode itself at connect and refuses to start if the release does not take; this command does the same step by
+hand, and is the way to check it.
+
+```bash
+uv run eden g1 mode        # print the active mode, change nothing
+uv run eden g1 mode dev    # release it: no onboard controller, ready for eden deploy
+uv run eden g1 mode ai     # hand the motors back to the onboard controller
+```
+
+Releasing a mode makes the motors go limp at once, so the robot has to hang on a hoist or lie down. A change
+asks for a typed `yes` first, and refuses when there is no terminal to ask on.
+
+| Flag | Meaning |
+|---|---|
+| `--interface NAME` | The network interface the robot is on. Default: `GS_UNITREE_NETWORK_INTERFACE`, else the first wired interface that is up. |
+| `--timeout S` | Seconds to wait for each answer from the robot. Default 5. |
+| `--yes` | Change the mode without asking. |
+
 ## Viewing and utilities
 
 ### `eden view`
@@ -691,6 +762,7 @@ Renders one image of an entity.
 eden audit --task reacher                         # the task's robot, at the task's physics
 eden audit --task robosuite_lift --robot ur5e_2f85 --entity robot_gripper   # a variant's rig part, by scene name
 eden audit ur5e --cpu                             # an entity by registry key or class name, at EnvOptions()
+eden audit OliWuji --assembled --cpu              # a composite rig with all parts, welds, covers and gains
 eden audit path/to/arm.urdf --fixed-base          # a raw asset file; a URDF arm needs its base pinned
 eden audit path/to/mug.xml --task reacher --json mug_audit.json   # a new asset at a task's physics, as JSON
 ```
@@ -716,8 +788,10 @@ for a plain MJCF, and the report's first line says so.
 Otherwise the target names it: an existing file, or a path ending in a suffix the entity loader builds (`.urdf`,
 `.xml` for MJCF, `.usd`, `.usda`, `.usdc`, `.usdz`, `.obj`, `.stl`, `.ply`, `.glb`, `.gltf`), is loaded as a file and
 any other suffix is refused with that list; anything else is looked up like `eden view` does. A file's base is free
-unless it is an MJCF whose top-level body has no free joint. A composite rig named as a target is refused, naming
-its parts.
+unless it is an MJCF whose top-level body has no free joint. A composite rig named as a target is refused unless
+`--assembled` is passed, in which case `audit_composite` builds all parts and welds together and adds
+`assembly_welds`, `assembly_covers`, `assembly_hold`/`assembly_settle`, and post-build inventory (joints, limits, PD
+gains, covers, source SHA-256 hashes, MJCF contact excludes) under `assembly` with `mode: "assembled"`.
 
 **Which physics.** With `--task`, the task's `env_options` (timestep, substeps, integrator, solver), without its
 CUDA graph or gradients; otherwise `EnvOptions()` (`sim_dt=0.005`, one substep, the default integrator). The first
@@ -737,10 +811,13 @@ status 1 when any check fails.
 | `--fixed-base` | Pin a target's base, so `hold` runs. An MJCF whose file declares its own base cannot be changed. |
 | `--free-base` | Free a target's base, so `settle` runs. |
 | `--seconds S` | Simulated time for `settle` and `hold`. Default 2.0. A run shorter than the drop (0.1 s from 5 cm), a 0.5 s landing allowance and the 0.25 s graded window together, 0.85 s, is refused, since its graded window would contain the landing. |
+| `--assembled` | Audit a composite rig (e.g. `OliWuji`, `ur5e_2f85`) assembled with all its parts and welds. |
 | `--json PATH` | Also write the report as JSON. Its directory must exist. |
+| `--result-json [PATH]` | Emit the unified JSON result envelope to stdout (`-`) or `PATH` (keeps logs on stderr). |
 
-From Python, `audit_entity(options, env_options=..., thresholds=...)` in `eden.utils.asset_audit` returns the
-`AuditReport` (`render()`, `as_dict()`, `to_json(path)`); the thresholds are fields of `AuditThresholds`.
+From Python, `audit_entity(options, env_options=..., thresholds=...)` and `audit_composite(composite, ...)` in
+`eden.utils.asset_audit` return an `AuditReport` (`render()`, `as_dict()`, `to_json(path)`); the thresholds are fields
+of `AuditThresholds`.
 
 ### `eden gif`
 

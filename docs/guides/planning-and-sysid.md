@@ -1,92 +1,54 @@
 # Planning and system identification
 
-Three extensions sit beside the RL stack: motion planners that compute collision-free joint paths for an arm
-(cuRobo, OMPL), offline motion optimization that adapts a recorded clip to terrain (TCRS), and system
+Three extensions sit beside the RL stack: motion planning that computes collision-free, time-parametrized joint paths
+for an arm (`GenesisPlanner`), offline motion optimization that adapts a recorded clip to terrain (TCRS), and system
 identification that fits a robot's joint dynamics in simulation to measurements from the real robot. This page
 covers what each one does, how to call it, and its limits.
 
 ## Motion planning
 
-A motion planner takes a built env and the name of an entity, and returns joint-space waypoints that you feed to a
-joint-position action term. Both planners subclass [`MotionPlannerBase`](../api/extensions/motion-planning.md) (`eden/extensions/motion_planning/base.py`),
-register in `MOTION_PLANNER_REGISTRY`, and are configured through `PlannerOptions` (`entity_name`, default
-`"robot"`; backend fields arrive as extras).
-
-| | `CuroboPlanner` | `OMPLPlanner` |
-| --- | --- | --- |
-| Module | `eden.extensions.motion_planning.curobo` | `eden.extensions.motion_planning.ompl` |
-| Goal | end-effector pose (`ee_goal_pos`, `ee_goal_quat`, wxyz) | joint configuration (`qpos_goal`) |
-| Batched over envs | yes | no (one env per call, `envs_idx`) |
-| Collision world | meshes of the entities in `collision_entities_name` | the entity's own contacts in the live scene (`detect_collision`) |
-| Install | cuRobo (see [cuRobo's install guide](https://curobo.org/get_started/1_install_instructions.html)); no Eden extra | `pip install ompl` (OMPL 1.7 or 2.x; see [OMPL releases](https://github.com/ompl/ompl/releases)); not available on Windows; no Eden extra |
-| Recipe | `examples/recipes/planning/path_planning_curobo.py` | `examples/recipes/planning/path_planning_ompl.py` |
-
-Both raise an `ImportError` with the install pointer when their library is missing.
-
-### cuRobo
+`GenesisPlanner` (`eden.extensions.motion_planning.genesis`) wraps Genesis 1.7.0's batched, GPU-first rigid motion
+planner (`RigidEntity.plan_path`). It subclasses [`MotionPlannerBase`](../api/extensions/motion-planning.md),
+registers in `MOTION_PLANNER_REGISTRY`, is configured through `PlannerOptions`, and needs no extra dependencies.
 
 ```python
-# excerpt from examples/recipes/planning/path_planning_curobo.py
+# excerpt from examples/recipes/planning/path_planning_genesis.py
 import torch
-from curobo.util_file import get_robot_configs_path, join_path
 
-from eden.extensions.motion_planning.curobo import CuroboPlanner
+from eden.extensions.motion_planning.genesis import GenesisPlanner
 from eden.options.extensions.motion_planning import PlannerOptions
 
-planner = CuroboPlanner(
+planner = GenesisPlanner(
     env,
     PlannerOptions(
         entity_name="robot",
-        robot_config_file=join_path(get_robot_configs_path(), "franka.yml"),  # cuRobo's own Franka config
         ee_link_name="hand",
-        collision_entities_name=["table", "plate"],
+        safety_margin=0.01,
     ),
 )
-target_pos = env.entities["plate"].get_pos()
-target_pos[:, 2] += 0.2
-waypoints = planner.plan_motion(
-    ee_goal_pos=target_pos,
-    ee_goal_quat=torch.tensor([[0, 1, 0, 0]] * env.num_envs).to(env.device),
-)
-# waypoints: one (num_waypoints, n_dof) tensor per env
+target_pos = env.entities["plate"].get_pos().clone()
+target_pos[:, 2] += 0.20
+down_quat = torch.tensor([[0.0, 1.0, 0.0, 0.0]], device=env.device).repeat(env.num_envs, 1)
+
+path = planner.plan_motion(goal_pos=target_pos, goal_quat=down_quat)
+# path.qpos: (num_waypoints, num_envs, n_qs); path.is_valid: (num_envs,)
+for t in range(path.qpos.shape[0]):
+    env.step(path.qpos[t, :, :7])
 ```
 
-`CuroboPlanner` fields: `robot_config_file` (a cuRobo robot YAML; its `cspace` joints minus `lock_joints` are the
-planned DOFs), `ee_link_name`, `collision_entities_name` (default none) and `interpolation_dt` (default `0.05` s).
-
-- The collision world is built on the first `plan_motion` call. When the scene has changed since, call
-  `planner.update_world(carried_entities=[...], num_envs=..., envs_idx=...)` first; entities in
-  `carried_entities` (an object in the gripper) are left out of the obstacles.
-- The goal pose is in the world frame; the planner converts it into the robot's base frame.
-- Per env, a failed plan returns the start configuration as its single waypoint. Different envs return different
-  waypoint counts, so the recipe pads the shorter paths while stepping.
-
-### OMPL
-
-```python
-# excerpt from examples/recipes/planning/path_planning_ompl.py
-from eden.extensions.motion_planning.ompl import OMPLPlanner
-from eden.options.extensions.motion_planning import PlannerOptions
-
-# robot = env.entities["robot"]; target_pos (num_envs, 3) and target_quat (num_envs, 4, wxyz) are the hand's goal
-planner = OMPLPlanner(env, PlannerOptions(entity_name="robot"))
-qpos_goal = robot.inverse_kinematics(links_name="hand", poss=target_pos, quats=target_quat)[0]
-waypoints = planner.plan_motion(qpos_goal=qpos_goal, envs_idx=0)
-for waypoint in waypoints:            # each an (n_qs,) tensor
-    env.step(waypoint[:7].unsqueeze(0).repeat(env.num_envs, 1))
-```
-
-`plan_motion(qpos_goal, qpos_start=None, resolution=0.01, timeout=5.0, max_retry=1, smooth_path=True,
-num_waypoints=100, ignore_collision=False, planner="RRTConnect", envs_idx=0)`. `planner` is the name of any
-`ompl.geometric` planner class.
-
-- **The return shape differs from cuRobo's**: a list of waypoints for the one env, each an `(n_qs,)` tensor, not a
-  list per env. An infeasible problem returns an empty list (with a warning); one that does not converge within
-  `max_retry` attempts returns the approximate path, or an empty list.
-- Collision checking moves the entity: each sampled state is written with `set_qpos` and checked with
-  `detect_collision`. Contacts already present at the start configuration (a gripper welded to its flange, an
-  object resting in the hand) are ignored. The entity is put back at `qpos_start` when planning ends.
-- Start or goal outside the joint limits relaxes the limits to contain them, with a warning.
+- **Joint-space or Cartesian goals.** Pass either `qpos_goal` (`(n_qs,)` or `(B, n_qs)`) or `goal_pos` and/or
+  `goal_quat` (world frame, wxyz) with `goal_link_name` (defaults to `PlannerOptions.ee_link_name`).
+- **Batched and non-destructive.** Plans all environments in parallel (`envs_idx=None`, or a subset) on scratch
+  buffers, leaving the live scene state untouched.
+- **Continuous-time collision certification & retiming.** Returns a Genesis `PlannerPath` holding `qpos`, `dofs_vel`,
+  `dofs_acc` of shape `(num_waypoints, B, n_qs)`, per-env step spacing `dt`, and boolean certification mask `is_valid`.
+  When `num_waypoints=None` (default), waypoints are time-parametrized at the scene `dt` with zero boundary velocity;
+  failed environments hold their start configuration with `is_valid[i] == False`.
+- **Held / carried entities.** Entities squeezed between robot links are auto-detected and carried along when
+  `attach_held_entities=True` (default). To attach a specific non-articulated scene entity explicitly, pass
+  `with_entity_name="..."` (and `ee_link_name` if not set in `PlannerOptions`).
+- **Recipe:** `examples/recipes/planning/path_planning_genesis.py`. You can also call `robot.plan_path(...)` directly
+  on any Eden `RigidEntity`.
 
 ## Motion optimization (TCRS)
 

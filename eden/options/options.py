@@ -52,7 +52,7 @@ from eden.utils.params import ParamInfo, render_annotation, render_params
 T = TypeVar("T", bound=Options)
 
 
-def _field_specs(cls: type) -> list[ParamInfo]:
+def _field_specs(cls: type[Options]) -> list[ParamInfo]:
     """The declared fields of ``cls`` as :class:`ParamInfo`, for the same rendering ``eden terms``
     and the term-param errors use — so "unknown field" and "unknown term param" read alike.
 
@@ -73,7 +73,7 @@ def _is_cached_property(cls: type, key: str) -> bool:
     return isinstance(getattr(cls, key, None), cached_property)
 
 
-def unknown_fields_message(cls: type, fields: list[Any], *, context: str = "") -> str:
+def unknown_fields_message(cls: type[Options], fields: list[Any], *, context: str = "") -> str:
     """The one wording for "``fields`` are not fields of ``cls``" — names the valid fields and, for a
     typo, the closest one, which is the only thing that unsticks the author.
 
@@ -104,7 +104,7 @@ def unknown_fields_message(cls: type, fields: list[Any], *, context: str = "") -
     return f"{' '.join(sentences)} Valid fields: {render_params(_field_specs(cls))}."
 
 
-def _enrich_extra_forbidden(cls: type, exc: ValidationError) -> ValidationError | None:
+def _enrich_extra_forbidden(cls: type[Options], exc: ValidationError) -> ValidationError | None:
     """Rewrite an ``extra_forbidden`` rejection to list the class's valid fields.
 
     Pydantic already names the offending field but not the ones that would have worked, which
@@ -138,7 +138,7 @@ def _enrich_extra_forbidden(cls: type, exc: ValidationError) -> ValidationError 
     top = [e for e in errors if len(e["loc"]) == 1]
     fields = [str(e["loc"][0]) for e in top]
     # error_type stays "extra_forbidden"; only the human message changes.
-    told = PydanticCustomError("extra_forbidden", unknown_fields_message(cls, fields))
+    told = PydanticCustomError("extra_forbidden", "{msg}", {"msg": unknown_fields_message(cls, fields)})
     loc, given = (
         top[0]["loc"],
         top[0].get("input") if len(top) == 1 else {f: e.get("input") for f, e in zip(fields, top)},
@@ -150,9 +150,9 @@ def _enrich_extra_forbidden(cls: type, exc: ValidationError) -> ValidationError 
         elif len(e["loc"]) > 1:
             # Nested: reuse the message pydantic already rendered (the nested class's own enriched
             # text, or its native "Extra inputs are not permitted") — attributing it to cls here
-            # would name the wrong class. Safe as a template whatever the keys hold: a
-            # PydanticCustomError given no context leaves ``{...}`` in its message as written.
-            nested = PydanticCustomError("extra_forbidden", e["msg"])
+            # would name the wrong class. Passing it via ``{"msg": ...}`` keeps literal ``{...}``
+            # in the nested text unexpanded instead of re-formatting it as a template.
+            nested = PydanticCustomError("extra_forbidden", "{msg}", {"msg": e["msg"]})
             line_errors.append(InitErrorDetails(type=nested, loc=e["loc"], input=e.get("input")))
     return ValidationError.from_exception_data(cls.__name__, line_errors)
 
@@ -535,7 +535,7 @@ class ConfigurableOptions(Options):
 
         return lambda: tuple(_names())
 
-    def dict(self, include_extra: bool = False):
+    def dict(self, include_extra: bool = False):  # ty: ignore[incompatible-method-override]
         def clean_field(input_dict):
             return {
                 key: clean_field(value) if isinstance(value, dict) else value
@@ -674,4 +674,5 @@ class DynamicConfigurableOptions(ConfigurableOptions):
             What this holder calls a child (``"entity"``, ``"term"``); only used in error messages.
         """
         self._removable_child(name, noun=noun)
+        assert self.__pydantic_extra__ is not None
         del self.__pydantic_extra__[name]

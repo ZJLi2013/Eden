@@ -22,7 +22,7 @@ import math
 
 from eden import observations, terminations
 from eden.managers.terms.rewards.common import MetricReward
-from eden.options import ObservationGroupOptions
+from eden.options import CudaGraphOptions, ObservationGroupOptions
 from eden.options.entities import BoxOptions, PlaneOptions, SceneOptions
 from eden.options.managers.rewards import RewardGroupOptions
 from eden.options.robots.smpl_humanoid import PhcSmplHumanoid
@@ -167,6 +167,7 @@ class AssistMimicConfig(EdenRLConfig):
         enable_self_collision=True,
         enable_multi_contact=True,
         env_spacing=(5.0, 5.0),
+        cuda_graph_options=CudaGraphOptions(require_cuda=False),
     )
 
     scene_options: SceneOptions = SceneOptions(

@@ -43,8 +43,9 @@ The options side has one class per shape of asset:
   `--inexact` on later `uv sync` calls so it stays.
 - `RobotOptions` is an `EntityOptions` that is articulated and actuated by default; every robot preset
   subclasses it (see [Robots](robots.md)).
-- `PlaneOptions`, `BoxOptions`, `SphereOptions` and `CylinderOptions` are primitives (`PrimitiveOptions`). A
-  primitive has no joints, so any `default_dofs_*` field on one raises. `RodOptions` is a Mochi-only primitive.
+- `PlaneOptions`, `BoxOptions`, `SphereOptions`, `CylinderOptions`, `CapsuleOptions` and `EllipsoidOptions` are
+  primitives (`PrimitiveOptions`). A primitive has no joints, so any `default_dofs_*` field on one raises. `RodOptions`
+  is a Mochi-only primitive.
 - `TerrainOptions` builds a height field from generators (see [Terrains](scenes-and-terrains.md#terrains)).
 - `GroupedEntityOptions` builds one entity that holds a different variant per environment (see
   [Heterogeneous entities](#heterogeneous-entities-groupedentityoptions)).
@@ -345,35 +346,44 @@ call them for you (see [Actions](actions.md)).
     joint columns into this order for you, but on a floating base it puts six base columns in front of them
     (see below).
 
-Two index spaces address a DOF, and each fits one kind of use:
+Two index spaces address a DOF (plus a 6-column base prefix on floating-base Jacobians), and `DofSelection`
+bundles all three so callers rarely need raw indices at all:
 
 | Space | Comes from | Use it for |
 |---|---|---|
-| **column** (position in `dofs_name`) | `find_named_dofs(...).columns` | the columns of `default_dofs_*`, `soft_dofs_pos_limits`, `get_dofs_limit`, and every full-width `get_dofs_*()` read; `get_jacobian` after its base columns (below) |
-| **local** (Genesis' index within the entity) | `find_named_dofs(...).dofs_idx_local`, or `find_named_dofs_idx_local` for an uncontrolled joint | only the `dofs_idx_local=` argument of `get_dofs_*` / `set_dofs_*` / `control_dofs_*` |
+| **column** (position in `dofs_name`) | `find_named_dofs(...).columns` (GPU tensor) / `.column_indices` (host `tuple[int, ...]`) | the columns of `default_dofs_*`, `soft_dofs_pos_limits`, `get_dofs_limit()`, and every full-width `get_dofs_*()` read |
+| **Jacobian column** | `find_named_dofs(...).jacobian_columns` / `.jacobian_column_indices`, or pass `dofs=sel` to `get_jacobian()` | the columns of `get_jacobian()` (automatically shifted by `+6` on a floating base and `0` on an immobile base) |
+| **local** (Genesis' index within the entity) | `find_named_dofs(...).dofs_idx_local` / `.local_indices`, or `find_named_dofs_idx_local` for an uncontrolled joint | raw Genesis-level `dofs_idx_local=` calls (Eden's `get_dofs_*` / `set_dofs_*` / `control_dofs_*` / `inverse_kinematics` also accept the `DofSelection` directly) |
+
+For NumPy arrays and Python loops, use the host-side `tuple[int, ...]` fields (`column_indices`,
+`local_indices`, `jacobian_column_indices`) rather than `list(dofs.columns)`: iterating a 1-D CUDA tensor
+yields 0-D CUDA tensors that raise `TypeError` on NumPy indexing, whereas the host tuples are populated
+during resolution with zero device-to-host sync.
 
 `get_jacobian` is column space offset by the base. On an entity whose base can move, its first six columns are
 the free base joint's DOFs and the joints follow in `dofs_name` order, so joint column `c` is Jacobian column
 `c + 6`. An immobile base (`entity.has_immobile_base`: a fixed base, or a hand or gripper welded into a rig) has no
 base columns. Joints left out of `dofs_name` have no column at all. Indexing a floating-base Jacobian with
-`.columns` alone silently reads the wrong joints. `DifferentialIKController` adds the offset itself
-(`base_offset` in `eden/managers/terms/actions/task_space_actions.py`).
+`.columns` alone silently reads the wrong joints — prefer `robot.get_jacobian(ee_link, dofs=sel)` or
+`sel.jacobian_columns`.
 
 They agree only when the robot has a fixed base, controls every joint that has a DOF, and declares its joints in
 tree order. Otherwise a local index used as a column silently reads another joint's value. A floating base
 shifts every local index by six, so the last six also run past the final column; on CUDA that surfaces as an
 asynchronous device-side assert, far from the faulty line.
 
-Resolve names **once, in `build()`**, with `find_named_dofs`. Its `DofSelection` carries both spaces from the
-same resolution, so they cannot drift apart:
+Resolve names **once, in `build()`**, with `find_named_dofs`. Pass the resulting `DofSelection` directly to
+entity getters, setters, controllers, and `get_jacobian()`, and use `.columns` only when indexing raw property
+tensors:
 
 ```python
 def build(self):
     self._dofs = robot.find_named_dofs(self.dofs_name)  # None selects every controlled DOF
 
 def compute(self):
-    limits = robot.soft_dofs_pos_limits[:, self._dofs.columns]   # property tensor: columns
-    pos = robot.get_dofs_pos(dofs_idx_local=self._dofs.dofs_idx_local)  # Genesis call: local indices
+    limits = robot.soft_dofs_pos_limits[:, self._dofs.columns]  # property tensor: columns
+    pos = robot.get_dofs_pos(self._dofs)                        # DOF getter / setter / controller
+    J = robot.get_jacobian(ee_link, dofs=self._dofs)            # Jacobian: base offset handled
 ```
 
 A multi-DOF joint (a ball joint) contributes one entry per DOF, and `names` repeats it. A free base or a passive
@@ -796,8 +806,8 @@ The build-time knobs are fields of every entity options class (`BaseEntityOption
 |---|---|
 | `default_dofs_frictionloss` | per-DOF dry friction (stiction) torque |
 | `default_dofs_spring_ref` | the reference a passive spring pulls toward |
-| `default_equalities_sol_params` | `(timeconst, dampratio, dmin, dmax, width, mid, power)` for all of the entity's equality constraints (loop closures, joint couplings) |
-| `default_geoms_sol_params` | the same seven numbers for the collision geoms of links matching each pattern |
+| `default_equalities_sol_params` | `(timeconst, dampratio, dmin, dmax, width, mid, power)` — or the 2-tuple shorthand `(timeconst, dampratio)` using MuJoCo/Genesis's default impedance `(0.9, 0.95, 0.001, 0.5, 2.0)` — for all of the entity's equality constraints (loop closures, joint couplings) |
+| `default_geoms_sol_params` | the same 7-tuple or 2-tuple shorthand for the collision geoms of links matching each pattern (exact name, glob such as `"*"`, or regex such as `".*"`) |
 
 `en.robots.Robotiq2f85` ships defaults tuned against MuJoCo: drive cap 2.4 N·m per driver (tendon `forcerange`
 5 × wrap coef 0.485), loop closures and pads at `timeconst` 0.002 with `dmax` 0.999, spring reference 2.62 rad,
@@ -985,8 +995,9 @@ vertex-based solid, shell or rod. Solver settings (`MochiOptions`, precision, pe
     `SceneOptions` rejects a mix at validation, because the solver refuses to run beside another one. Run with
     `en.init(precision="64")` unless every `penalty_coefficient` is lowered from the 1e9 Pa/m default (which
     ill-conditions the Newton system in fp32). `requires_grad` is refused. On a `MochiRigidEntity`,
-    `default_dofs_frictionloss`, `default_dofs_force_limits`, the constraint-solver parameters and support
-    surfaces are rejected at validation (the solver reads none of them), `set_mass` raises (set the material's
+    `default_dofs_force_limits`, the constraint-solver parameters and support
+    surfaces are rejected at validation (the solver reads none of them; `default_dofs_frictionloss` is supported on
+    revolute, prismatic, and spherical joints as elasto-plastic dry joint friction), `set_mass` raises (set the material's
     `rho`), and per-env DOF info is `MochiOptions.batch_dofs_info`, not the `EnvOptions` field of the same name.
     `MochiSoftEntity.set_quat` raises: bake the orientation into `default_root_quat`. `set_pos` / `set_quat` whose
     move carries a fixed link with collision geoms (the entity's own or an attached entity's) place every geom of the
@@ -1023,7 +1034,10 @@ A **rod** (`RodOptions`) is the one morph unique to this solver: the centerline 
 legacy ASCII `.vtk`, which only a `MochiElasticMaterialOptions` entity may do. A tetgen box meshes into a handful
 of tetrahedra, too few to deform, so `eden.utils.procedural_meshes` writes regular meshes to the cache:
 `box_tet_lattice_file(size, cells)` (a 5-tet-per-cell lattice) and `grid_sheet_file(size, cells)` (a flat sheet
-for a shell).
+for a shell). Set `reorder_for_locality=True` on `MochiElasticMaterialOptions` or `MochiShellMaterialOptions` to apply
+Reverse Cuthill-McKee node/element reordering at creation time for better memory locality, and
+`boundary_subsampling_density` / `boundary_subsampling_strategy` on any non-rod Mochi material for area-preserving
+contact sample subsampling.
 
 **Pinning and driving vertices.** `set_vertices_fixed` / `set_vertices_target` take one vertex set for every env,
 `(n,)`, or one per env: an `(n_envs, n)` tensor padded with `-1`, which stays on the device. This is how a
@@ -1065,18 +1079,47 @@ raises. `set_contact_skin` (same placement arguments as `set_visual_mesh`) moves
 detailed triangle surface; the solver embeds the skin only at build, so it and `set_rest_positions` each raise
 after the other. Place a skinned body through `default_root_pos` / `default_root_quat` instead.
 
+**Articulated LBS skins, nested soft actors, and blended outer skins.** Rather than tying a compliant pad to a robot
+link through penalty springs (`attach_to_link`), you can solve a tetrahedral `MochiSoftEntity` directly in an
+articulated `MochiRigidEntity`'s skinned coordinate frame from a pre-build hook:
+
+- `hand.attach_nested_soft_actor(pad, constrained_verts, link=...)` (or `pad.attach_nested(hand, constrained_verts,
+  bone_links=..., bone_weights=...)`): fixes `constrained_verts` in the link/LBS frame (`u = 0`) and couples the pad's
+  contact, posed inertia, posed gravity, and (for multi-link pads or `stress_mode="posed"`) elastic stress directly
+  into the articulated joint DOFs. `stress_mode="auto"` (the default) uses unposed stress when every bound link shares
+  one fixed/welded group and posed stress when the pad spans a movable joint. By default
+  (`disable_parent_link_contact=True`), contact is disabled between the pad and the links skinning its constrained
+  nodes, their weld group, and immediate joint neighbors. Nested pads can sample other solids’ deformable
+  distance fields. The resulting forces act on the pad, its parent joints and the other solid.
+  Vertex positions and velocities are read and set in world coordinates. The solver converts them at the
+  current parent pose, including the parent’s motion for velocities. Pinned targets follow the parent after
+  conversion. A singular blend cannot be inverted, so change the pose or bone weights before setting values.
+  `pad.get_unposed_vertex_positions()` returns unposed coordinates `x_0 + u`.
+- `hand.attach_skinned_mesh(verts, faces, link=... | bone_links=..., bone_weights=...)`: attaches a Linear Blend
+  Skinned collision and render surface to an articulated `MochiRigidEntity` (`get_skinned_vertices_position(skin_idx)`
+  reads its world vertices). Pass `uvs` (shape `(V, 2)`, top-left image V convention) for textured surfaces and
+  `visible=False` to pair a coarse collision skin with a higher-resolution visual-only skin (`enable_collision=False`,
+  whose LBS vertices update lazily on render or readback; at least one of `enable_collision` or `visible` must be True).
+  Passing `blend_soft_entities`, `blend_soft_verts`, and `blend_weights` (`alpha in [0, 1]`)
+  turns it into a continuous blended outer skin (`x = T(q)(x_0 + alpha u)`) over one or more nested soft pads,
+  propagating outer glove contact into both pad DOFs and joint DOFs (see `examples/recipes/mochi/wuji_hand_soft_glove.py`).
+
 **Contact.** Mochi contact is sample points of one body against the other's distance field, and four
 consequences shape a manipulation scene:
 
 - **The activation band is the collider's.** A shell or a rod touches through its mid-surface or centreline, so a
   plane lets it lie on that surface; give the plane `penalty_threshold=radius` and a cable lies on top. The same
   band stops a robot's fingertips that far up; jaws feel a thin body's thickness only through their own band
-  (`MochiRigidMaterialOptions.penalty_threshold` on the robot). `set_contact_enabled(other, False)` switches a
-  pair off.
+  (`MochiRigidMaterialOptions.penalty_threshold` on the robot). `set_contact_enabled(other, False)` switches an entity
+  pair off, and `set_link_contact_enabled(link_a, link_b, enabled)` overrides individual link pairs on an articulated
+  `MochiRigidEntity` (whose non-adjacent self-contact is enabled by default via `self_contact=True`).
 - **Every collision triangle is three samples**, so a finely tessellated primitive is expensive
   (`eden.tasks.mochi.common.yam_mochi_file` drops the YAM's fingertip spheres for this reason).
-- **Friction below `friction_falloff_vel` grows with the slip** (0.01 m/s by default), so a part under a steady
-  load (a bent cable, a sponge in the jaws) creeps. Lower it, for example to `1e-4`, to hold it.
+- **Friction below `friction_falloff_vel` grows with the slip** (0.01 m/s by default), so under velocity-regularized
+  friction a part under a steady load (a bent cable, a sponge in the jaws) creeps unless `friction_falloff_vel` is
+  lowered (e.g. `1e-4`). Set `prefer_elasto_plastic_friction=True` (with `presliding_displacement`, default `1e-4` m)
+  on rigid or soft bodies contacting rigid/articulated colliders for stateful stick-slip anchors that hold static
+  equilibrium with zero drift.
 - **Friction combines by the geometric mean** of the two bodies' coefficients, unlike the rigid solver's `max`.
 
 Worked scripts for every feature above are in `examples/recipes/mochi/`; the Mochi tasks are on

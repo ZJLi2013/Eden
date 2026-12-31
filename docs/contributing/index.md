@@ -45,9 +45,14 @@ uv run pre-commit run --files <changed files>          # lint and format what yo
 
 ## Lint and format
 
-`.pre-commit-config.yaml` runs four hooks: `ruff-check` and `ruff-format` (ruff 0.14.11), `yamlfmt` for YAML files
-and `toml-sort-fix` for TOML files. CI runs the same hooks on every file (`uvx pre-commit run --all-files`), so a
-pull request that skips them fails the lint job.
+`.pre-commit-config.yaml` runs five hooks: `ruff-check` and `ruff-format` (ruff 0.14.11), `ty` (ty 1.5.0) for static
+type checking, `yamlfmt` for YAML files and `toml-sort-fix` for TOML files. CI runs the same hooks on every file
+(`uvx pre-commit run --all-files`), so a pull request that skips them fails the lint job.
+
+Type checking (`uv run ty check`) is configured in `[tool.ty]` of `pyproject.toml` in two tiers: high-signal rules
+(unresolved references, invalid calls/defaults/generics, incompatible attribute overrides) run across all of `eden/`,
+while strict type checking runs on clean packages listed under `[[tool.ty.overrides]]` (starting with `eden/options/**`
+and `eden/tasks/supermimic/**`).
 
 Ruff is configured in `pyproject.toml`:
 
@@ -75,7 +80,7 @@ Some checked-in files are generated, and a test fails when one drifts from the c
 re-parameterize a term, regenerate the term catalog:
 
 ```bash
-uv run python -m eden.managers.catalog          # rewrites docs/api/terms/catalog.md and eden/resources/term_catalog.md
+uv run python -m eden.managers.catalog          # rewrites docs/api/terms/catalog.md and .agents/term_catalog.md
 uv run python -m eden.managers.catalog --check  # exits 1 if either page is stale
 ```
 

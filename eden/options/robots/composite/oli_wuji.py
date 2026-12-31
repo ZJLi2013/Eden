@@ -49,7 +49,7 @@ class OliWuji(HumanoidOptions):
     The rig exposes what a controller needs as shortcut properties over the sub-options, so
     the DOF lists and fingertip links cannot drift from the robot definitions::
 
-        JointPositionAction.configure(entity_name=rig.robot_name, dofs_name=rig.robot_dofs)
+        ImplicitPDController.configure(entity_name=rig.robot_name, dofs_name=rig.robot_dofs)
         DifferentialIKController.configure(entity_name=rig.robot_name, ee_link_name=rig.right_ee_link)
     """
 

@@ -8,8 +8,7 @@ optional_deps: []
 run: uv run python examples/recipes/mochi/rope_arm.py -v
 ---
 
-Eden port of the Genesis fork's ``examples/mochi/rope_arm.py``, the ``rope_arm`` acceptance scene of the
-fork's ``tests/mochi/benchmark`` run as a standalone demo: the hand descends onto the rope under PD joint
+Eden port of the ``rope_arm`` deformable manipulation demo: the hand descends onto the rope under PD joint
 control while the fingertips press with 1 N each, pinning it against the ground. The discrete elastic rod
 (stretching, bending, twisting), the articulated arm and the penalty contact enter one implicit Newton solve
 at mochi's default budget of four iterations per step; the rope collides with the ground and the fingertips

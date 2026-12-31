@@ -488,7 +488,9 @@ def find_entity_options(name: str) -> type[BaseEntityOptions]:
         close = difflib.get_close_matches(name, list(index), n=5)
         hint = f" Did you mean: {', '.join(close)}?" if close else ""
         raise ValueError(f"No entity options found for {name}.{hint}")
-    return _resolve(target)
+    resolved = _resolve(target)
+    assert issubclass(resolved, BaseEntityOptions)
+    return resolved
 
 
 def composite_robots_by_name() -> dict[str, type]:

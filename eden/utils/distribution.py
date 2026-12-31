@@ -17,12 +17,85 @@ can read :func:`get_eden_version` without loading torch.
 """
 
 import json
+import tomllib
 from importlib import metadata
 from pathlib import Path
 from urllib.parse import urlparse
 from urllib.request import url2pathname
 
 DISTRIBUTION_NAME = "eden-world"
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def get_eden_source_version() -> str | None:
+    """The ``[project].version`` declared in this checkout's ``pyproject.toml``, or ``None`` outside one.
+
+    Distinct from :func:`get_eden_version` (which reads installed dist-info metadata): in a
+    source-overlay setup (e.g. a newer checkout on ``PYTHONPATH`` over an older installed wheel),
+    the two disagree and :mod:`eden.utils.doctor` surfaces that mismatch explicitly.
+    """
+    pyproject = _REPO_ROOT / "pyproject.toml"
+    if not pyproject.is_file():
+        return None
+    try:
+        data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return None
+    project = data.get("project", {})
+    if project.get("name") != DISTRIBUTION_NAME:
+        return None
+    version = project.get("version")
+    return str(version) if version else None
+
+
+def get_extra_requirements(extra: str) -> list[str]:
+    """Requirement strings declared for optional extra ``extra`` in ``pyproject.toml`` or installed metadata."""
+    pyproject = _REPO_ROOT / "pyproject.toml"
+    if pyproject.is_file():
+        try:
+            data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+            extras = data.get("project", {}).get("optional-dependencies", {})
+            if extra in extras:
+                return list(extras[extra])
+        except (OSError, tomllib.TOMLDecodeError):
+            pass
+    try:
+        reqs = metadata.requires(DISTRIBUTION_NAME) or []
+    except metadata.PackageNotFoundError:
+        return []
+    marker_token = f'extra == "{extra}"'
+    alt_token = f"extra == '{extra}'"
+    return [r for r in reqs if marker_token in r or alt_token in r]
+
+
+def get_core_requirement(package_name: str) -> str | None:
+    """Declared core dependency specifier string for ``package_name``, or ``None`` if not declared."""
+    target = package_name.lower().replace("_", "-")
+    pyproject = _REPO_ROOT / "pyproject.toml"
+    if pyproject.is_file():
+        try:
+            data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+            for entry in data.get("project", {}).get("dependencies", []):
+                name = entry.split(";", 1)[0].split("[", 1)[0].strip()
+                for sep in ("==", ">=", "<=", "~=", "!=", ">", "<", "@", " "):
+                    name = name.split(sep, 1)[0]
+                if name.lower().replace("_", "-") == target:
+                    return entry
+        except (OSError, tomllib.TOMLDecodeError):
+            pass
+    try:
+        reqs = metadata.requires(DISTRIBUTION_NAME) or []
+    except metadata.PackageNotFoundError:
+        return None
+    for entry in reqs:
+        if "extra ==" in entry:
+            continue
+        name = entry.split(";", 1)[0].split("[", 1)[0].strip()
+        for sep in ("==", ">=", "<=", "~=", "!=", ">", "<", "@", " "):
+            name = name.split(sep, 1)[0]
+        if name.lower().replace("_", "-") == target:
+            return entry
+    return None
 
 
 def get_eden_version() -> str:

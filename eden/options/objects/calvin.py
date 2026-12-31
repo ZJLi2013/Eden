@@ -23,8 +23,8 @@ CALVIN_SANITIZED_CACHE_VERSION = "v1"
 class CalvinObjectOptions(EntityOptions):
     """Base options for original CALVIN play-table assets."""
 
-    registry: str | None = CALVIN_HF_REGISTRY
-    dataset: str | None = CALVIN_HF_DATASET
+    registry: str = CALVIN_HF_REGISTRY
+    dataset: str = CALVIN_HF_DATASET
     assets_subdir: ClassVar[str] = "calvin"
     scale: float = CALVIN_GLOBAL_SCALING
     metadata: ClassVar[MetadataOptions] = MetadataOptions(benchmark="calvin", asset_source="calvin_env")

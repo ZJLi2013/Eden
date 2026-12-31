@@ -108,16 +108,17 @@ class BinaryJointController(ActionTerm):
             close_mask = actions
         else:
             close_mask = (actions * self.scale) > 0
-        self._processed_action = (
-            self._open_action.repeat(self.num_envs, 1) * (~close_mask)
-            + self._close_action.repeat(self.num_envs, 1) * close_mask
-        )
+        torch.where(close_mask, self._close_action, self._open_action, out=self._processed_action)
 
     def reset(self, envs_idx: torch.Tensor | None = None) -> None:
         if envs_idx is None:
             envs_idx = slice(None)
         self._prev_action[envs_idx] = 0.0
         self._raw_action[envs_idx] = 0.0
+
+    @property
+    def needs_substep_apply(self) -> bool:
+        return type(self).apply_actions is not BinaryJointController.apply_actions
 
     def apply_actions(self) -> None:
         self.entity.control_dofs_pos(self._processed_action, dofs_idx_local=self.genesis_dofs_idx)

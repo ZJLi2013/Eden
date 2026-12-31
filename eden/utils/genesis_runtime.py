@@ -17,7 +17,7 @@ the full training-loop machinery. Callers include:
 from __future__ import annotations
 
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Iterator
+from typing import TYPE_CHECKING, Generator
 
 if TYPE_CHECKING:
     from eden.entities.rigid import RigidEntity
@@ -47,7 +47,7 @@ def transient_robot_env(
     *,
     num_envs: int = 1,
     sim_dt: float = 0.005,
-) -> "Iterator[tuple[EnvBase, RigidEntity]]":
+) -> "Generator[tuple[EnvBase, RigidEntity], None, None]":
     """Yield ``(env, robot)`` for a single-shot kinematics scene.
 
     Destroys the env on exit. Use for preprocessing code that needs FK /
@@ -76,6 +76,7 @@ def transient_robot_env(
     # Genesis machinery — this helper should be cheap to ``from … import``
     # without paying the cost when the consumer doesn't actually need a
     # scene.
+    from eden.entities.rigid import RigidEntity
     from eden.envs.base import EnvBase
     from eden.options import EnvOptions, SceneOptions
 
@@ -85,6 +86,8 @@ def transient_robot_env(
     )
     env.build()
     try:
-        yield env, env.entities["robot"]
+        robot = env.entities["robot"]
+        assert isinstance(robot, RigidEntity)
+        yield env, robot
     finally:
         env.destroy()

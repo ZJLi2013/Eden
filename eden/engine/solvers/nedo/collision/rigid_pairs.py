@@ -38,7 +38,7 @@ Export (:meth:`NedoRigidPairs.export`, ``export_body_body_contact_force``, ``PR/
 the wrench on body ``a`` of record ``r`` (force, then torque about its centre of mass, the world origin for a static
 shape), every other row zero.
 
-Layouts. Poses are Newton transforms, 7 float32 ``(px, py, pz, qx, qy, qz, qw)``: ``body_q`` and ``body_q_prev``
+Layouts. Poses are 7 float32 values ``(px, py, pz, qw, qx, qy, qz)`` in Eden order. ``body_q`` and ``body_q_prev`` are
 ``(BODIES, B)``, the shape transforms in their body's frame ``(SHAPES,)``. A shape on body -1 is static and its
 transform is its world pose. Shape types are Newton's ``GeoType`` codes (:data:`NEWTON_PLANE` and the others).
 """
@@ -48,31 +48,35 @@ import dataclasses
 import genesis as gs
 import numpy as np
 import quadrants as qd
+from genesis.engine.solvers.rigid.collider.utils import func_closest_points_on_segments, func_det3
 from genesis.utils.data import ENVS, Config, Data, DataKind, Size, field
 
-# The Warp-order vector math lives with the box-box query; colliders.py and solver.py import it from here.
-from eden.engine.solvers.nedo.collision.box_box import (  # noqa: F401
+from eden.engine.solvers.nedo.collision.box_box import (
     func_box_box_contacts,
+    func_mat_t_vec,
+    func_mat_vec,
+    func_rot_columns,
+    func_row3,
+)
+from eden.engine.solvers.nedo.data import BODIES
+from eden.engine.solvers.nedo.forces import func_projected_isotropic_friction
+from eden.engine.solvers.nedo.rigid.geom import (  # noqa: F401
     func_cross,
     func_dot,
     func_identity_tf,
     func_length,
-    func_mat_t_vec,
-    func_mat_vec,
     func_normalize,
     func_quat_mul,
     func_quat_rotate,
     func_quat_rotate_inv,
-    func_rot_columns,
-    func_row3,
     func_tf_multiply,
     func_tf_point,
     func_tf_point_inv,
     func_tf_pos,
+    func_tf_pose,
     func_tf_quat,
 )
-from eden.engine.solvers.nedo.data import BODIES
-from eden.engine.solvers.nedo.forces import func_projected_isotropic_friction
+from eden.utils.geom import inv_transform_pos_quat_by_trans_quat
 
 #: Newton's ``GeoType`` codes of the shapes NeDO bodies collide with (``NW/geometry/types.py``).
 NEWTON_PLANE = 1
@@ -320,54 +324,45 @@ def func_collide_sphere_sphere(pos1, radius1, pos2, radius2):
 
 @qd.func
 def func_collide_capsule_capsule(pos1, axis1_unit, radius1, half1, pos2, axis2_unit, radius2, half2):
-    """``collide_capsule_capsule``: one contact for skew axes, two (the ends of capsule 1) for parallel ones.
+    """``collide_capsule_capsule``: one contact for skew axes, up to two at the ends of a parallel overlap.
 
     Returns the two distances (``MAXVAL`` for no contact), the two midpoints and the normal from capsule 1 to 2.
     """
-    dist0 = qd.f32(1.0e10)
     dist1 = qd.f32(1.0e10)
-    pos0 = qd.Vector([0.0, 0.0, 0.0], dt=qd.f32)
-    pos1_out = qd.Vector([0.0, 0.0, 0.0], dt=qd.f32)
-    normal = qd.Vector([0.0, 0.0, 0.0], dt=qd.f32)
-    axis1 = axis1_unit * half1
-    axis2 = axis2_unit * half2
-    dif = pos1 - pos2
-    ma = func_dot(axis1, axis1)
-    mb = -func_dot(axis1, axis2)
-    mc = func_dot(axis2, axis2)
-    u = -func_dot(axis1, dif)
-    v = func_dot(axis2, dif)
-    det = ma * mc - mb * mb
-    # Newton's MINVAL
-    if qd.abs(det) >= qd.f32(1.0e-15):
-        inv_det = qd.f32(1.0) / det
-        x1 = (mc * u - mb * v) * inv_det
-        x2 = (ma * v - mb * u) * inv_det
-        if x1 > qd.f32(1.0):
-            x1 = qd.f32(1.0)
-            x2 = (v - mb) / mc
-        elif x1 < qd.f32(-1.0):
-            x1 = qd.f32(-1.0)
-            x2 = (v + mb) / mc
-        if x2 > qd.f32(1.0):
-            x2 = qd.f32(1.0)
-            x1 = qd.math.clamp((u - mb) / ma, qd.f32(-1.0), qd.f32(1.0))
-        elif x2 < qd.f32(-1.0):
-            x2 = qd.f32(-1.0)
-            x1 = qd.math.clamp((u + mb) / ma, qd.f32(-1.0), qd.f32(1.0))
-        vec1 = pos1 + axis1 * x1
-        vec2 = pos2 + axis2 * x2
-        dist0, pos0, normal = func_collide_sphere_sphere(vec1, radius1, vec2, radius2)
+    pos1_out = qd.Vector.zero(qd.f32, 3)
+    normal1 = qd.Vector.zero(qd.f32, 3)
+    cross = func_cross(axis1_unit, axis2_unit)
+    sin_sq = func_dot(cross, cross)
+    vec1, vec2 = pos1, pos2
+    delta = pos2 - pos1
+    if half1 == 0.0 or half2 == 0.0:
+        # Use Genesis' segment query for a capsule reduced to a sphere.
+        a = axis1_unit * half1
+        b = axis2_unit * half2
+        p, q = func_closest_points_on_segments(pos1 - a, pos1 + a, pos2 - b, pos2 + b, qd.f32(1.0e-6))
+        vec1, vec2 = qd.cast(p, qd.f32), qd.cast(q, qd.f32)
+    elif sin_sq > qd.f32(1.0e-12):
+        # A shallow crossing can have separated endpoints. The squared cross product
+        # avoids cancellation in the Gram determinant. Clamp in distances along unit axes.
+        s = qd.math.clamp(func_det3(cross, delta, axis2_unit) / sin_sq, -half1, half1)
+        t = qd.math.clamp(func_dot(axis1_unit * s - delta, axis2_unit), -half2, half2)
+        s = qd.math.clamp(func_dot(delta + axis2_unit * t, axis1_unit), -half1, half1)
+        vec1 = pos1 + axis1_unit * s
+        vec2 = pos2 + axis2_unit * t
     else:
-        vec1 = pos1 + axis1
-        x2 = qd.math.clamp((v - mb) / mc, qd.f32(-1.0), qd.f32(1.0))
-        vec2 = pos2 + axis2 * x2
-        dist0, pos0, normal = func_collide_sphere_sphere(vec1, radius1, vec2, radius2)
-        vec1 = pos1 - axis1
-        x2 = qd.math.clamp((v + mb) / mc, qd.f32(-1.0), qd.f32(1.0))
-        vec2 = pos2 + axis2 * x2
-        dist1, pos1_out, _normal = func_collide_sphere_sphere(vec1, radius1, vec2, radius2)
-    return dist0, dist1, pos0, pos1_out, normal
+        # NeDO keeps both ends of a parallel overlap, in descending axis-1 order.
+        center = func_dot(delta, axis1_unit)
+        hi = qd.math.clamp(center + half2, -half1, half1)
+        lo = qd.math.clamp(center - half2, -half1, half1)
+        vec1 = pos1 + axis1_unit * hi
+        t = qd.math.clamp(func_dot(axis1_unit * hi - delta, axis2_unit), -half2, half2)
+        vec2 = pos2 + axis2_unit * t
+        low_point = pos1 + axis1_unit * lo
+        if hi - lo > qd.f32(1.0e-6) * half1 and func_dot(vec1 - low_point, vec1 - low_point) > 0.0:
+            t = qd.math.clamp(func_dot(axis1_unit * lo - delta, axis2_unit), -half2, half2)
+            dist1, pos1_out, normal1 = func_collide_sphere_sphere(low_point, radius1, pos2 + axis2_unit * t, radius2)
+    dist0, pos0, normal0 = func_collide_sphere_sphere(vec1, radius1, vec2, radius2)
+    return dist0, dist1, pos0, pos1_out, normal0, normal1
 
 
 @qd.func
@@ -515,10 +510,10 @@ def func_skeleton_points(center, distance, n, radius_a, radius_b):
 @qd.func
 def func_passes_gap(center, distance, n, radius_a, radius_b, total_separation, gap_sum):
     """``_contact_passes_gap_check_precomputed``: the separation of the skeleton points along ``n`` minus the radii
-    and margins is at most the summed gaps.
+    and margins is at most the summed gaps. Rejects a degenerate zero normal.
     """
     point_a, point_b = func_skeleton_points(center, distance, n, radius_a, radius_b)
-    return func_dot(point_b - point_a, n) - total_separation <= gap_sum
+    return func_dot(n, n) > qd.f32(0.0) and func_dot(point_b - point_a, n) - total_separation <= gap_sum
 
 
 @qd.func
@@ -599,7 +594,7 @@ def func_shape_world(
         if collider >= 0:
             p = collider_pos[collider, i_b]
             q = collider_quat[collider, i_b]
-            X_geom = qd.Vector([p[0], p[1], p[2], q[1], q[2], q[3], q[0]], dt=qd.f32)
+            X_geom = func_tf_pose(p, q)
             X_ws = func_tf_multiply(X_geom, shape_collider_offset[s])
     return X_ws, X_wb, has_body
 
@@ -681,6 +676,7 @@ def func_detect_analytic_pair(
     cpos2 = qd.Vector([0.0, 0.0, 0.0], dt=qd.f32)
     cpos3 = qd.Vector([0.0, 0.0, 0.0], dt=qd.f32)
     normal = qd.Vector([0.0, 0.0, 0.0], dt=qd.f32)
+    normal1 = qd.Vector([0.0, 0.0, 0.0], dt=qd.f32)
     if kind == sizes.plane_sphere:
         plane_normal = func_quat_rotate(quat_a, z_axis)
         dist0, cpos0 = func_collide_plane_sphere(plane_normal, pos_a, pos_b, scale_b[0])
@@ -696,13 +692,16 @@ def func_detect_analytic_pair(
         plane_normal = func_quat_rotate(quat_a, z_axis)
         capsule_axis = func_quat_rotate(quat_b, z_axis)
         segment = capsule_axis * scale_b[1]
-        dist0, cpos0 = func_collide_plane_sphere(plane_normal, pos_a, pos_b + segment, scale_b[0])
-        dist1, cpos1 = func_collide_plane_sphere(plane_normal, pos_a, pos_b - segment, scale_b[0])
+        end0, end1 = pos_b + segment, pos_b - segment
+        dist0, cpos0 = func_collide_plane_sphere(plane_normal, pos_a, end0, scale_b[0])
+        # A zero-length segment, or one lost to float32 rounding in world space, is a single sphere.
+        if func_dot(end0 - end1, end0 - end1) > 0.0:
+            dist1, cpos1 = func_collide_plane_sphere(plane_normal, pos_a, end1, scale_b[0])
         normal = plane_normal
     elif kind == sizes.capsule_capsule:
         axis_a = func_quat_rotate(quat_a, z_axis)
         axis_b = func_quat_rotate(quat_b, z_axis)
-        dist0, dist1, cpos0, cpos1, normal = func_collide_capsule_capsule(
+        dist0, dist1, cpos0, cpos1, normal, normal1 = func_collide_capsule_capsule(
             pos_a, axis_a, scale_a[0], scale_a[1], pos_b, axis_b, scale_b[0], scale_b[1]
         )
     elif kind == sizes.sphere_box:
@@ -711,14 +710,20 @@ def func_detect_analytic_pair(
 
     total_separation = radius_a + radius_b + margin_a + margin_b
     n_unit = func_normalize(normal)
+    n1_unit = func_normalize(normal1)
     n_slots = table.slot_start[i_pair + 1] - start
     for k in qd.static(range(4)):
         if k < n_slots:
             distance = dist0
             center = cpos0
+            slot_normal = normal
+            slot_n_unit = n_unit
             if qd.static(k == 1):
                 distance = dist1
                 center = cpos1
+                if kind == sizes.capsule_capsule:
+                    slot_normal = normal1
+                    slot_n_unit = n1_unit
             elif qd.static(k == 2):
                 distance = dist2
                 center = cpos2
@@ -728,14 +733,14 @@ def func_detect_analytic_pair(
             contacts.valid[start + k, i_b] = 0
             # Nested: a kernel `and` evaluates both sides, and an empty candidate has no point to test
             if distance < qd.f32(1.0e10):  # noqa: SIM102
-                if func_passes_gap(center, distance, n_unit, radius_a, radius_b, total_separation, gap_sum):
+                if func_passes_gap(center, distance, slot_n_unit, radius_a, radius_b, total_separation, gap_sum):
                     func_write_record(
                         contacts,
                         start + k,
                         i_b,
                         center,
                         distance,
-                        normal,
+                        slot_normal,
                         radius_a,
                         radius_b,
                         margin_a,
@@ -1053,8 +1058,7 @@ def func_nedo_rigid_pair_forces(
         out_torque[i_body, i_b] = torque
 
 
-@qd.kernel(fastcache=True)
-def kernel_nedo_rigid_pair_forces(
+def _rigid_pair_forces(
     sizes: qd.template(),
     table: NedoRigidPairTable,
     contacts: NedoRigidContacts,
@@ -1087,6 +1091,10 @@ def kernel_nedo_rigid_pair_forces(
         out_force,
         out_torque,
     )
+
+
+kernel_nedo_rigid_pair_forces = qd.kernel(fastcache=True)(_rigid_pair_forces)
+kernel_nedo_rigid_pair_forces_graph = qd.kernel(graph=True)(_rigid_pair_forces)
 
 
 @qd.kernel(fastcache=True)
@@ -1175,42 +1183,30 @@ def collider_shape_offsets(
 
     Args:
         shape_collider: (S,) collider index of each shape, -1 for shapes that are not colliders.
-        shape_transform: (S, 7) Newton transforms (xyzw); a static shape's is its world pose at the build.
+        shape_transform: (S, 7) wxyz poses; a static shape's is its world pose at the build.
         collider_pos: (C, 3) collider geom positions at the build, in the environment `shape_transform` was taken from.
         collider_quat: (C, 4) collider geom quaternions at the build (wxyz).
 
     An offset within 1e-6 of the identity is snapped to it exactly, so that a box or sphere collider's world pose is
-    the collider pose itself, bit for bit, as Newton's static `shape_transform` would be.
+    the collider pose itself, bit for bit, as a static `shape_transform` would be.
     """
     shape_collider = np.asarray(shape_collider)
-    offsets = np.tile(np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0], dtype=np.float32), (len(shape_collider), 1))
+    identity = np.array([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+    offsets = np.tile(identity.astype(np.float32), (len(shape_collider), 1))
     for s, c in enumerate(shape_collider):
         if c < 0:
             continue
-        w, x, y, z = np.asarray(collider_quat[c], dtype=np.float64)
-        q_geom = np.array([x, y, z, w]) / np.linalg.norm([x, y, z, w])
         p_geom = np.asarray(collider_pos[c], dtype=np.float64)
+        q_geom = np.asarray(collider_quat[c], dtype=np.float64)
+        q_geom = q_geom / np.linalg.norm(q_geom)
         p_shape = np.asarray(shape_transform[s][:3], dtype=np.float64)
         q_shape = np.asarray(shape_transform[s][3:], dtype=np.float64)
-        q_inv = np.array([-q_geom[0], -q_geom[1], -q_geom[2], q_geom[3]])
-        offset = np.concatenate([_np_quat_rotate(q_inv, p_shape - p_geom), _np_quat_mul(q_inv, q_shape)])
-        if offset[6] < 0:
-            offset[3:] = -offset[3:]
-        identity = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0])
+        off_p, off_q = inv_transform_pos_quat_by_trans_quat(p_shape, q_shape, p_geom, q_geom)
+        if off_q[0] < 0:
+            off_q = -off_q
+        offset = np.concatenate([off_p, off_q])
         offsets[s] = identity if np.abs(offset - identity).max() < 1e-6 else offset
     return offsets
-
-
-def _np_quat_mul(a: np.ndarray, b: np.ndarray) -> np.ndarray:
-    """Hamilton product of xyzw quaternions."""
-    av, bv = a[:3], b[:3]
-    return np.concatenate([a[3] * bv + b[3] * av + np.cross(av, bv), [a[3] * b[3] - av @ bv]])
-
-
-def _np_quat_rotate(q: np.ndarray, v: np.ndarray) -> np.ndarray:
-    """``v`` rotated by the xyzw quaternion ``q``."""
-    t = 2.0 * np.cross(q[:3], v)
-    return v + q[3] * t + np.cross(q[:3], t)
 
 
 def _placeholder(dtype, shape) -> qd.Tensor:
@@ -1342,6 +1338,12 @@ class NedoRigidPairs:
         ``out_torque`` ((BODIES, B) vec3), ``body_q_prev`` being the poses the damping and the friction start from.
         """
         kernel_nedo_rigid_pair_forces(
+            *self.force_args(body_q, body_q_prev, shapes, dt, friction_epsilon, out_force, out_torque)
+        )
+
+    def force_args(self, body_q, body_q_prev, shapes, dt, friction_epsilon, out_force, out_torque):
+        """Fixed arguments shared by the eager force pass and the stepper's bound CUDA graph."""
+        return (
             self.sizes,
             self.device_table,
             self.contacts,

@@ -9,7 +9,7 @@ from genesis.options.surfaces import Surface
 from genesis.typing import Vec3FType
 from pydantic import Field
 
-from eden.options.entities import BoxOptions, EntityOptions, MetadataOptions
+from eden.options.entities import BoxOptions, EntityOptions, MetadataOptions, VisMode
 
 
 class SimplerObjectOptions(EntityOptions):
@@ -97,7 +97,7 @@ class SimplerSink(SimplerObjectOptions):
     front: tuple[int, int, int] = (-1, 0, 0)
     is_fixed_base: bool = True
     scale: float = 1.15
-    vis_mode: str = "collision"
+    vis_mode: VisMode = "collision"
     metadata: ClassVar[MetadataOptions] = MetadataOptions(
         density=1000,
     )

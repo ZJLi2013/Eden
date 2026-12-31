@@ -57,6 +57,16 @@ jobs:
       # resolve — much stronger than argparse wiring alone.
       - name: Task registry resolves
         run: uv run eden list
+      - name: Verify the term index and agent workflows from the installed wheel
+        run: |
+          uv run python -m eden.managers.catalog --check
+          uv build
+          uv pip install --no-deps --reinstall dist/*.whl
+          unzip -p dist/*.whl eden/resources/term_catalog.md | cmp .agents/term_catalog.md -
+          cp tests/utils/cli/test_skills.py "$RUNNER_TEMP/"
+          cd "$RUNNER_TEMP"
+          "$GITHUB_WORKSPACE/.venv/bin/eden" skills list --json
+          "$GITHUB_WORKSPACE/.venv/bin/python" -m pytest -q test_skills.py
   docs:
     name: Docs (mkdocs build)
     runs-on: ubuntu-latest
@@ -75,20 +85,12 @@ jobs:
       # lowered to DEBUG by docs/hooks/griffe_warnings.py, so they do not count.
       - name: Build docs
         run: .venv/bin/mkdocs build --strict
-  # Eden's rsl_rl algorithms, runners and runner mixins against every rsl-rl-lib major the `rsl-rl-lib>=3.0` pin
-  # admits. The lock installs 5.5.2; `uv run --with` layers another release over it for the test run only. The tests
-  # run on CPU (eden.init's default backend), so no GPU runner is needed. The extreme_parkour training tests drive the
-  # RMA depth student, the one runner that runs its own loop through eden.envs.wrappers.rsl_rl_compat's logger and NaN
-  # helpers; they skip below rsl-rl-lib 5.5.1.
+  # Eden's rsl_rl algorithms, runners and runner mixins against the resolved rsl-rl-lib >= 6.1 (plus FlashSAC via its
+  # Eden-side 6.1 shim). The tests run on CPU (eden.init's default backend), so no GPU runner is needed.
   rsl-rl:
-    name: rsl_rl tests (rsl-rl-lib ${{ matrix.rsl-rl-lib }})
+    name: rsl_rl tests
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        # Every release runs the same tests: one that a release cannot pass says so with its own skip or xfail mark.
-        rsl-rl-lib: ["3.3.0", "4.0.1", "5.5.2", "6.0.0"]
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
@@ -96,9 +98,9 @@ jobs:
           version: "0.13.7" # pinned: a uv release must not change CI resolution unannounced
           python-version: "3.12"
           enable-cache: true
-      # The default groups, for pytest.
+      # The default groups, for pytest, plus flashsac-git so FlashSAC's 6.1 compatibility shim stays verified in CI.
       - name: Sync dependencies
-        run: uv sync
+        run: uv sync --inexact --extra flashsac --group flashsac-git
       # The robots, motion clips and meshes these tests build come from the Hugging Face hub on first use, and are
       # fetched only when missing, unpinned. So the cache lives for one ISO week and is never restored from an older
       # key: an asset updated on the hub reaches CI within the week.
@@ -114,8 +116,13 @@ jobs:
       # no GPU, so Mesa's EGL provides a software device. Not OSMesa: PyOpenGL loads it, and with it the system LLVM, as
       # Genesis is imported, and Triton's libtriton then segfaults while torch imports it. Mesa's EGL loads its driver
       # only when the first context is made, after torch.
+      # Drop third-party apt sources (e.g. packages.microsoft.com, which intermittently returns 403 on ubuntu-latest)
+      # while keeping Ubuntu's own archive (ubuntu.sources / /etc/apt/sources.list), and retry transient mirror errors.
       - name: Install Mesa EGL
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libegl1 libegl-mesa0 libgl1-mesa-dri
+        run: |
+          sudo find /etc/apt/sources.list.d -maxdepth 1 -type f ! -name 'ubuntu.sources' -delete
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 libegl1 libegl-mesa0 libgl1-mesa-dri
       - name: Run the rsl_rl tests
         run: >-
-          uv run --no-sync --with rsl-rl-lib==${{ matrix.rsl-rl-lib }} pytest -q tests/envs/wrappers/test_rsl_rl_compat.py tests/learning/wrappers/rsl_rl tests/envs/wrappers/test_rsl_rl_env.py tests/tasks/extreme_parkour/test_training.py
+          uv run --no-sync pytest -q tests/envs/wrappers/test_rsl_rl_compat.py tests/options/learning/rsl_rl/test_translate.py tests/options/learning/rsl_rl/test_rl.py tests/learning/wrappers/rsl_rl tests/envs/wrappers/test_rsl_rl_env.py tests/tasks/extreme_parkour/test_training.py

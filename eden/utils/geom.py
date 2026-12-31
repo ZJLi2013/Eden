@@ -224,7 +224,6 @@ def align_up_and_front(up, front, as_torch=False):
         return R2 @ R1
 
 
-@torch.jit.script
 def transform_by_R(pos: torch.Tensor, R: torch.Tensor) -> torch.Tensor:
     """Transform 3D points by a 3x3 rotation matrix or a batch of matrices.
 
@@ -259,7 +258,6 @@ def transform_by_R(pos: torch.Tensor, R: torch.Tensor) -> torch.Tensor:
     return new_pos
 
 
-@torch.jit.script
 def transform_by_T(pos: torch.Tensor, T: torch.Tensor) -> torch.Tensor:
     """Transform 3D points by a 4x4 transformation matrix or a batch of matrices.
 

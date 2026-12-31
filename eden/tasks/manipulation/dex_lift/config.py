@@ -74,7 +74,7 @@ from eden.managers.terms.actions.task_space_actions import DifferentialIKControl
 from eden.managers.terms.commands.oracle import UniformT3Command
 from eden.managers.terms.curricula.rewards import StageRewardWeightCurriculum
 from eden.managers.terms.events import RandomizeFrictionRatio
-from eden.options import ObservationGroupOptions
+from eden.options import CudaGraphOptions, ObservationGroupOptions
 from eden.options.entities import BoxOptions, SphereOptions
 from eden.options.materials import KinematicMaterialOptions, RigidMaterialOptions
 from eden.options.robots import FrankaXHand, XHand1_L
@@ -335,6 +335,7 @@ class ManipulationDexLiftConfig(EdenRLConfig):
         max_collision_pairs=30,
         multiplier_collision_broad_phase=12,
         enable_multi_contact=True,
+        cuda_graph_options=CudaGraphOptions(require_cuda=False),
     )
 
     scene_options: SceneOptions = _dex_lift_scene()

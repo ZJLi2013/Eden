@@ -7,14 +7,10 @@ from __future__ import annotations
 
 import importlib
 import re
-import tomllib
-from fnmatch import fnmatch
 from functools import reduce
-from pathlib import Path
 
 import pytest
 
-import eden
 from eden.managers.catalog import (
     CATALOG_PAGE,
     DOCS_CATALOG_PAGE,
@@ -40,26 +36,6 @@ def test_the_checked_in_page_is_current(page, render):
     assert page.exists(), f"{page} is missing — run: uv run python -m eden.managers.catalog"
     assert page.read_text() == render(ENTRIES), (
         f"{page.relative_to(REPO_ROOT)} is stale — run: uv run python -m eden.managers.catalog"
-    )
-
-
-def test_the_index_is_packaged_for_the_wheel():
-    """Shipped, not merely current. ``pip install`` carries ``eden/`` but not ``docs/``.
-
-    Checks the build config rather than building a wheel: the page must sit under the package and match a
-    ``[tool.setuptools.package-data]`` pattern.
-    """
-    eden_pkg = Path(eden.__file__).resolve().parent
-    page = CATALOG_PAGE.resolve()
-    assert page.is_relative_to(eden_pkg), f"{page} is outside the eden package — packages.find won't ship it"
-
-    pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())
-    package_data = pyproject.get("tool", {}).get("setuptools", {}).get("package-data", {})
-    owning_pkg = ".".join(["eden", *page.relative_to(eden_pkg).parent.parts])
-    patterns = [*package_data.get("*", []), *package_data.get(owning_pkg, [])]
-    assert any(fnmatch(page.name, pat) for pat in patterns), (
-        f"[tool.setuptools.package-data] ships no pattern for '{owning_pkg}' (or '*') that matches "
-        f"{page.name} — the wheel would omit the term catalog"
     )
 
 

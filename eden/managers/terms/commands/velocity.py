@@ -33,6 +33,7 @@ class UniformVelocityCommand(CommandTerm):
     heading_control_stiffness: float = 1.0
     rel_standing_envs: float = 0.0
     rel_heading_envs: float = 1.0
+    _resample_accepts_empty_mask = True
     lin_vel_x_range: tuple[float, float] = (0.0, 0.0)
     lin_vel_y_range: tuple[float, float] = (0.0, 0.0)
     ang_vel_z_range: tuple[float, float] = (0.0, 0.0)
@@ -233,6 +234,8 @@ class ConstantVelocityCommand(CommandTerm):
 
     def _resample_command(self, envs_idx: torch.Tensor) -> None:
         """No-op: the command is held, not sampled."""
+
+    _resample_accepts_empty_mask = True
 
     def _update_command(self) -> None:
         """No-op: the held command is written by :meth:`set_command`."""

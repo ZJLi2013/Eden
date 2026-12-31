@@ -233,7 +233,6 @@ def test_mochi_soft_material_rejects_dof_fields():
 @pytest.mark.parametrize(
     "kwargs",
     [
-        {"default_dofs_frictionloss": {"joint1": 0.1}},
         {"default_dofs_force_limits": {"joint1": 10.0}},
         {"default_geoms_sol_params": {".*": (0.02, 1.0, 0.9, 0.95, 0.001, 0.5, 2.0)}},
     ],
@@ -241,6 +240,15 @@ def test_mochi_soft_material_rejects_dof_fields():
 def test_mochi_rigid_rejects_fields_the_solver_never_reads(kwargs):
     with pytest.raises(ValueError, match="MochiSolver"):
         EntityOptions(file="panda.xml", material=MochiRigidMaterialOptions(), **kwargs)
+
+
+def test_mochi_rigid_accepts_default_dofs_frictionloss():
+    opts = EntityOptions(
+        file="panda.xml",
+        material=MochiRigidMaterialOptions(),
+        default_dofs_frictionloss={"joint1": 0.1},
+    )
+    assert opts.default_dofs_frictionloss == {"joint1": 0.1}
 
 
 def test_mochi_rigid_rejects_support_surface():
@@ -272,3 +280,76 @@ def test_scene_rejects_mixing_mochi_with_other_solvers():
         marker=BoxOptions(material=KinematicMaterialOptions()),
         cube=BoxOptions(material=MochiRigidMaterialOptions()),
     )
+
+
+def test_use_visual_raycasting_is_routed_to_entity_spec_not_material():
+    """Genesis 1.5 deprecated ``use_visual_raycasting`` on materials; ``Entity.pre_build`` sets it on the spec."""
+    from eden.envs.base import EnvBase
+    from eden.options import EnvOptions
+
+    rigid_mat = RigidMaterialOptions(use_visual_raycasting=True).to_genesis_material()
+    assert rigid_mat.use_visual_raycasting is None
+
+    env = EnvBase(
+        env_options=EnvOptions(num_envs=1),
+        scene_options=SceneOptions(
+            box=BoxOptions(size=(0.2, 0.2, 0.2), material=RigidMaterialOptions(use_visual_raycasting=True)),
+            col_box=BoxOptions(
+                size=(0.2, 0.2, 0.2),
+                vis_mode="collision",
+                material=RigidMaterialOptions(use_visual_raycasting=True),
+            ),
+            ghost=BoxOptions(size=(0.2, 0.2, 0.2), material=KinematicMaterialOptions(use_visual_raycasting=True)),
+        ),
+    )
+    try:
+        env.build()
+        assert env.entities["box"]._entity.spec.use_visual_raycasting is True
+        assert env.entities["col_box"]._entity.spec.use_visual_raycasting is True
+        assert env.entities["col_box"]._entity.spec.vis.debug_vis_mode == "collision"
+        assert env.entities["ghost"]._entity.spec.use_visual_raycasting is True
+    finally:
+        env.destroy()
+
+
+def test_use_visual_raycasting_routes_through_mochi_rigid_spec():
+    """``MochiRigid`` subclasses ``gs.materials.Rigid``; ``use_visual_raycasting`` must still use ``MochiRigidSpec``."""
+    from eden.engine.solvers.mochi.specs import MochiRigidSpec
+    from eden.envs.base import EnvBase
+    from eden.options import EnvOptions
+
+    env = EnvBase(
+        env_options=EnvOptions(num_envs=1),
+        scene_options=SceneOptions(
+            box=BoxOptions(size=(0.2, 0.2, 0.2), material=MochiRigidMaterialOptions(use_visual_raycasting=True)),
+        ),
+    )
+    try:
+        env.build()
+        spec = env.entities["box"]._entity.spec
+        assert isinstance(spec, MochiRigidSpec)
+        assert spec.use_visual_raycasting is True
+    finally:
+        env.destroy()
+
+
+def test_kinematic_with_use_visual_raycasting_still_rejects_visualize_contact():
+    """Routing ``use_visual_raycasting`` through the entity spec must keep Genesis' ``visualize_contact`` guard."""
+    from eden.envs.base import EnvBase
+    from eden.options import EnvOptions
+
+    env = EnvBase(
+        env_options=EnvOptions(num_envs=1),
+        scene_options=SceneOptions(
+            ghost=BoxOptions(
+                size=(0.2, 0.2, 0.2),
+                visualize_contact=True,
+                material=KinematicMaterialOptions(use_visual_raycasting=True),
+            ),
+        ),
+    )
+    try:
+        with pytest.raises(gs.GenesisException, match="visualize_contact"):
+            env.build()
+    finally:
+        env.destroy()

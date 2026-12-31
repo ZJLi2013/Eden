@@ -77,7 +77,8 @@ def weld_quat(child: EntityOptions, mount_quat: UnitVec4FType) -> tuple[float, f
     if np.linalg.norm(quat) < 1e-12:
         raise ValueError(f"mount_quat must be a non-zero quaternion (w, x, y, z); got {tuple(mount_quat)}.")
     align = align_up_and_front(child.up, child.front)
-    return tuple(float(v) for v in gu.R_to_quat(gu.quat_to_R(quat) @ align.T))
+    q = gu.R_to_quat(gu.quat_to_R(quat) @ align.T)
+    return (float(q[0]), float(q[1]), float(q[2]), float(q[3]))
 
 
 def has_frame_alignment(child: EntityOptions) -> bool:
@@ -219,8 +220,8 @@ class _ArmCompositeOptions(CompositeEntityOptions):
 
     def _mount_pose(self, ee: EntityOptions) -> tuple[tuple[float, ...], tuple[float, ...]]:
         """The end-effector base link's ``(pos, wxyz quat)`` in the ``ee_link`` frame, per-component defaulted."""
-        pos = tuple(ee.default_root_pos) if self.attach_offset is None else tuple(self.attach_offset)
-        quat = tuple(ee.default_root_quat) if self.attach_quat is None else tuple(self.attach_quat)
+        pos = tuple(float(v) for v in (ee.default_root_pos if self.attach_offset is None else self.attach_offset))
+        quat = tuple(float(v) for v in (ee.default_root_quat if self.attach_quat is None else self.attach_quat))
         return pos, quat
 
 
@@ -281,7 +282,8 @@ class ManipulatorOptions(_ArmCompositeOptions):
             )
         pos, quat = self._mount_pose(self.gripper)
         tcp = gu.quat_to_R(np.asarray(quat, dtype=np.float64)) @ np.asarray(self.gripper.tcp_offset, dtype=np.float64)
-        return tuple(float(v) for v in np.asarray(pos, dtype=np.float64) + tcp)
+        offset = np.asarray(pos, dtype=np.float64) + tcp
+        return (float(offset[0]), float(offset[1]), float(offset[2]))
 
     @property
     def max_substep_dt(self) -> float | None:
@@ -402,7 +404,7 @@ class HumanoidOptions(CompositeEntityOptions):
     Everything a controller needs is a shortcut property over the sub-options, so the DOF lists
     and grasp links cannot drift from the robot definitions::
 
-        JointPositionAction.configure(entity_name=rig.robot_name, dofs_name=rig.robot_dofs)
+        ImplicitPDController.configure(entity_name=rig.robot_name, dofs_name=rig.robot_dofs)
         DifferentialIKController.configure(entity_name=rig.robot_name, ee_link_name=rig.right_ee_link)
 
     A gripper-ended rig reads its open/close targets off the sub-option

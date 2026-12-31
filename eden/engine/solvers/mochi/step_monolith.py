@@ -29,10 +29,10 @@ from eden.engine.solvers.mochi.contact import (
     func_conservative_bounds,
     func_contact_eval,
     func_pairs_to_blocks,
+    func_update_friction_anchors,
     func_zero_assembly,
 )
 from eden.engine.solvers.mochi.data import (
-    LINESEARCH,
     MochiContactState,
     MochiHitReadback,
     MochiInfo,
@@ -40,6 +40,8 @@ from eden.engine.solvers.mochi.data import (
     MochiSoftInfo,
     MochiSoftState,
     MochiState,
+    linesearch_is_wolfe,
+    linesearch_uses_merit,
 )
 from eden.engine.solvers.mochi.equalities import (
     MochiEqualitiesInfo,
@@ -62,6 +64,22 @@ from eden.engine.solvers.mochi.newton import (
     func_update_linear_tolerance,
 )
 from eden.engine.solvers.mochi.rigid_assembly import func_assemble_links
+from eden.engine.solvers.mochi.skinned import (
+    MochiSkinnedInfo,
+    MochiSkinnedState,
+    func_nested_soft_assemble_elements,
+    func_nested_soft_post_stage,
+    func_nested_soft_step_start,
+    func_skinned_broadphase,
+    func_skinned_condense_dense,
+    func_skinned_conservative_bounds,
+    func_skinned_contact_eval,
+    func_skinned_store_stage_start,
+    func_skinned_update_friction_anchors,
+    func_skinned_zero_assembly,
+    func_update_nested_posed,
+    func_update_skinned_verts,
+)
 from eden.engine.solvers.mochi.sleep import func_update_sleep
 from eden.engine.solvers.mochi.soft import (
     func_assemble_attachments,
@@ -89,6 +107,7 @@ from eden.engine.solvers.mochi.soft import (
     func_soft_step_start,
     func_soft_store_ls_ref,
     func_soft_update_conv_weights,
+    func_soft_update_friction_anchors,
     func_soft_zero_assembly,
     func_tet_tree_refit,
 )
@@ -130,18 +149,57 @@ def func_assemble(
     eq_state: MochiEqualitiesState,
     soft_info: MochiSoftInfo,
     soft_state: MochiSoftState,
+    skinned_info: MochiSkinnedInfo,
+    skinned_state: MochiSkinnedState,
     rigid_config: qd.template(),
     mochi_config: qd.template(),
     has_shell: qd.template(),
     has_rod: qd.template(),
     max_samples_per_soft_entity: int,
+    max_samples_per_skin: int,
     assem_res: qd.template(),
     assem_dres,
     skip_ls_done,
     errno: qd.Tensor,
 ):
     """Residual and/or Hessian of the environments of the list at their current iterate (contact re-detected)."""
-    assem_obj = qd.static(mochi_config.linesearch_type == LINESEARCH.ARMIJO)
+    assem_obj = qd.static(linesearch_uses_merit(mochi_config.linesearch_type))
+    if qd.static(mochi_config.has_nested_soft):
+        func_update_nested_posed(
+            i_b_env,
+            per_env,
+            envs,
+            n_envs,
+            dyn_state,
+            mochi_info,
+            mochi_state,
+            soft_info,
+            soft_state,
+            skinned_info,
+            skinned_state,
+            rigid_config,
+            skip_ls_done,
+            False,
+        )
+    if qd.static(mochi_config.has_skinned):
+        func_update_skinned_verts(
+            i_b_env,
+            per_env,
+            envs,
+            n_envs,
+            dyn_state,
+            mochi_info,
+            mochi_state,
+            soft_info,
+            soft_state,
+            skinned_info,
+            skinned_state,
+            rigid_config,
+            mochi_config,
+            skip_ls_done,
+            False,
+            True,
+        )
     func_zero_assembly(
         i_b_env,
         per_env,
@@ -171,6 +229,17 @@ def func_assemble(
             skip_ls_done,
             False,
         )
+    if qd.static(mochi_config.has_skinned):
+        func_skinned_zero_assembly(
+            i_b_env,
+            per_env,
+            envs,
+            n_envs,
+            mochi_state,
+            skinned_state,
+            rigid_config,
+            skip_ls_done,
+        )
     func_contact_eval(
         i_b_env,
         per_env,
@@ -185,6 +254,7 @@ def func_assemble(
         hit_readback,
         rigid_config,
         mochi_config,
+        assem_obj,
         assem_dres,
         skip_ls_done,
         False,
@@ -203,10 +273,13 @@ def func_assemble(
             mochi_state,
             soft_info,
             soft_state,
+            skinned_info,
+            skinned_state,
             hit_readback,
             rigid_config,
             mochi_config,
             max_samples_per_soft_entity,
+            assem_obj,
             assem_res,
             assem_dres,
             skip_ls_done,
@@ -270,6 +343,8 @@ def func_assemble(
                 mochi_state,
                 soft_info,
                 soft_state,
+                skinned_info,
+                skinned_state,
                 hit_readback,
                 rigid_config,
                 mochi_config,
@@ -280,6 +355,33 @@ def func_assemble(
                 False,
                 errno,
             )
+    if qd.static(mochi_config.has_skinned):
+        func_skinned_contact_eval(
+            i_b_env,
+            per_env,
+            envs,
+            n_envs,
+            dyn_state,
+            dyn_info,
+            sdf_info,
+            mochi_info,
+            mochi_state,
+            island_state,
+            soft_info,
+            soft_state,
+            skinned_info,
+            skinned_state,
+            rigid_config,
+            mochi_config,
+            max_samples_per_skin,
+            assem_obj,
+            assem_res,
+            assem_dres,
+            skip_ls_done,
+            hit_readback,
+            False,
+            errno,
+        )
     func_pairs_to_blocks(
         i_b_env,
         per_env,
@@ -323,6 +425,7 @@ def func_assemble(
         mochi_info,
         mochi_state,
         rigid_config,
+        mochi_config,
         assem_obj,
         assem_res,
         assem_dres,
@@ -389,6 +492,7 @@ def func_assemble(
                 mochi_state,
                 soft_info,
                 soft_state,
+                skinned_info,
                 rigid_config,
                 mochi_config,
                 assem_obj,
@@ -396,6 +500,26 @@ def func_assemble(
                 assem_dres,
                 skip_ls_done,
             )
+            if qd.static(mochi_config.has_nested_soft):
+                func_nested_soft_assemble_elements(
+                    i_b_env,
+                    per_env,
+                    envs,
+                    n_envs,
+                    dyn_state,
+                    mochi_info,
+                    mochi_state,
+                    soft_info,
+                    soft_state,
+                    skinned_info,
+                    skinned_state,
+                    rigid_config,
+                    mochi_config,
+                    assem_obj,
+                    assem_res,
+                    assem_dres,
+                    skip_ls_done,
+                )
         if qd.static(has_shell):
             func_shell_assemble(
                 i_b_env,
@@ -424,6 +548,7 @@ def func_assemble(
                 soft_info,
                 soft_state,
                 rigid_config,
+                mochi_config,
                 assem_obj,
                 assem_res,
                 assem_dres,
@@ -440,6 +565,7 @@ def func_assemble(
                 soft_info,
                 soft_state,
                 rigid_config,
+                assem_obj,
                 skip_ls_done,
             )
         func_project_links_residual(
@@ -452,6 +578,7 @@ def func_assemble(
             mochi_info,
             mochi_state,
             rigid_config,
+            assem_obj,
             skip_ls_done,
         )
         func_residual_norms(
@@ -481,6 +608,8 @@ def func_linear_solve_env(
     eq_state: MochiEqualitiesState,
     soft_info: MochiSoftInfo,
     soft_state: MochiSoftState,
+    skinned_info: MochiSkinnedInfo,
+    skinned_state: MochiSkinnedState,
     rigid_config: qd.template(),
     mochi_config: qd.template(),
     n_pcg: int,
@@ -508,6 +637,7 @@ def func_linear_solve_env(
                 eq_state,
                 rigid_config,
                 mochi_config.has_equalities,
+                mochi_config.has_spherical_joints,
             )
             if qd.static(mochi_config.has_soft):
                 func_soft_condense_dense(
@@ -521,7 +651,27 @@ def func_linear_solve_env(
                     soft_info,
                     soft_state,
                     island_state,
+                    skinned_info,
                     rigid_config,
+                    mochi_config,
+                )
+            if qd.static(mochi_config.has_nested_soft or mochi_config.has_skinned):
+                func_skinned_condense_dense(
+                    i_b,
+                    True,
+                    mochi_state.all_envs,
+                    mochi_state.n_envs_all,
+                    dyn_state,
+                    dyn_info,
+                    mochi_info,
+                    mochi_state,
+                    soft_info,
+                    soft_state,
+                    island_state,
+                    skinned_info,
+                    skinned_state,
+                    rigid_config,
+                    mochi_config,
                 )
             func_cholesky_solve_islands(
                 i_b,
@@ -541,6 +691,7 @@ def func_linear_solve_env(
             mochi_state.n_envs_all,
             mochi_info,
             mochi_state,
+            island_state,
             rigid_config,
             mochi_config,
         )
@@ -556,6 +707,8 @@ def func_linear_solve_env(
             soft_info,
             soft_state,
             island_state,
+            skinned_info,
+            skinned_state,
             rigid_config,
             mochi_config,
         )
@@ -576,6 +729,8 @@ def func_linear_solve_env(
                 soft_state,
                 eq_info,
                 eq_state,
+                skinned_info,
+                skinned_state,
                 rigid_config,
                 mochi_config,
             )
@@ -596,6 +751,8 @@ def kernel_step_monolith(
     eq_state: MochiEqualitiesState,
     soft_info: MochiSoftInfo,
     soft_state: MochiSoftState,
+    skinned_info: MochiSkinnedInfo,
+    skinned_state: MochiSkinnedState,
     rigid_config: qd.template(),
     mochi_config: qd.template(),
     has_shell: qd.template(),
@@ -606,6 +763,7 @@ def kernel_step_monolith(
     n_newton: int,
     n_pcg: int,
     max_samples_per_soft_entity: int,
+    max_samples_per_skin: int,
     errno: qd.Tensor,
 ):
     _B = mochi_state.is_active.shape[0]
@@ -670,6 +828,38 @@ def kernel_step_monolith(
             mochi_state,
             rigid_config,
         )
+        if qd.static(mochi_config.has_nested_soft):
+            func_nested_soft_step_start(
+                i_b,
+                True,
+                mochi_state.all_envs,
+                mochi_state.n_envs_all,
+                dyn_state,
+                mochi_info,
+                mochi_state,
+                soft_info,
+                soft_state,
+                skinned_info,
+                skinned_state,
+                rigid_config,
+                mochi_config,
+            )
+        if qd.static(mochi_config.has_skinned):
+            func_skinned_store_stage_start(
+                i_b,
+                True,
+                mochi_state.all_envs,
+                mochi_state.n_envs_all,
+                dyn_state,
+                mochi_info,
+                mochi_state,
+                soft_info,
+                soft_state,
+                skinned_info,
+                skinned_state,
+                rigid_config,
+                mochi_config,
+            )
         if qd.static(mochi_config.has_equalities):
             func_equalities_stage_start(
                 i_b,
@@ -735,9 +925,13 @@ def kernel_step_monolith(
                 mochi_state.all_envs,
                 mochi_state.n_envs_all,
                 mochi_info,
+                contact_state,
                 soft_info,
                 soft_state,
+                skinned_info,
+                skinned_state,
                 rigid_config,
+                mochi_config,
             )
             func_soft_broadphase(
                 i_b,
@@ -753,6 +947,40 @@ def kernel_step_monolith(
                 soft_state,
                 rigid_config,
                 errno,
+                False,
+            )
+        if qd.static(mochi_config.has_skinned):
+            func_skinned_conservative_bounds(
+                i_b,
+                True,
+                mochi_state.all_envs,
+                mochi_state.n_envs_all,
+                dyn_info,
+                mochi_state,
+                soft_info,
+                mochi_info,
+                contact_state,
+                soft_state,
+                skinned_info,
+                skinned_state,
+                rigid_config,
+                mochi_config,
+            )
+            func_skinned_broadphase(
+                i_b,
+                True,
+                mochi_state.all_envs,
+                mochi_state.n_envs_all,
+                dyn_state,
+                dyn_info,
+                mochi_info,
+                mochi_state,
+                contact_state,
+                skinned_info,
+                skinned_state,
+                rigid_config,
+                errno,
+                False,
             )
         func_build_islands(
             i_b,
@@ -767,6 +995,8 @@ def kernel_step_monolith(
             soft_state,
             island_state,
             eq_info,
+            skinned_info,
+            skinned_state,
             dense_max_dofs,
             n_rigid_entities,
             rigid_config,
@@ -774,6 +1004,8 @@ def kernel_step_monolith(
             mochi_config.has_dense,
             mochi_config.has_equalities,
             mochi_config.use_sleeping,
+            mochi_config.has_nested_soft,
+            mochi_config.has_skinned,
         )
 
         # Newton iterations with the configured line search. Every round evaluates the residual at the current iterate
@@ -815,9 +1047,10 @@ def kernel_step_monolith(
                     soft_state,
                     rigid_config,
                 )
+        n_trials_loop = n_trials + (1 if qd.static(linesearch_is_wolfe(mochi_config.linesearch_type)) else 0)
         i_ls = 0
         is_first = True
-        for _ in range(n_newton * (n_trials + 1) + 2):
+        for _ in range(n_newton * (n_trials_loop + 1) + 2):
             if not mochi_state.is_active[i_b]:
                 break
             if i_ls > 0:
@@ -853,6 +1086,7 @@ def kernel_step_monolith(
                             soft_info,
                             soft_state,
                             rigid_config,
+                            mochi_config,
                         )
                 func_update_kinematics_env(i_b, dyn_state, dyn_info, rigid_info, rigid_config, False)
             func_assemble(
@@ -873,11 +1107,14 @@ def kernel_step_monolith(
                 eq_state,
                 soft_info,
                 soft_state,
+                skinned_info,
+                skinned_state,
                 rigid_config,
                 mochi_config,
                 has_shell,
                 has_rod,
                 max_samples_per_soft_entity,
+                max_samples_per_skin,
                 True,
                 i_ls == 0,
                 i_ls > 0,
@@ -944,6 +1181,8 @@ def kernel_step_monolith(
                         eq_state,
                         soft_info,
                         soft_state,
+                        skinned_info,
+                        skinned_state,
                         rigid_config,
                         mochi_config,
                         n_pcg,
@@ -956,6 +1195,7 @@ def kernel_step_monolith(
                         rigid_info,
                         mochi_state,
                         rigid_config,
+                        mochi_config,
                     )
                     if qd.static(mochi_config.has_soft):
                         func_soft_store_ls_ref(
@@ -989,9 +1229,11 @@ def kernel_step_monolith(
                     rigid_info,
                     mochi_info,
                     mochi_state,
+                    soft_state,
                     rigid_config,
                     mochi_config,
-                    i_ls == n_trials,
+                    has_rod,
+                    i_ls >= n_trials,
                 )
                 if qd.static(mochi_config.has_soft):
                     func_soft_store_ls_ref(
@@ -1032,7 +1274,62 @@ def kernel_step_monolith(
                 else:
                     i_ls += 1
 
-        # Stage end: finite-difference velocities, history, final kinematics with the joint-space velocities.
+        # Stage end: advance elasto-plastic friction anchors, finite-difference velocities, history, final kinematics.
+        if qd.static(mochi_config.has_elasto_plastic_friction):
+            func_update_friction_anchors(
+                i_b,
+                True,
+                mochi_state.all_envs,
+                mochi_state.n_envs_all,
+                dyn_state,
+                dyn_info,
+                sdf_info,
+                mochi_info,
+                mochi_state,
+                contact_state,
+                rigid_config,
+                mochi_config,
+                errno,
+            )
+            if qd.static(mochi_config.has_soft):
+                func_soft_update_friction_anchors(
+                    i_b,
+                    True,
+                    mochi_state.all_envs,
+                    mochi_state.n_envs_all,
+                    dyn_state,
+                    dyn_info,
+                    sdf_info,
+                    mochi_info,
+                    mochi_state,
+                    soft_info,
+                    soft_state,
+                    skinned_info,
+                    skinned_state,
+                    rigid_config,
+                    mochi_config,
+                    max_samples_per_soft_entity,
+                    errno,
+                )
+            if qd.static(mochi_config.has_skinned):
+                func_skinned_update_friction_anchors(
+                    i_b,
+                    True,
+                    mochi_state.all_envs,
+                    mochi_state.n_envs_all,
+                    dyn_state,
+                    dyn_info,
+                    sdf_info,
+                    mochi_info,
+                    mochi_state,
+                    island_state,
+                    skinned_info,
+                    skinned_state,
+                    rigid_config,
+                    mochi_config,
+                    max_samples_per_skin,
+                    errno,
+                )
         func_post_stage(
             i_b,
             True,
@@ -1057,6 +1354,7 @@ def kernel_step_monolith(
                 soft_info,
                 soft_state,
                 rigid_config,
+                mochi_config,
             )
             if qd.static(has_rod):
                 func_rod_post_stage(
@@ -1068,6 +1366,23 @@ def kernel_step_monolith(
                     soft_info,
                     soft_state,
                     rigid_config,
+                    mochi_config,
+                )
+            if qd.static(mochi_config.has_nested_soft):
+                func_nested_soft_post_stage(
+                    i_b,
+                    True,
+                    mochi_state.all_envs,
+                    mochi_state.n_envs_all,
+                    dyn_state,
+                    mochi_info,
+                    mochi_state,
+                    soft_info,
+                    soft_state,
+                    skinned_info,
+                    skinned_state,
+                    rigid_config,
+                    mochi_config,
                 )
         if qd.static(mochi_config.use_sleeping):
             func_update_sleep(
@@ -1078,12 +1393,53 @@ def kernel_step_monolith(
                 n_rigid_entities,
                 dyn_state,
                 dyn_info,
+                rigid_info,
                 mochi_info,
                 mochi_state,
                 soft_info,
                 soft_state,
                 island_state,
+                skinned_info,
+                skinned_state,
                 rigid_config,
                 mochi_config.has_soft,
+                has_rod,
+                mochi_config.has_nested_soft,
             )
         func_update_kinematics_env(i_b, dyn_state, dyn_info, rigid_info, rigid_config, True)
+        if qd.static(mochi_config.has_nested_soft):
+            func_update_nested_posed(
+                i_b,
+                True,
+                mochi_state.all_envs,
+                mochi_state.n_envs_all,
+                dyn_state,
+                mochi_info,
+                mochi_state,
+                soft_info,
+                soft_state,
+                skinned_info,
+                skinned_state,
+                rigid_config,
+                False,
+                True,
+            )
+        if qd.static(mochi_config.has_skinned):
+            func_update_skinned_verts(
+                i_b,
+                True,
+                mochi_state.all_envs,
+                mochi_state.n_envs_all,
+                dyn_state,
+                mochi_info,
+                mochi_state,
+                soft_info,
+                soft_state,
+                skinned_info,
+                skinned_state,
+                rigid_config,
+                mochi_config,
+                False,
+                True,
+                True,
+            )

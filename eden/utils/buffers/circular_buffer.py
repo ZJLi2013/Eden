@@ -64,14 +64,12 @@ class CircularBuffer:
         self._max_len = max_len
         self._batch_size = batch_size
         self._device = device
-        self._pointer: int = -1
         self._buffer: torch.Tensor | None = None
         self._all_indices = torch.arange(batch_size, device=device)
         self._num_pushes = torch.zeros(batch_size, dtype=torch.long, device=device)
         self._max_len_tensor = torch.full((batch_size,), max_len, dtype=torch.long, device=device)
         self._backfill = backfill
-        self._has_unfilled_rows = True  # CPU-side flag to avoid GPU sync in append()
-        self._has_frames = False  # CPU-side flag, same reason: see :attr:`has_frames`
+        self._has_frames = False  # CPU-side flag, sync-free: see :attr:`has_frames`
 
     @property
     def batch_size(self) -> int:
@@ -127,10 +125,8 @@ class CircularBuffer:
         if self._buffer is None:
             raise RuntimeError("Buffer not initialized. Call append() first.")
 
-        start = (self._pointer + 1) % self._max_len
-        idx = (torch.arange(self._max_len, device=self._device) + start) % self._max_len
-        buf = self._buffer.index_select(0, idx)  # (max_len, batch, ...)
-        return buf.transpose(0, 1)  # (batch, max_len, ...)
+        # A singleton batch or window is already contiguous after transpose. Always take a snapshot.
+        return self._buffer.transpose(0, 1).clone(memory_format=torch.contiguous_format)
 
     def reset(self, batch_ids: Sequence[int] | torch.Tensor | None = None) -> None:
         """Zero out values and counters for specified batch rows.
@@ -155,8 +151,6 @@ class CircularBuffer:
             self._num_pushes[ids] = 0
             if self._buffer is not None:
                 self._buffer[:, ids] = 0.0
-        if self._backfill:
-            self._has_unfilled_rows = True
 
     def _rows(self, mask: torch.Tensor) -> torch.Tensor:
         """``mask`` of shape ``(batch_size,)`` shaped to broadcast over the ``(max_len, batch_size, ...)`` storage."""
@@ -177,7 +171,6 @@ class CircularBuffer:
         self._has_frames = True
 
         if self._buffer is None:
-            self._pointer = -1
             # Allocate the storage OUTSIDE inference mode so it is a normal tensor even when the
             # first append happens inside the rsl_rl rollout (which wraps env.step in
             # torch.inference_mode). Otherwise the storage would become an inference tensor and a
@@ -187,16 +180,18 @@ class CircularBuffer:
             with torch.inference_mode(False):
                 self._buffer = torch.zeros((self._max_len, *data.shape), dtype=data.dtype, device=self._device)
 
-        self._pointer = (self._pointer + 1) % self._max_len
-        self._buffer[self._pointer] = data
+        # Keep storage in chronological order (oldest at 0, newest at -1) so append() has no
+        # host-side ring pointer or branch and can be captured directly into a CUDA graph.
+        if self._max_len > 1:
+            self._buffer[:-1].copy_(self._buffer[1:].clone())
+        self._buffer[-1].copy_(data)
 
-        # Backfill entire history with first frame for newly initialized batches.
-        # Use CPU-side flag to avoid torch.any() GPU→CPU sync every step, and ``where`` rather than
-        # indexing with the mask, which would be one too.
-        if self._backfill and self._has_unfilled_rows:
+        # Backfill entire history with first frame for newly initialized/reset batches.
+        # Unconditional on-device torch.where avoids any host flag branch so CUDA-graph replays
+        # handle post-reset backfills identically to eager execution.
+        if self._backfill:
             is_first_push = self._rows(self._num_pushes == 0)
-            self._buffer.copy_(torch.where(is_first_push, data.unsqueeze(0), self._buffer))
-            self._has_unfilled_rows = False
+            torch.where(is_first_push, data.unsqueeze(0), self._buffer, out=self._buffer)
 
         self._num_pushes += 1
 
@@ -226,25 +221,20 @@ class CircularBuffer:
 
         if self._buffer is None:
             # Hypothetical first append on an uninitialized buffer. Stand in
-            # with zero storage at pointer = -1; the per-row backfill below
-            # then reproduces append()'s ``backfill`` semantics.
-            storage = torch.zeros((self._max_len, *data.shape), dtype=data.dtype, device=self._device)
-            next_pointer = 0
+            # with zero storage; the per-row backfill below then reproduces append()'s semantics.
+            buf = torch.zeros((self._max_len, *data.shape), dtype=data.dtype, device=self._device)
+            buf[-1] = data
+        elif self._max_len == 1:
+            buf = data.unsqueeze(0).clone()
         else:
-            storage = self._buffer
-            next_pointer = (self._pointer + 1) % self._max_len
-
-        start = (next_pointer + 1) % self._max_len
-        idx = (torch.arange(self._max_len, device=self._device) + start) % self._max_len
-        buf = storage.index_select(0, idx)  # (max_len, batch, ...) — independent copy
-        buf[-1] = data  # most-recent slot
+            buf = torch.cat([self._buffer[1:], data.unsqueeze(0)], dim=0)
 
         # Mirror append()'s per-row backfill for batches still on their first push.
-        if self._backfill and self._has_unfilled_rows:
+        if self._backfill:
             is_first_push = (self._num_pushes == 0).view(1, -1, *([1] * (buf.ndim - 2)))
             buf = torch.where(is_first_push, data.unsqueeze(0), buf)
 
-        return buf.transpose(0, 1)  # (batch, max_len, ...)
+        return buf.transpose(0, 1).contiguous()  # (batch, max_len, ...)
 
     def peek_oldest(self, data: torch.Tensor) -> torch.Tensor:
         """Return ``peek_buffer(data)[:, 0]``, the oldest frame of the window after ``append(data)``, alone.
@@ -276,10 +266,10 @@ class CircularBuffer:
         if self._buffer is None:
             oldest = torch.zeros_like(data)  # as peek_buffer: zero storage standing in for the first append
         else:
-            # The append would write slot ``pointer + 1``; the window then starts at the slot after that.
-            oldest = self._buffer[(self._pointer + 2) % self._max_len].clone()
+            # Storage is chronological (oldest at 0, newest at -1); shifting left by 1 puts slot 1 at slot 0.
+            oldest = self._buffer[1].clone()
 
-        if self._backfill and self._has_unfilled_rows:
+        if self._backfill:
             is_first_push = (self._num_pushes == 0).view(-1, *([1] * (data.ndim - 1)))
             oldest = torch.where(is_first_push, data, oldest)
         return oldest
@@ -316,7 +306,7 @@ class CircularBuffer:
 
         # Always gather: an all-lags-zero shortcut needs a ``torch.all`` host read, a GPU sync on
         # every call — and ``ActionDelay`` calls this once per physics step.
-        idx = torch.remainder(self._pointer - valid, self._max_len)
+        idx = (self._max_len - 1) - valid
         return self._buffer[idx, self._all_indices]
 
 

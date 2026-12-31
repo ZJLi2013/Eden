@@ -143,7 +143,7 @@ class FrankaPandaDeployment(DeploymentBase):
     """
 
     # panda-py's JointPosition controller runs on its own stiffness/damping, not the command's.
-    sends_command_gains: ClassVar[bool] = False
+    sends_command_gains: bool = False
 
     _retired_params: ClassVar[Mapping[str, str]] = MappingProxyType(
         {

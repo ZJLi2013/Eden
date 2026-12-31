@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from eden.options.entities import EntityOptions, PlaneOptions, SceneOptions
+from eden.options.entities import BaseEntityOptions, EntityOptions, PlaneOptions, SceneOptions
 from eden.options.objects.calvin import CalvinBlueBlock, CalvinPinkBlock, CalvinPlayTable, CalvinRedBlock
 
 
@@ -13,7 +13,7 @@ def CalvinPlayTableSceneOptions(robot: EntityOptions | None = None, **kwargs: En
     colored blocks added as named children so the config round-trips through
     validated load.
     """
-    scene_kwargs: dict[str, EntityOptions] = {
+    scene_kwargs: dict[str, BaseEntityOptions] = {
         "plane": PlaneOptions(),
         "table": CalvinPlayTable(default_root_pos=(0.0, 0.0, 0.0)),
         "block_red": CalvinRedBlock(default_root_pos=(-0.12, -0.12, 0.49)),

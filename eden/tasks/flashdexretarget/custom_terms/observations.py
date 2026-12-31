@@ -115,8 +115,7 @@ class FDRHandObservation(HandTermMixin, ObservationTerm):
     def build(self) -> None:
         if self.kind not in self._KINDS:
             raise ValueError(f"{term_subject(self)}: unknown kind {self.kind!r}; choose from {list(self._KINDS)}.")
-        self._geometry_ = self.kind in self._GEOMETRY_KINDS
-        self._build_state(self.n_points)
+        self._build_state(self.n_points, geometry=self.kind in self._GEOMETRY_KINDS)
 
     def compute(self) -> torch.Tensor:
         return _flat(getattr(self, f"_{self.kind}")())

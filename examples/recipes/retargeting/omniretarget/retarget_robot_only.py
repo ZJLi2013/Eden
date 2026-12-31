@@ -173,7 +173,7 @@ def main(
 
     sub_name = task_name.split("_")[0]
     human_height = dataset.metadata["human_height"][sub_name]
-    robot_height = en.robots.G1Dofs29.metadata["robot_height"]
+    robot_height = en.robots.G1Dofs29.metadata.robot_height
     smpl_scale = robot_height / human_height
     en.logger.info(f"Scale factor: {smpl_scale:.4f}")
 

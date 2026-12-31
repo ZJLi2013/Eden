@@ -323,7 +323,7 @@ class BeyondMimicMovesPolicy(PolicyBase):
         # Mirror mjlab's SimulationCfg + the eden BeyondMimicConfig settings used
         # to validate sim2sim transfer. Eden's EnvOptions defaults
         # (iterations=50, ls_iterations=50, enable_self_collision=True,
-        # enable_multi_contact=True, use_gjk_collision=True, max_collision_pairs=50)
+        # enable_multi_contact=True, max_collision_pairs=50)
         # diverge enough from MuJoCo's solver behaviour that physics drift makes
         # the policy fall.
         return dict(

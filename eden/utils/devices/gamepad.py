@@ -45,7 +45,7 @@ class Gamepad(DeviceBase):
         The bindings for the gamepad.
     """
 
-    def __init__(self, bindings: dict[str, GamepadBinding] = None):
+    def __init__(self, bindings: dict[str, GamepadBinding] | None = None):
         if not IS_INPUTS_INSTALLED:
             raise ImportError("inputs is not installed. Please install it with `pip install inputs`.")
         if not input_devices.gamepads:
@@ -153,7 +153,7 @@ class SE2Gamepad(Gamepad):
 
     def __init__(
         self,
-        bindings: dict[str, GamepadBinding] = None,
+        bindings: dict[str, GamepadBinding] | None = None,
         vel_max: float = 1.0,
         ang_max: float = 1.0,
         scale: float = SCALE_PS4,
@@ -208,7 +208,7 @@ class SE3Gamepad(Gamepad):
 
     def __init__(
         self,
-        bindings: dict[str, GamepadBinding] = None,
+        bindings: dict[str, GamepadBinding] | None = None,
         pos_max: float = 1.0,
         rot_max: float = 1.0,
         scale: float = SCALE_PS4,

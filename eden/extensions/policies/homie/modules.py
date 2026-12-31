@@ -125,9 +125,6 @@ HOMIE_ALL_PD_GAINS: dict[int, tuple[float, float]] = {**HOMIE_PD_GAINS, **HOMIE_
 # Number of DOFs HOMIE controls (legs 12 + waist 3).
 HOMIE_NUM_ACTIONS: int = 15
 
-# Number of DOFs observed by HOMIE (all 29 body DOFs).
-HOMIE_DOF_OBS_SIZE: int = 29
-
 # Observation dimensions.
 HOMIE_ONE_STEP_OBS: int = 86  # 7 cmd + 3 ang_vel + 3 gravity + 29 dof_pos + 29 dof_vel + 15 prev_actions
 HOMIE_HISTORY_LENGTH: int = 6

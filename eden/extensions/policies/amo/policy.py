@@ -3,8 +3,10 @@
 from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 import torch
+import torch.nn as nn
 
 from eden.extensions.policies.base import PolicyBase, PolicyOptions, POLICY_REGISTRY
+from eden.utils.torch import load_torchscript_archive_state_dict
 from eden.options.managers.observations import ObservationGroupOptions
 from eden.options.robots.unitree_g1 import G1_UCSD_NO_WRIST_DOFS_NAME, G1Dofs29NoWristDof
 from eden.terms import ObsTerm
@@ -98,6 +100,97 @@ def amo_g1_robot(**overrides: Any) -> G1Dofs29NoWristDof:
     )
 
 
+class _AMOHistoryEncoder(nn.Module):
+    """State-history 1D-CNN encoder matching ``amo_jit.pt``'s ``_orig_actor.history_encoder``."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.encoder = nn.Sequential(nn.Linear(93, 30), nn.ELU())
+        self.conv_layers = nn.Sequential(
+            nn.Conv1d(30, 20, kernel_size=4, stride=2),
+            nn.ELU(),
+            nn.Conv1d(20, 10, kernel_size=2, stride=1),
+            nn.ELU(),
+            nn.Flatten(1),
+        )
+        self.linear_output = nn.Sequential(nn.Linear(30, 20), nn.ELU())
+
+    def forward(self, obs: torch.Tensor) -> torch.Tensor:
+        batch = obs.shape[0]
+        h = self.encoder(obs.reshape(batch * 10, -1)).reshape(batch, 10, -1).permute(0, 2, 1)
+        return self.linear_output(self.conv_layers(h))
+
+
+class _AMOOrigActor(nn.Module):
+    """Active encoder submodules of ``amo_jit.pt``'s ``_orig_actor``."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.history_encoder = _AMOHistoryEncoder()
+        self.text_feat_encoder = nn.Sequential(
+            nn.Linear(93, 128),
+            nn.ELU(),
+            nn.Linear(128, 16),
+            nn.ELU(),
+        )
+        self.text_feat_merger = nn.Sequential(nn.Linear(64, 16), nn.ELU())
+
+
+class _AMOPolicyNet(nn.Module):
+    """Pure-PyTorch reconstruction of ``amo_jit.pt`` (``ActorDistillLocoPrivHardware``).
+
+    Preserves bit-exact forward parity with the frozen TorchScript archive without requiring
+    ``torch.jit`` (removed in PyTorch 2.16) and allocates its internal zero-padding tensor on
+    the input tensor's device rather than hardcoding ``cuda:0``.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._orig_actor = _AMOOrigActor()
+        self.student_actor_backbone = nn.Sequential(
+            nn.Linear(2474, 1024),
+            nn.ELU(),
+            nn.Linear(1024, 1024),
+            nn.ELU(),
+            nn.Linear(1024, 512),
+            nn.ELU(),
+            nn.Linear(512, 15),
+        )
+
+    def forward(self, obs_teacher: torch.Tensor, extra_hist: torch.Tensor) -> torch.Tensor:
+        obs_teacher0 = torch.cat([obs_teacher[:, -372:], obs_teacher], dim=1)
+        zeros = torch.zeros(
+            (obs_teacher0.shape[0], 105),
+            dtype=obs_teacher0.dtype,
+            device=obs_teacher0.device,
+        )
+        obs_teacher1 = torch.cat([obs_teacher0[:, :465], zeros, obs_teacher0[:, 465:]], dim=1)
+
+        text_in = obs_teacher1[:, :372].reshape(-1, 93)
+        text_feat = self._orig_actor.text_feat_merger(
+            self._orig_actor.text_feat_encoder(text_in).view(obs_teacher1.shape[0], -1)
+        )
+
+        obs = obs_teacher1[:, 372:]
+        obs_prop = obs[:, :93]
+        obs_demo = obs[:, 198:215]
+        obs_priv_explicit = obs[:, 215:218]
+        hist = obs[:, -930:].view(-1, 10, 93)
+        hist_latent = self._orig_actor.history_encoder(hist)
+
+        x = torch.cat([extra_hist, text_feat, obs_prop, obs_demo, obs_priv_explicit, hist_latent], dim=1)
+        return self.student_actor_backbone(x)
+
+
+def _load_amo_policy(checkpoint_path: str, device: torch.device | str) -> _AMOPolicyNet:
+    model = _AMOPolicyNet()
+    archive_state = load_torchscript_archive_state_dict(checkpoint_path, map_location=device)
+    # ``amo_jit.pt`` retains unused teacher-only ``_orig_actor.{priv_encoder,actor_backbone}`` weights.
+    active_keys = set(model.state_dict().keys())
+    model.load_state_dict({k: v for k, v in archive_state.items() if k in active_keys}, strict=True)
+    return model.to(device).eval()
+
+
 @POLICY_REGISTRY.register()
 class AMOPolicy(PolicyBase):
     """AMO: Adaptive Motion Optimization for Hyper-Dexterous Humanoid Whole-Body Control."""
@@ -113,8 +206,7 @@ class AMOPolicy(PolicyBase):
     def __init__(self, env: EnvBase, options: PolicyOptions):
         super().__init__(env, options)
 
-        self._policy = torch.jit.load(self.checkpoint_path, map_location=env.device)
-        self._policy.eval()
+        self._policy = _load_amo_policy(self.checkpoint_path, env.device)
 
     @classmethod
     def robot_options(cls) -> G1Dofs29NoWristDof:

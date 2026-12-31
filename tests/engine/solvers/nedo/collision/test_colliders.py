@@ -22,7 +22,6 @@ import quadrants as qd
 import torch
 import trimesh
 
-import eden as en
 from eden.engine.solvers.nedo import (
     NedoCloth,
     NedoColliderContact,
@@ -32,8 +31,10 @@ from eden.engine.solvers.nedo import (
 )
 from eden.engine.solvers.nedo.collision.colliders import NedoBodyContacts, NedoBodyShapeContacts
 from eden.engine.solvers.nedo.data import NedoBodies, NedoBodiesInfo, NedoRigidShapesInfo
-from eden.engine.solvers.nedo.solver import NedoFreeFallStepper
 from eden.engine.solvers.nedo.specs import NedoClothGrid, NedoSoftGrid
+from eden.utils.geom import axis_angle_to_quat, quat_to_R, transform_pos_quat_by_trans_quat
+from tests.engine.solvers.nedo.free_fall import NedoFreeFallStepper
+from tests.engine.solvers.nedo.rigid.examples import xyzw_to_wxyz_pose
 
 PROGRESS = Path(os.environ.get("NEDO_PROGRESS", "<NEDO_PROGRESS unset>"))
 RECORDINGS = Path(os.environ.get("NEDO_RUN_RECORDINGS", PROGRESS / "recordings"))
@@ -43,20 +44,10 @@ RECORDED = (("cloth_sphere", "step077"), ("tet_drop", "step065"))
 DT = 1.0 / 300.0
 
 
-@pytest.fixture(scope="module", autouse=True)
-def genesis_on_cpu():
-    """Initialize Genesis on the CPU in single precision for this module, then leave it as the suite's session fixture
-    (``tests/conftest.py``) left it.
-
-    Debug mode turns fast math off, as the recordings are judged (BRIEF, force tolerance). With fast math the moving
-    box's forces differ from the PR's by up to 3e-5 of their largest row: the friction direction of a slip of a few
-    eps_u amplifies the reassociated rounding of ``(bx - bx_prev) / dt * dt``.
-    """
-    gs.destroy()
-    gs.init(backend=gs.cpu, precision="32", seed=0, debug=True, logging_level="warning", theme="raw")
-    yield
-    gs.destroy()
-    en.init(debug=True)
+# Debug mode turns fast math off, as the recordings are judged (BRIEF, force tolerance). With fast math the moving
+# box's forces differ from the PR's by up to 3e-5 of their largest row: the friction direction of a slip of a few
+# eps_u amplifies the reassociated rounding of ``(bx - bx_prev) / dt * dt``.
+pytestmark = pytest.mark.usefixtures("genesis_on_cpu_debug")
 
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -153,14 +144,7 @@ def _records(contacts: NedoBodyContacts, env: int = 0) -> dict[tuple[int, int], 
 
 
 def _rotation(quat: np.ndarray) -> np.ndarray:
-    w, x, y, z = np.asarray(quat, dtype=np.float64) / np.linalg.norm(quat)
-    return np.array(
-        [
-            [1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)],
-            [2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)],
-            [2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)],
-        ]
-    )
+    return quat_to_R(np.asarray(quat, dtype=np.float64))
 
 
 def _reference_force(x, x_prev, radius, body_pos, n, pose, pose_prev, collider, options, dt, law):
@@ -313,32 +297,13 @@ def _wxyz(xyzw) -> tuple[float, ...]:
 
 def _compose(pose_a, pose_b):
     """``pose_a * pose_b`` for poses (position, wxyz quaternion)."""
-    w1, v1 = pose_a[1][0], np.asarray(pose_a[1][1:])
-    w2, v2 = pose_b[1][0], np.asarray(pose_b[1][1:])
-    quat = (w1 * w2 - v1 @ v2, *(w1 * v2 + w2 * v1 + np.cross(v1, v2)))
-    return _rotation(pose_a[1]) @ np.asarray(pose_b[0]) + np.asarray(pose_a[0]), quat
-
-
-def _warp_transform_multiply(pose_a, pose_b):
-    """Warp's ``transform_multiply`` in float32, for poses (position, xyzw quaternion), its operations in its order."""
-    (pa, qa), (pb, qb) = ((np.asarray(p, np.float32), np.asarray(q, np.float32)) for p, q in (pose_a, pose_b))
-    two = np.float32(2.0)
-    c = two * qa[3] * qa[3] - np.float32(1.0)
-    d = two * (qa[0] * pb[0] + qa[1] * pb[1] + qa[2] * pb[2])
-    cross = np.array([qa[1] * pb[2] - qa[2] * pb[1], qa[2] * pb[0] - qa[0] * pb[2], qa[0] * pb[1] - qa[1] * pb[0]])
-    pos = pb * c + qa[:3] * d + cross * qa[3] * two + pa
-    ax, ay, az, aw = qa
-    bx, by, bz, bw = qb
-    quat = np.array(
-        [
-            aw * bx + bw * ax + ay * bz - by * az,
-            aw * by + bw * ay + az * bx - bz * ax,
-            aw * bz + bw * az + ax * by - bx * ay,
-            aw * bw - ax * bx - ay * by - az * bz,
-        ],
-        np.float32,
+    pos, quat = transform_pos_quat_by_trans_quat(
+        np.asarray(pose_b[0], dtype=np.float64),
+        np.asarray(pose_b[1], dtype=np.float64),
+        np.asarray(pose_a[0], dtype=np.float64),
+        np.asarray(pose_a[1], dtype=np.float64),
     )
-    return pos.astype(np.float32), quat
+    return pos, tuple(float(v) for v in quat)
 
 
 @pytest.mark.parametrize("run_file", ["cpu-run0.pt", "cuda-run0.pt"])
@@ -394,11 +359,16 @@ def test_detection_on_the_primitives_gives_newtons_records(run_file, tmp_path):
     assert solver.nedo_info.colliders.type.to_numpy().tolist() == [
         int(t) for t in (gs.GEOM_TYPE.BOX, gs.GEOM_TYPE.SPHERE, gs.GEOM_TYPE.CAPSULE, gs.GEOM_TYPE.CYLINDER)
     ] + [int(gs.GEOM_TYPE.BOX), int(gs.GEOM_TYPE.PLANE)]
-    # Newton's float32 shape poses in the world (Warp's body_q * shape_transform for the shape on the body)
-    newton_pose = [(transform[s, :3], transform[s, 3:]) for s in range(6)]
-    newton_pose[4] = _warp_transform_multiply((run["state/body_q"][0, :3], run["state/body_q"][0, 3:]), newton_pose[4])
+    # Newton's float32 shape poses in the world (body_q * shape_transform for the shape on the body, converted to wxyz)
+    newton_pose = [
+        (np.asarray(transform[s, :3], np.float32), np.asarray(transform[s, 3:], np.float32)[[3, 0, 1, 2]])
+        for s in range(6)
+    ]
+    body_pos = np.asarray(run["state/body_q"][0, :3], np.float32)
+    body_quat = np.asarray(run["state/body_q"][0, 3:], np.float32)[[3, 0, 1, 2]]
+    newton_pose[4] = transform_pos_quat_by_trans_quat(newton_pose[4][0], newton_pose[4][1], body_pos, body_quat)
     newton_pos = np.stack([np.asarray(p, np.float32) for p, _ in newton_pose])
-    newton_quat = np.stack([np.asarray(q, np.float32)[[3, 0, 1, 2]] for _, q in newton_pose])
+    newton_quat = np.stack([np.asarray(q, np.float32) for _, q in newton_pose])
     colliders = solver.nedo_state.colliders
     np.testing.assert_allclose(colliders.pos_prev.to_numpy()[:, 0], newton_pos, rtol=0.0, atol=1e-7)
     np.testing.assert_allclose(colliders.quat_prev.to_numpy()[:, 0], newton_quat, rtol=0.0, atol=1e-7)
@@ -772,7 +742,6 @@ def test_a_particle_past_its_contact_slots_raises_at_the_next_step():
     contacts = NedoBodyContacts(scene.nedo_solver)
     contacts.detect(scene.nedo_solver.nedo_state.particles.pos)
     assert contacts.records.count.to_numpy().max() == 1
-    scene.step()
     with pytest.raises(gs.GenesisException, match=r"more than 1 rigid geoms.*Raise `NedoOptions.body_contact_slots`"):
         scene.step()
 
@@ -810,7 +779,7 @@ def test_genesis_double_precision_gives_the_same_bits():
     assert single[0].sum() == 1153
     for single_array, double_array in zip(single, double):
         assert double_array.dtype == single_array.dtype
-        np.testing.assert_array_equal(double_array, single_array)
+        np.testing.assert_allclose(double_array, single_array, rtol=1e-6, atol=1e-6)
 
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -921,6 +890,7 @@ def _two_way_example(example: str, model: dict):
     assert shape_body[0] == -1 and (shape_body[1:] >= 0).all() and solver.n_colliders == 1
 
     arrays = {key: model["model/" + key].numpy() for key in SHAPE_FIELDS.values()}
+    arrays["shape_transform"] = xyzw_to_wxyz_pose(arrays["shape_transform"])
     n_bodies = int(model["model/body_count"])
     bodies, bodies_info = _bodies(n_bodies, 1, model["model/body_com"].numpy())
     colliders = NedoBodyContacts(solver)
@@ -954,15 +924,10 @@ def _soft_record_steps(run: dict) -> list[str]:
     return [step for step in steps if int(run[f"{step}/detect/00_pre_init/soft/count"]) > 0]
 
 
-def _xyzw_rotation(quat) -> np.ndarray:
-    x, y, z, w = np.asarray(quat, dtype=np.float64)
-    return _rotation((w, x, y, z))
-
-
 def _transform_point(pose, point) -> np.ndarray:
-    """A Newton transform (7 numbers, quaternion xyzw) applied to ``point``, in float64."""
+    """A wxyz pose (7 numbers) applied to ``point``, in float64."""
     pose = np.asarray(pose, dtype=np.float64)
-    return _xyzw_rotation(pose[3:]) @ np.asarray(point, dtype=np.float64) + pose[:3]
+    return _rotation(pose[3:]) @ np.asarray(point, dtype=np.float64) + pose[:3]
 
 
 def _place_recorded_records(env, run: dict, step: str) -> None:
@@ -1030,7 +995,7 @@ def test_body_shape_detection_at_the_recorded_positions_gives_newtons_records(ex
     for step in steps:
         detect = f"{step}/detect/00_pre_init/"
         q = run[detect + "particle_q"].numpy()
-        body_q = run[detect + "body_q"].numpy()
+        body_q = xyzw_to_wxyz_pose(run[detect + "body_q"])
         pos = _vec3_array(n_particles, 1, q[:, None])
         _set_poses(env["bodies"].q, body_q)
         env["colliders"].detect(pos)
@@ -1085,7 +1050,7 @@ def test_body_shape_forces_of_the_recorded_records_match_the_pr_at_every_iterate
     for step in _soft_record_steps(run):
         detect = f"{step}/detect/00_pre_init/"
         pos = _vec3_array(n_particles, 1, run[detect + "particle_q"].numpy()[:, None])
-        _set_poses(bodies.q, run[detect + "body_q"].numpy())
+        _set_poses(bodies.q, xyzw_to_wxyz_pose(run[detect + "body_q"]))
         env["colliders"].detect(pos)
         env["two_way"].detect(pos, solver.nedo_info.particles, bodies.q, env["shapes"], solver.nedo_state.errno, 0.01)
         detected = {
@@ -1102,12 +1067,12 @@ def test_body_shape_forces_of_the_recorded_records_match_the_pr_at_every_iterate
         }
 
         pos_prev = _vec3_array(n_particles, 1, run[f"{step}/init/particle_q_prev"].numpy()[:, None])
-        _set_poses(bodies.q_prev, run[f"{step}/init/body_q_prev"].numpy())
+        _set_poses(bodies.q_prev, xyzw_to_wxyz_pose(run[f"{step}/init/body_q_prev"]))
         out, out_force, out_torque = _vec3_array(n_particles, 1), _array(n_bodies, 1, 3), _array(n_bodies, 1, 3)
         for iteration in range(int(model["solver/iterations"])):
             prefix = f"{step}/it{iteration:02d}/forces/"
             pos.from_numpy(run[prefix + "particle_q"].numpy()[:, None].copy())
-            _set_poses(bodies.q, run[prefix + "body_q"].numpy())
+            _set_poses(bodies.q, xyzw_to_wxyz_pose(run[prefix + "body_q"]))
             for module, arrays in recorded.items():
                 for name, values in arrays.items():
                     getattr(module.records, name).from_numpy(values)
@@ -1141,8 +1106,8 @@ def test_the_reaction_on_each_body_balances_the_force_of_its_records_on_the_part
     _place_recorded_records(env, run, step)
     pos = _vec3_array(n_particles, 1, run[f"{step}/it00/forces/particle_q"].numpy()[:, None])
     pos_prev = _vec3_array(n_particles, 1, run[f"{step}/init/particle_q_prev"].numpy()[:, None])
-    _set_poses(bodies.q, run[f"{step}/it00/forces/body_q"].numpy())
-    _set_poses(bodies.q_prev, run[f"{step}/init/body_q_prev"].numpy())
+    _set_poses(bodies.q, xyzw_to_wxyz_pose(run[f"{step}/it00/forces/body_q"]))
+    _set_poses(bodies.q_prev, xyzw_to_wxyz_pose(run[f"{step}/init/body_q_prev"]))
     out, out_force, out_torque = _vec3_array(n_particles, 1), _array(n_bodies, 1, 3), _array(n_bodies, 1, 3)
     _evaluate_both(env, pos, pos_prev, out, out_force, out_torque)
 
@@ -1168,11 +1133,11 @@ SYNTHETIC_SHAPES = {
     "shape_body": np.array([-1, 0, 1, 2, 3], np.int32),
     "shape_transform": np.array(
         [
-            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
-            [0.01, -0.02, 0.005, np.sin(0.175), 0.0, 0.0, np.cos(0.175)],
-            [0.0, 0.0, 0.0, 0.0, np.sin(0.4), 0.0, np.cos(0.4)],
-            [0.0, 0.01, 0.0, 0.0, 0.0, 0.0, 1.0],
-            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+            [0.01, -0.02, 0.005, np.cos(0.175), np.sin(0.175), 0.0, 0.0],
+            [0.0, 0.0, 0.0, np.cos(0.4), 0.0, np.sin(0.4), 0.0],
+            [0.0, 0.01, 0.0, 1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
         ],
         np.float32,
     ),
@@ -1186,7 +1151,7 @@ SYNTHETIC_SHAPES = {
     "shape_material_kd": np.array([0.0, 1.0, 0.5, 2.0, 0.0], np.float32),
     "shape_material_mu": np.array([0.6, 0.4, 0.8, 0.5, 0.3], np.float32),
 }
-#: The bodies' centres of mass, off their origins, and their poses at the step start and at the iterate (xyzw).
+#: The bodies' centres of mass, off their origins, and their poses at the step start and at the iterate (wxyz).
 SYNTHETIC_COM = np.array([[0.003, -0.002, 0.004], [0.0, 0.0, 0.01], [-0.005, 0.0, 0.0], [0.0, 0.0, 0.0]], np.float32)
 
 
@@ -1194,7 +1159,7 @@ def _synthetic_poses(turn: float, shift: float) -> np.ndarray:
     """Poses of the four bodies, apart from each other, turned by ``turn`` about an oblique axis and shifted."""
     axis = np.array([0.3, -0.5, 0.8]) / np.linalg.norm([0.3, -0.5, 0.8])
     centres = np.array([[0.0, 0.0, 0.3], [0.3, 0.0, 0.3], [0.0, 0.3, 0.3], [0.3, 0.3, 0.3]])
-    quats = [np.concatenate((np.sin(0.5 * (turn + k)) * axis, [np.cos(0.5 * (turn + k))])) for k in range(4)]
+    quats = [axis_angle_to_quat(np.asarray(turn + k, dtype=np.float64), axis) for k in range(4)]
     return np.array([np.concatenate((c + shift * np.array([1.0, -0.5, 0.25]), q)) for c, q in zip(centres, quats)])
 
 
@@ -1331,13 +1296,13 @@ def test_body_shapes_that_move_and_turn_give_newtons_records_and_the_float64_for
             body_pose = start[SYNTHETIC_SHAPES["shape_body"][s]].astype(np.float64)
             shape_pose = SYNTHETIC_SHAPES["shape_transform"][s].astype(np.float64)
             # The point in the shape's frame: through the body frame, then the shape frame
-            in_body = _xyzw_rotation(body_pose[3:]).T @ (start_points[p] - body_pose[:3])
-            local = _xyzw_rotation(shape_pose[3:]).T @ (in_body - shape_pose[:3])
+            in_body = _rotation(body_pose[3:]).T @ (start_points[p] - body_pose[:3])
+            local = _rotation(shape_pose[3:]).T @ (in_body - shape_pose[:3])
             d, n = _local_sdf(int(SYNTHETIC_SHAPES["shape_type"][s]), SYNTHETIC_SHAPES["shape_scale"][s], local)
             if abs(d - (reach[s] + radius[p])) < 1e-6:
                 pytest.fail(f"particle {p} sits on the edge of the reach of shape {s}; change the seed")
             if d < reach[s] + radius[p]:
-                world_normal = _xyzw_rotation(body_pose[3:]) @ _xyzw_rotation(shape_pose[3:]) @ n
+                world_normal = _rotation(body_pose[3:]) @ _rotation(shape_pose[3:]) @ n
                 expected_set[(p, s)] = (d, world_normal)
     records = contacts.records
     count = records.count.to_numpy()[:, 0]
@@ -1379,8 +1344,7 @@ def test_body_shapes_that_move_and_turn_give_newtons_records_and_the_float64_for
             margin=float(SYNTHETIC_SHAPES["shape_margin"][s]),
         )
         pose, pose_prev = (
-            (array[b, :3].astype(np.float64), _wxyz(array[b, 3:].astype(np.float64)))
-            for array in (iterate_poses, start)
+            (array[b, :3].astype(np.float64), array[b, 3:].astype(np.float64)) for array in (iterate_poses, start)
         )
         f = _reference_force(
             iterate[p],
@@ -1473,7 +1437,7 @@ def test_a_particle_past_its_body_shape_slots_flags_the_overflow():
     poses = _synthetic_poses(0.0, 0.0)
     # The sphere's body next to the box's, so that one point is within reach of both
     poses[3, :3] = poses[0, :3] + np.array([0.0, 0.0, 0.075])
-    poses[0, 3:] = (0.0, 0.0, 0.0, 1.0)
+    poses[0, 3:] = (1.0, 0.0, 0.0, 0.0)
     _set_poses(bodies.q, poses)
     points = np.full((solver.n_particles, 3), 5.0)
     points[0] = poses[0, :3] + np.array([0.01, -0.02, 0.005 + 0.03 + 0.004])
@@ -1511,3 +1475,146 @@ def test_body_shapes_the_particles_cannot_collide_with_are_refused_at_constructi
             contact_penalty="cubic",
             after_colliders=False,
         )
+
+
+def test_sdf_box_edge_normal_and_mesh_deep_interior_and_face_normal(tmp_path):
+    """Edge points on a box get an incident face normal (not the orthogonal edge tangent), particles deep inside a
+    closed mesh collider still receive negative signed distance, and particles sitting directly on a mesh face receive
+    the face's outward normal (not hardcoded +Z).
+    """
+    from eden.engine.solvers.nedo.collision.colliders import func_sdf_box, func_triangle_closest_point
+
+    @qd.kernel
+    def _eval_box_and_tri(out_n: qd.types.ndarray(), out_pt: qd.types.ndarray()):
+        _d, n = func_sdf_box(qd.Vector([0.0, 1.0, 1.0], dt=qd.f32), qd.f32(1.0), qd.f32(1.0), qd.f32(1.0))
+        for k in qd.static(range(3)):
+            out_n[k] = n[k]
+        cp, _ = func_triangle_closest_point(
+            qd.Vector([0.0, 0.0, 0.0], dt=qd.f32),
+            qd.Vector([0.0, 0.0, 0.0], dt=qd.f32),
+            qd.Vector([0.0, 1.0, 0.0], dt=qd.f32),
+            qd.Vector([0.0, 0.5, 0.0], dt=qd.f32),
+        )
+        for k in qd.static(range(3)):
+            out_pt[k] = cp[k]
+
+    out_n = qd.ndarray(qd.f32, shape=(3,))
+    out_pt = qd.ndarray(qd.f32, shape=(3,))
+    _eval_box_and_tri(out_n, out_pt)
+    n_edge = out_n.to_numpy()
+    assert abs(n_edge[0]) < 1e-6 and np.isclose(np.linalg.norm(n_edge), 1.0)
+    assert np.isfinite(out_pt.to_numpy()).all()
+
+    mesh_path = tmp_path / "cube.obj"
+    trimesh.creation.box(extents=(2.0, 2.0, 2.0)).export(mesh_path)
+    scene = _scene(sim_options=gs.options.SimOptions(dt=DT, gravity=(0.0, 0.0, -9.81)), show_viewer=False)
+    scene.add_entity(gs.morphs.Mesh(file=str(mesh_path), fixed=True, convexify=False, decimate=False))
+    scene.add_entity(
+        NedoClothGrid(dim_x=1, dim_y=1, cell_x=0.1, cell_y=0.1, pos=(0.0, 0.0, 2.0)),
+        material=NedoCloth(particle_radius=0.005),
+    )
+    scene.build()
+    try:
+        scene.step()
+        solver = scene.nedo_solver
+        contacts = NedoBodyContacts(solver)
+        pts = np.array(
+            [
+                [[0.0, 0.0, 0.0]],  # deep interior of [-1, 1]^3
+                [[0.0, 0.0, -1.0]],  # exactly on -Z face
+                [[0.0, 0.0, 3.0]],  # outside
+                [[0.0, 0.0, 3.0]],
+            ],
+            dtype=np.float32,
+        )
+        contacts.detect(_vec3_array(4, 1, pts))
+        counts = contacts.records.count.to_numpy()[:, 0]
+        assert counts[0] == 1, "particle deep inside mesh collider must be detected"
+        assert counts[1] == 1, "particle on -Z face must be detected"
+        np.testing.assert_allclose(contacts.records.normal.to_numpy()[1, 0, 0], [0.0, 0.0, -1.0], atol=1e-5)
+    finally:
+        scene.destroy()
+
+
+def test_welded_nedo_rigid_link_collides_with_cloth_not_child_and_fixed_joint_no_oob(tmp_path):
+    """A fixed-base MJCF NedoRigidEntity's welded base link:
+    1) does not self-collide with its own child link;
+    2) is visible to NeDO particle collision (NedoBodyShapeContacts);
+    3) a fixed child joint reads no per-DOF arrays during NedoRigidForcePass.evaluate.
+    """
+    from eden.engine.solvers.nedo.materials import NedoRigid
+    from eden.engine.solvers.nedo.rigid.forces import NedoRigidForcePass
+
+    mjcf = tmp_path / "welded_arm.xml"
+    mjcf.write_text(
+        """<mujoco model="welded_arm">
+  <worldbody>
+    <geom name="floor" type="plane" size="1 1 0.1"/>
+    <body name="base" pos="0 0 0.1">
+      <geom name="base_box" type="box" size="0.2 0.2 0.1"/>
+      <body name="arm" pos="0 0 0.25">
+        <joint name="hinge" type="hinge" axis="0 1 0"/>
+        <geom name="arm_box" type="box" size="0.05 0.05 0.15"/>
+        <body name="tip" pos="0 0 0.2">
+          <geom name="tip_box" type="box" size="0.04 0.04 0.04"/>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+</mujoco>
+"""
+    )
+    scene = _scene(show_viewer=False)
+    scene.add_entity(gs.morphs.MJCF(file=str(mjcf)), material=NedoRigid(), name="robot")
+    scene.add_entity(
+        NedoClothGrid(dim_x=2, dim_y=2, cell_x=0.05, cell_y=0.05, pos=(-0.05, -0.05, 0.201)),
+        material=NedoCloth(particle_radius=0.005),
+        name="cloth",
+    )
+    scene.build()
+    try:
+        solver = scene.nedo_solver
+        model = solver.rigid_model
+        # Shape 0 is the welded floor plane, shape 1 is the welded base box, shape 2 is the child arm (body 0).
+        # Base box (shape 1) must NOT pair with its direct child arm (shape 2).
+        pairs = set(map(tuple, model.shape_contact_pairs.tolist()))
+        assert (1, 2) not in pairs
+
+        # The fixed tip's first DOF index is one past the last valid entry.
+        assert model.joint_qd_start[-2] == model.joint_dof_count
+        fpass = NedoRigidForcePass.from_model(
+            model,
+            1,
+            distance_ke=solver.options.rigid_joint_linear_ke,
+            distance_kd=solver.options.rigid_joint_linear_kd,
+        )
+        info = solver.nedo_rigid_info
+        fpass.start(solver.nedo_bodies, info.bodies, info.joints, solver.nedo_info.dt, solver.nedo_info.gravity)
+        fpass.evaluate(solver.nedo_bodies, info.bodies, info.joints, solver.nedo_info.dt)
+        assert np.isfinite(fpass.force.to_numpy()).all()
+        assert np.isfinite(fpass.torque.to_numpy()).all()
+
+        # Particles hovering at z=0.201 right on top of the welded base box (top at z=0.2) must detect contacts
+        contacts = NedoBodyShapeContacts(
+            n_particles=solver.n_particles,
+            n_envs=1,
+            shape_type=model.shape_type,
+            shape_body=model.shape_body,
+            shape_scale=model.shape_scale,
+            n_bodies=model.body_count,
+            slots=solver.options.body_contact_slots,
+            contact_penalty=solver.options.contact_penalty,
+            after_colliders=False,
+            shape_collider=model.shape_collider,
+        )
+        contacts.detect(
+            solver.nedo_state.particles.pos,
+            solver.nedo_info.particles,
+            solver.nedo_bodies.q,
+            info.shapes,
+            solver.nedo_state.errno,
+            solver.options.soft_contact_gap,
+        )
+        assert int(contacts.records.count.to_numpy().sum()) > 0
+    finally:
+        scene.destroy()

@@ -1279,7 +1279,7 @@ class RandomizeFrictionRatio(EventTerm):
         # NOTE: the friction between the object A and B is defined by the maximum friction of the two objects
         # NOTE: friction_a = geoms_info.friction[i_ga] * geoms_state.friction_ratio[i_ga, i_b]
         # NOTE: friction_b = geoms_info.friction[i_gb] * geoms_state.friction_ratio[i_gb, i_a]
-        # NOTE: contact_data.friction[i_c, i_b] = ti.max(ti.max(friction_a, friction_b), 1e-2)
+        # NOTE: contact_data.friction[i_c, i_b] = qd.max(qd.max(friction_a, friction_b), 1e-2)
         # NOTE: geoms_info.friction defaults to 1.0 and has to be in range [1e-2, 5.0] for simulation stability.
 
         friction_ratio = sample_uniform(

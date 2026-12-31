@@ -38,7 +38,7 @@ class IKResult:
     right_rot_err: float
     converged: bool
     iterations: int
-    root_pos_offset: np.ndarray = None  # (3,) how much root moved from target
+    root_pos_offset: np.ndarray | None = None  # (3,) how much root moved from target
     cost: float = 0.0
     seed_index: int = 0
     used_multiseed: bool = False
@@ -55,9 +55,9 @@ class FrameIKTargets:
     right_pos: np.ndarray  # (3,)
     right_quat: np.ndarray  # (4,) wxyz
     fixed_upper_body_qpos: np.ndarray  # (nq - 7,) joints after the free root; legs seed IK when no initial_leg_qpos
-    ref_leg_qpos: np.ndarray = None  # (n_leg_dofs,), 12 for the G1
-    left_point_scale: np.ndarray = None
-    right_point_scale: np.ndarray = None
+    ref_leg_qpos: np.ndarray | None = None  # (n_leg_dofs,), 12 for the G1
+    left_point_scale: np.ndarray | None = None
+    right_point_scale: np.ndarray | None = None
     root_xy_weight: float = 2.0
     root_z_weight: float = 10.0
 
@@ -217,10 +217,6 @@ class JacobianIK:
         self._jacr_left = np.zeros((3, model.nv), dtype=np.float64)
         self._jacp_right = np.zeros((3, model.nv), dtype=np.float64)
         self._jacr_right = np.zeros((3, model.nv), dtype=np.float64)
-        self._quat_left = np.zeros(4, dtype=np.float64)
-        self._quat_right = np.zeros(4, dtype=np.float64)
-        self._err_rot_left = np.zeros(3, dtype=np.float64)
-        self._err_rot_right = np.zeros(3, dtype=np.float64)
 
         # Multi-point IK buffers: toe and heel Jacobians for each foot
         self._jacp_left_toe = np.zeros((3, model.nv), dtype=np.float64)
@@ -384,8 +380,8 @@ class JacobianIK:
 
     def _candidate_leg_seeds(
         self,
-        initial_leg_qpos: np.ndarray = None,
-        ref_leg_qpos: np.ndarray = None,
+        initial_leg_qpos: np.ndarray | None = None,
+        ref_leg_qpos: np.ndarray | None = None,
     ) -> list:
         """Build deterministic candidate seeds, ordered by continuity priority."""
         seeds = []
@@ -428,9 +424,9 @@ class JacobianIK:
     def _ik_result_cost(
         self,
         result: IKResult,
-        initial_leg_qpos: np.ndarray = None,
-        ref_leg_qpos: np.ndarray = None,
-        initial_root_pos: np.ndarray = None,
+        initial_leg_qpos: np.ndarray | None = None,
+        ref_leg_qpos: np.ndarray | None = None,
+        initial_root_pos: np.ndarray | None = None,
         root_continuity_weight: float = 0.0,
     ) -> float:
         """Stable top-k style scalar score for candidate IK results."""
@@ -458,7 +454,7 @@ class JacobianIK:
             return 1e16
         return float(cost)
 
-    def _needs_multiseed(self, result: IKResult, initial_leg_qpos: np.ndarray = None) -> bool:
+    def _needs_multiseed(self, result: IKResult, initial_leg_qpos: np.ndarray | None = None) -> bool:
         if not self.multiseed_enabled or self.multiseed_num_seeds <= 1:
             return False
         pos_err = max(float(result.left_pos_err), float(result.right_pos_err))
@@ -474,7 +470,7 @@ class JacobianIK:
                 return True
         return False
 
-    def _resolve_point_weights(self, point_scale: np.ndarray = None) -> np.ndarray:
+    def _resolve_point_weights(self, point_scale: np.ndarray | None = None) -> np.ndarray:
         """Combine static foot weights with optional per-call support scaling."""
         if point_scale is None:
             return self.point_weights
@@ -841,15 +837,15 @@ class JacobianIK:
         target_rf_pos: np.ndarray,
         target_rf_quat: np.ndarray,
         fixed_upper_body_qpos: np.ndarray,
-        initial_leg_qpos: np.ndarray = None,
-        ref_leg_qpos: np.ndarray = None,
+        initial_leg_qpos: np.ndarray | None = None,
+        ref_leg_qpos: np.ndarray | None = None,
         root_xy_weight: float = 2.0,
         root_z_weight: float = 10.0,
-        left_point_scale: np.ndarray = None,
-        right_point_scale: np.ndarray = None,
+        left_point_scale: np.ndarray | None = None,
+        right_point_scale: np.ndarray | None = None,
         allow_multiseed: bool = True,
         force_multiseed: bool = False,
-        initial_root_pos: np.ndarray = None,
+        initial_root_pos: np.ndarray | None = None,
         root_continuity_weight: float = 0.0,
     ) -> IKResult:
         """Solve IK with cuRobo-style adaptive multi-seed fallback.
@@ -969,12 +965,12 @@ class JacobianIK:
         target_rf_pos: np.ndarray,
         target_rf_quat: np.ndarray,
         fixed_upper_body_qpos: np.ndarray,
-        initial_leg_qpos: np.ndarray = None,
-        ref_leg_qpos: np.ndarray = None,
+        initial_leg_qpos: np.ndarray | None = None,
+        ref_leg_qpos: np.ndarray | None = None,
         root_xy_weight: float = 2.0,
         root_z_weight: float = 10.0,
-        left_point_scale: np.ndarray = None,
-        right_point_scale: np.ndarray = None,
+        left_point_scale: np.ndarray | None = None,
+        right_point_scale: np.ndarray | None = None,
     ) -> IKResult:
         """Solve legs + root xyz together — feet-first, root follows smoothly.
 

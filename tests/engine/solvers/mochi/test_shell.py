@@ -50,6 +50,8 @@ def _kernel_shell_stencil(
     mu: float,
     alpha: float,
     beta: float,
+    k_collapse: float,
+    k_stiffen: float,
     energy: qd.types.ndarray(),
     res: qd.types.ndarray(),
     K: qd.types.ndarray(),
@@ -65,7 +67,24 @@ def _kernel_shell_stencil(
     area, A_inv, B = func_shell_rest_data(X, is_missing, 1e-30)
     zero = qd.Matrix.zero(gs.qd_float, 2, 2)
     e, r, Km, _eps_m, _s = func_shell_elastic(
-        x, X, is_missing, area, A_inv, B, lam, mu, alpha, beta, 0.0, zero, zero, 1e-30, project, True
+        x,
+        X,
+        is_missing,
+        area,
+        A_inv,
+        B,
+        lam,
+        mu,
+        alpha,
+        beta,
+        k_collapse,
+        k_stiffen,
+        0.0,
+        zero,
+        zero,
+        1e-30,
+        project,
+        True,
     )
     energy[0] = e
     for p in qd.static(range(18)):
@@ -74,21 +93,23 @@ def _kernel_shell_stencil(
             K[p, q] = Km[p, q]
 
 
-def _shell_stencil(x, X, missing, params, project):
-    energy = np.zeros(1)
-    res = np.zeros(18)
-    K = np.zeros((18, 18))
+def _shell_stencil(x, X, missing, params, project, k_collapse=0.0, k_stiffen=0.0):
+    energy = np.zeros(1, dtype=gs.np_float)
+    res = np.zeros(18, dtype=gs.np_float)
+    K = np.zeros((18, 18), dtype=gs.np_float)
     _kernel_shell_stencil(
-        np.ascontiguousarray(x),
-        np.ascontiguousarray(X),
+        np.ascontiguousarray(x, dtype=gs.np_float),
+        np.ascontiguousarray(X, dtype=gs.np_float),
         np.asarray(missing, dtype=np.int32),
         *params,
+        float(k_collapse),
+        float(k_stiffen),
         energy,
         res,
         K,
         project,
     )
-    return energy[0], res, K
+    return float(energy[0]), res.astype(np.float64), K.astype(np.float64)
 
 
 @pytest.mark.precision("64")
@@ -280,3 +301,138 @@ def test_cloth_drapes_over_box(tmp_path, show_viewer):
     box_top = box_pos[2] + box_half[2]
     assert np.all(pos[center, 2] > box_top - 2.5e-3)
     assert np.all(pos[center, 2] < box_top + 1e-2)
+
+
+@pytest.mark.precision("64")
+def test_shell_collapse_barrier_and_strain_stiffening_finite_difference():
+    """Shell membrane strain stiffening (pure tension, mixed eigenvalues, pure compression) and membrane collapse
+    barrier (tension, compression, regularized extreme collapse) match central finite differences and stay PSD.
+    """
+    X = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [0.1, 0.0, 0.0],
+            [0.03, 0.09, 0.0],
+            [0.13, 0.09, 0.0],
+            [-0.07, 0.09, 0.0],
+            [0.07, -0.09, 0.0],
+        ],
+        dtype=float,
+    )
+    missing = (0, 0, 0)
+    zero_svk = (0.0, 0.0, 0.0, 0.0)
+    h = 1e-6
+
+    def fd_check(x, k_collapse, k_stiffen, check_hessian):
+        e, res, K = _shell_stencil(x, X, missing, zero_svk, False, k_collapse=k_collapse, k_stiffen=k_stiffen)
+        res_fd = np.zeros(9)
+        K_fd = np.zeros((9, 9))
+        for p in range(9):
+            dx = np.zeros((6, 3))
+            dx[p // 3, p % 3] = h
+            ep, rp, _ = _shell_stencil(x + dx, X, missing, zero_svk, False, k_collapse=k_collapse, k_stiffen=k_stiffen)
+            em, rm, _ = _shell_stencil(x - dx, X, missing, zero_svk, False, k_collapse=k_collapse, k_stiffen=k_stiffen)
+            res_fd[p] = (ep - em) / (2.0 * h)
+            K_fd[:, p] = (rp[:9] - rm[:9]) / (2.0 * h)
+        assert_allclose(res[:9], res_fd, atol=1e-7 * max(np.abs(res[:9]).max(), 1.0), rtol=0.0)
+        assert_allclose(K[:9, :9], K[:9, :9].T, atol=1e-12 * max(np.abs(K[:9, :9]).max(), 1.0), rtol=0.0)
+        assert np.linalg.eigvalsh(K[:9, :9]).min() > -1e-9 * max(np.abs(K[:9, :9]).max(), 1.0)
+        if check_hessian:
+            assert_allclose(K[:9, :9], K_fd, atol=1e-5 * max(np.abs(K[:9, :9]).max(), 1.0), rtol=0.0)
+        return e, res, K
+
+    # 1. Strain stiffening: inactive under pure compression, exact gradient and exact Hessian under tension and mixed.
+    x_comp = X.copy()
+    x_comp[:3] *= 0.8
+    e, res, K = _shell_stencil(x_comp, X, missing, zero_svk, False, k_stiffen=100.0)
+    assert_allclose(e, 0.0, atol=1e-18)
+    assert_allclose(res, 0.0, atol=1e-18)
+    assert_allclose(K, 0.0, atol=1e-18)
+
+    x_tens = X.copy()
+    x_tens[:3, 0] *= 1.25
+    x_tens[:3, 1] *= 1.15
+    e_t, _, _ = fd_check(x_tens, k_collapse=0.0, k_stiffen=100.0, check_hessian=True)
+    assert e_t > 0.0
+
+    # Mixed principal strains (tension along x, compression along y -> det(eps_m) < 0, exercising the mixed branch).
+    x_mixed = X.copy()
+    x_mixed[:3, 0] *= 1.25
+    x_mixed[:3, 1] *= 0.75
+    e_m, _, _ = fd_check(x_mixed, k_collapse=0.0, k_stiffen=100.0, check_hessian=True)
+    assert e_m > 0.0
+
+    # 2. Membrane collapse barrier: inactive under tension, exact gradient & PSD Gauss-Newton tangent under compression.
+    e_bt, res_bt, K_bt = _shell_stencil(x_tens, X, missing, zero_svk, False, k_collapse=50.0)
+    assert_allclose(e_bt, 0.0, atol=1e-18)
+    assert_allclose(res_bt, 0.0, atol=1e-18)
+    assert_allclose(K_bt, 0.0, atol=1e-18)
+
+    x_bcomp = X.copy()
+    x_bcomp[:3, 0] *= 0.85
+    x_bcomp[:3, 1] *= 0.70
+    e_bc, _, _ = fd_check(x_bcomp, k_collapse=50.0, k_stiffen=0.0, check_hessian=False)
+    assert e_bc > 0.0
+
+    # Extreme collapse below u0 = 2^-128 in fp64: finite energy, residual, and PSD tangent.
+    x_col = X.copy()
+    x_col[2, 1] = 1e-22
+    e_col, res_col, K_col = _shell_stencil(x_col, X, missing, zero_svk, False, k_collapse=50.0)
+    assert np.isfinite(e_col) and np.all(np.isfinite(res_col)) and np.all(np.isfinite(K_col))
+    assert e_col > e_bc
+    assert np.linalg.eigvalsh(0.5 * (K_col[:9, :9] + K_col[:9, :9].T)).min() > -1e-7 * np.abs(K_col[:9, :9]).max()
+
+
+@pytest.mark.precision("32")
+def test_shell_collapse_barrier_fp32_regularization():
+    """In single precision, the collapse barrier regularizes below u0 = 2^-16 without NaN/Inf."""
+    X = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [0.1, 0.0, 0.0],
+            [0.03, 0.09, 0.0],
+            [0.13, 0.09, 0.0],
+            [-0.07, 0.09, 0.0],
+            [0.07, -0.09, 0.0],
+        ],
+        dtype=np.float32,
+    )
+    x_col = X.copy()
+    x_col[2, 1] = 1e-4  # det_C / tr_C << 2^-16
+    e_col, res_col, K_col = _shell_stencil(x_col, X, (0, 0, 0), (0.0, 0.0, 0.0, 0.0), False, k_collapse=50.0)
+    assert np.isfinite(e_col) and e_col > 0.0
+    assert np.all(np.isfinite(res_col)) and np.all(np.isfinite(K_col))
+    assert np.linalg.eigvalsh(0.5 * (K_col[:9, :9] + K_col[:9, :9].T)).min() > -1e-5 * np.abs(K_col[:9, :9]).max()
+
+
+@pytest.mark.precision("64")
+def test_shell_collapse_barrier_and_stiffening_simulation(tmp_path, show_viewer):
+    """Compressing a shell sheet with the collapse barrier and tension stiffening stays finite and well-behaved."""
+    size = 0.2
+    verts, faces = _sheet_mesh(4, size)
+    obj_path = _write_obj(tmp_path / "sheet_barrier.obj", verts, faces)
+    scene = _mochi_scene(show_viewer, 1.0 / 60.0, gravity=(0.0, 0.0, 0.0), n_newton_iterations=8)
+    cloth = scene.add_entity(
+        gs.morphs.Mesh(file=obj_path, pos=(0.0, 0.0, 0.5)),
+        material=mochi_materials.Shell(
+            E=1e4,
+            nu=0.3,
+            rho=200.0,
+            thickness=1e-3,
+            membrane_collapse_barrier_scale=1e-3,
+            membrane_strain_stiffening_scale=0.1,
+        ),
+    )
+    scene.build()
+    rest = tensor_to_array(cloth.get_vertices_position())
+    left = np.flatnonzero(rest[:, 0] < -0.5 * size + 1e-6)
+    right = np.flatnonzero(rest[:, 0] > 0.5 * size - 1e-6)
+    cloth.set_vertices_fixed(left)
+    for i_step in range(30):
+        s = (i_step + 1) / 30.0
+        target = rest[right].copy()
+        target[:, 0] = rest[right, 0] - 0.85 * size * s
+        cloth.set_vertices_target(right, target)
+        scene.step()
+    assert np.all(np.isfinite(tensor_to_array(cloth.get_vertices_position())))
+    assert np.all(np.isfinite(tensor_to_array(cloth.get_vertices_velocity())))

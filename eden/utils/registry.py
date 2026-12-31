@@ -725,7 +725,8 @@ class VariantRegistry(Registry):
         def _register(options):
             options._base_name = base_name
             options._default_variant = variant_list[0]
-            merged_metadata = dict(getattr(options, "metadata", None) or {})
+            existing = getattr(options, "metadata", None)
+            merged_metadata = dict(existing.model_dump() if hasattr(existing, "model_dump") else (existing or {}))
             merged_metadata.update(
                 {
                     "base_name": base_name,
@@ -734,7 +735,7 @@ class VariantRegistry(Registry):
                     "variants_name": [f"{base_name}_{variant}" for variant in variant_list],
                 }
             )
-            options.metadata = merged_metadata
+            options.metadata = type(existing)(**merged_metadata) if hasattr(existing, "model_dump") else merged_metadata
             for variant in variant_list:
                 self._do_register(f"{base_name}_{variant}", partial(options, variant=variant))
             return options

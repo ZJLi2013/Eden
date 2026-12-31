@@ -23,7 +23,7 @@ import pytest
 import quadrants as qd
 import torch
 from quadrants.lang import impl
-from quadrants.lang.kernel import _TENSOR_WRAPPER_TYPES
+from quadrants.lang.kernel import _TENSOR_WRAPPER_TYPES, KernelLaunchContext
 
 from eden.engine.solvers.nedo import morphs
 from eden.engine.solvers.nedo.collision import self_contact as self_contact_module
@@ -42,6 +42,8 @@ from eden.engine.solvers.nedo.collision.self_contact import (
 )
 from eden.engine.solvers.nedo.model import build_model
 from eden.engine.solvers.nedo.solver import NedoErrorCode
+from tests.engine.solvers.nedo import reference_contact
+from tests.engine.solvers.nedo.reference_contact import pair_lists, reset_reference, truncate_incremental
 
 PROGRESS = Path(os.environ.get("NEDO_PROGRESS", "<NEDO_PROGRESS unset>"))
 RECORDINGS = Path(os.environ.get("NEDO_RUN_RECORDINGS", PROGRESS / "recordings"))
@@ -306,7 +308,7 @@ def test_detection_finds_the_pairs_within_the_query_radius():
     topology = SelfContactTopology.from_model(model)
     contact = SelfContact(topology, 1, margin=0.005, gap=0.002)
     contact.detect(_positions(model.particle_q))
-    lists = contact.pair_lists(0)
+    lists = pair_lists(contact, 0)
     vt, ee = _brute_force_pairs(model, topology, model.particle_q, 0.007)
     assert vt and ee
     assert _pair_set(lists["vt_pairs"]) == vt
@@ -316,6 +318,21 @@ def test_detection_finds_the_pairs_within_the_query_radius():
     for kind in ("vt", "ee"):
         pairs = lists[f"{kind}_pairs"]
         assert np.array_equal(pairs, pairs[np.lexsort((pairs[:, 1], pairs[:, 0]))])
+
+
+def test_surface_queries_exclude_interior_particles():
+    model = _two_sheets()
+    interior = len(model.particle_q)
+    points = np.vstack((model.particle_q, model.particle_q[0]))
+    topology = SelfContactTopology.build(points, model.tri_indices, model.edge_indices)
+    pairs = []
+    for surface_only in (False, True):
+        contact = SelfContact(topology, 1, margin=0.005, gap=0.002, surface_only=surface_only)
+        contact.detect(_positions(points))
+        pairs.append(_pair_set(pair_lists(contact, 0)["vt_pairs"]))
+    assert any(v == interior for v, _ in pairs[0])
+    assert pairs[1] == {(v, t) for v, t in pairs[0] if v != interior}
+    assert pairs[1]
 
 
 def test_rest_shape_exclusion_measures_the_rest_shape():
@@ -330,7 +347,7 @@ def test_rest_shape_exclusion_measures_the_rest_shape():
         topology = SelfContactTopology.from_model(model)  # rest shape: the build positions
         contact = SelfContact(topology, 1, margin=0.005, gap=0.002, rest_shape_contact_exclusion_radius=0.004)
         contact.detect(_positions(near.particle_q))  # both detect with the sheets 3 mm apart
-        lists = contact.pair_lists(0)
+        lists = pair_lists(contact, 0)
         assert _pair_set(lists["vt_pairs"]) == expected[0]
         assert _pair_set(lists["ee_pairs"]) == expected[1]
     assert within_exclusion[0] and within_query[0] - within_exclusion[0]
@@ -344,7 +361,7 @@ def test_pairs_equal_newtons_lists(scene, step, detection, broadphase, lanes):
     contact = SelfContact(topology, 1, margin=0.005, gap=0.005, broadphase=broadphase, query_lanes=lanes)
     prefix = f"{step}/detect/{detection}/"
     contact.detect(_positions(run[prefix + "particle_q"].numpy()))
-    lists = contact.pair_lists(0)
+    lists = pair_lists(contact, 0)
     for kind in ("vt", "ee"):
         recorded = run[prefix + f"selfc/{kind}_pairs"].numpy()
         # no row overflows, so the canonical lists (rows ascending, partners ascending) are equal arrays
@@ -365,7 +382,7 @@ def _both_broadphases(topology, envs: list[np.ndarray], **kwargs) -> list:
             topology, len(envs), margin=0.005, gap=0.005, broadphase=broadphase, query_lanes=lanes, **kwargs
         )
         contact.detect(_positions(*envs))
-        lists = [contact.pair_lists(b) for b in range(len(envs))]
+        lists = [pair_lists(contact, b) for b in range(len(envs))]
         offsets = contact.pairs.tri_rev_offsets.to_numpy()
         tri_rev = contact.pairs.tri_rev.to_numpy()
         arrays = [contact.pairs.vt_min_dist.to_numpy(), contact.pairs.ee_min_dist.to_numpy(), offsets]
@@ -424,7 +441,7 @@ def test_overflow_keeps_the_lowest_partners_and_flags_the_environment(scene, ste
     prefix = f"{step}/detect/01_post_init/"
     contact = SelfContact(topology, 1, margin=0.005, gap=0.005, vt_capacity=2, ee_capacity=3)
     contact.detect(_positions(run[prefix + "particle_q"].numpy()))
-    lists = contact.pair_lists(0)
+    lists = pair_lists(contact, 0)
     assert lists["overflow"] == VT_OVERFLOW | EE_OVERFLOW
     for kind, capacity in (("vt", 2), ("ee", 3)):
         full = run[prefix + f"selfc/{kind}_pairs"].numpy()
@@ -436,7 +453,8 @@ def test_overflow_keeps_the_lowest_partners_and_flags_the_environment(scene, ste
         np.testing.assert_array_equal(lists[f"{kind}_count"], run[prefix + f"selfc/{kind}_count_raw"].numpy())
 
 
-def test_overflow_sets_the_error_code_of_its_environment_only():
+@pytest.mark.parametrize("counting", [False, True])
+def test_overflow_sets_the_error_code_of_its_environment_only(counting):
     """Environment 0 holds the two sheets 3 mm apart, environment 1 the upper sheet 5 cm up: only 0 overflows. The
     codes are ORed into the errno the caller passes, which detection never clears.
     """
@@ -444,7 +462,7 @@ def test_overflow_sets_the_error_code_of_its_environment_only():
     topology = SelfContactTopology.from_model(model)
     lifted = model.particle_q.copy()
     lifted[9:, 2] += np.float32(0.05)
-    contact = SelfContact(topology, 2, margin=0.005, gap=0.002, vt_capacity=1, ee_capacity=1)
+    contact = SelfContact(topology, 2, margin=0.005, gap=0.002, vt_capacity=1, ee_capacity=1, counting=counting)
     errno = _array(qd.i32, (2,), np.array([64, 0], np.int32))
     vt_error = int(NedoErrorCode.NEDO_SELF_CONTACT_VT_OVERFLOW)
     ee_error = int(NedoErrorCode.NEDO_SELF_CONTACT_EE_OVERFLOW)
@@ -466,7 +484,7 @@ def test_reverse_index_holds_every_vertex_triangle_pair_once_in_order():
     entries = contact.pairs.tri_rev.to_numpy()
     vt_tri = contact.pairs.vt_tri.to_numpy()
     for b in range(2):
-        lists = contact.pair_lists(b)
+        lists = pair_lists(contact, b)
         expected = sorted((t, v * 4 + k) for (v, t), k in zip(lists["vt_pairs"].tolist(), _slots(lists["vt_pairs"])))
         found = []
         for t in range(topology.tri_count):
@@ -516,8 +534,8 @@ def test_vertex_triangle_force_is_the_load_along_the_normal_split_by_barycentric
     contact = SelfContact(topology, 1, margin=0.005, gap=0.005)
     x = model.particle_q
     contact.detect(_positions(x))
-    assert _pair_set(contact.pair_lists(0)["vt_pairs"]) == {(3, 0), (4, 0), (5, 0)}
-    assert len(contact.pair_lists(0)["ee_pairs"]) == 0
+    assert _pair_set(pair_lists(contact, 0)["vt_pairs"]) == {(3, 0), (4, 0), (5, 0)}
+    assert len(pair_lists(contact, 0)["ee_pairs"]) == 0
     ke, r, h = 1.0e3, 0.005, 0.003
     out = _array(vec3, (model.particle_count, 1))
     contact.force(_positions(x), _positions(x), out, dt=1.0 / 300.0, ke=ke, kd=0.0, mu=0.5, friction_epsilon=1e-2)
@@ -601,7 +619,7 @@ def test_repeatable_and_independent_of_the_batch(scene, step, _iterations):
         contact.detect(_positions(*[d for d, _ in env_list]))
         out = _array(vec3, (topology.particle_count, len(env_list)))
         contact.force(_positions(*[x for _, x in env_list]), _positions(*[prev for _ in env_list]), out, **params)
-        return out.to_numpy(), [contact.pair_lists(b) for b in range(len(env_list))]
+        return out.to_numpy(), [pair_lists(contact, b) for b in range(len(env_list))]
 
     batch, batch_lists = evaluate(envs)
     again, _ = evaluate(envs)
@@ -636,7 +654,7 @@ def test_results_do_not_depend_on_the_global_fast_math():
             out = _array(vec3, (topology.particle_count, 1))
             contact.force(x, x_prev, out, **params)
             assert cfg.fast_math is fast_math
-            results.append((out.to_numpy(), contact.pair_lists(0)["ee_pairs"]))
+            results.append((out.to_numpy(), pair_lists(contact, 0)["ee_pairs"]))
     finally:
         cfg.fast_math = initial
     assert np.array_equal(results[0][0].view(np.int32), results[1][0].view(np.int32))
@@ -650,7 +668,7 @@ def test_a_kernel_called_with_fast_math_on_raises_and_compiles_nothing():
     """
     kernels = {
         name: getattr(module, name)
-        for module in (self_contact_module, truncation_module)
+        for module in (self_contact_module, reference_contact)
         for name in dir(module)
         if name.startswith("kernel_")
     }
@@ -734,12 +752,15 @@ def test_capacity_below_one_and_unknown_penalty_raise():
 
 
 def _compile_only(kernel, *args) -> None:
-    """Compile ``kernel`` for ``args`` without launching it: the steps quadrants 1.4's Kernel.__call__ takes before
+    """Compile ``kernel`` for ``args`` without launching it: the steps Quadrants 1.6 kernel.__call__ takes before
     the launch (its config read, argument fusion and tensor unwrap, then ensure_compiled).
     """
     primal = kernel.__wrapped__._primal
-    primal.raise_on_templated_floats = impl.current_cfg().raise_on_templated_floats
-    args = primal.fuse_args(is_func=False, is_pyfunc=False, py_args=args, kwargs={}, global_context=None)
+    primal._current_launch = KernelLaunchContext(
+        runtime_arg_metas=primal._declared_arg_metas,
+        runtime_template_slot_locations=primal._declared_template_slot_locations,
+    )
+    args = primal.fuse_args(is_func=False, is_pyfunc=False, py_args=args, kwargs={}, kernel_compile_context=None)
     args = tuple(a._impl if type(a) in _TENSOR_WRAPPER_TYPES else a for a in args)
     primal.ensure_compiled(*args)
 
@@ -784,7 +805,7 @@ def test_pair_slot_loops_compile_where_the_flattened_slots_pass_the_i32_range():
             one.edge_parallel_epsilon,
         )
         _compile_only(
-            truncation_module.kernel_planar_truncation, sizes, one.topology_data, one.pairs, truncation.state, 0.85
+            reference_contact.kernel_planar_truncation, sizes, one.topology_data, one.pairs, truncation.state, 0.85
         )
 
 
@@ -866,14 +887,14 @@ def test_auto_storage_gathers_from_the_threshold_and_wherever_per_slot_does_not_
     # 798 environments of cloth_sphere fit per_slot, 799 do not; a mesh this large gathers below the threshold
     assert resolve("per_slot", 798, **CLOTH_SPHERE_SLOTS) == "per_slot"
     assert resolve("auto", 1, **{**CLOTH_SPHERE_SLOTS, "edges": 2**31 // 384 + 1}) == "gather"
-    # A build either side of the threshold: under gather the per-slot force arrays are 0-d placeholders
+    # A build either side of the threshold: under gather the per-slot force arrays are absent
     topology = SelfContactTopology.from_model(_two_sheets())
     threshold = -(-(2**18) // topology.particle_count)
     below = SelfContact(topology, threshold - 1, margin=0.005, gap=0.005, vt_capacity=1, ee_capacity=1)
     at = SelfContact(topology, threshold, margin=0.005, gap=0.005, vt_capacity=1, ee_capacity=1)
     assert (below.force_storage, at.force_storage) == ("per_slot", "gather")
     assert below.pairs.ee_force.shape[-1] == threshold - 1
-    assert at.pairs.ee_force.shape == () and at.pairs.vt_force.shape == ()
+    assert at.pairs.ee_force is None and at.pairs.vt_force is None
 
 
 def test_per_slot_storage_past_the_tensor_limit_raises_at_build():
@@ -895,3 +916,308 @@ def test_per_slot_storage_past_the_tensor_limit_raises_at_build():
         ValueError, match=r"force_storage is 'slots'; it must be one of \['auto', 'per_slot', 'gather'\]"
     ):
         SelfContact(topology, 1, margin=0.005, gap=0.005, force_storage="slots")
+
+
+@pytest.mark.parametrize("graph", [False, True])
+def test_counting_matches_grid_with_shared_pool(graph):
+    model = _two_sheets()
+    topology = SelfContactTopology.from_model(model)
+    pos = _positions(model.particle_q, model.particle_q + 0.001)
+    outputs = []
+    for counting in (False, True):
+        contact = SelfContact(
+            topology,
+            2,
+            margin=0.005,
+            gap=0.002,
+            broadphase="grid",
+            force_storage="gather",
+            counting=counting,
+            vt_capacity=2 if counting else 32,
+            ee_capacity=4 if counting else 64,
+        )
+        contact.detect(pos)
+        out = _array(vec3, (model.particle_count, 2))
+        contact.force(pos, pos, out, dt=1 / 300, ke=1000, kd=0, mu=0.5, friction_epsilon=0.01)
+        outputs.append((out.to_numpy(), [pair_lists(contact, i) for i in range(2)]))
+    for env in range(2):
+        expected, actual = (x[1][env] for x in outputs)
+        assert not actual["overflow"]
+        for key in expected:
+            np.testing.assert_array_equal(expected[key], actual[key])
+    np.testing.assert_array_equal(outputs[0][0], outputs[1][0])
+
+    lifted = model.particle_q.copy()
+    lifted[9:, 2] += 0.05
+    contact.detect(
+        _positions(lifted, lifted), active_envs=_array(qd.i32, (2,), np.array([0, 1], np.int32)), graph=graph
+    )
+    for key, value in outputs[1][1][0].items():
+        np.testing.assert_array_equal(pair_lists(contact, 0)[key], value)
+    assert not pair_lists(contact, 1)["vt_pairs"].size
+    assert not pair_lists(contact, 1)["ee_pairs"].size
+
+
+def test_coupled_scatter_matches_gather_and_dat():
+    model = _two_sheets()
+    topology = SelfContactTopology.from_model(model)
+    x = model.particle_q
+    pos = _positions(x)
+    prev = x.copy()
+    prev[9:, 0] -= 0.0001
+    delta = np.zeros_like(x)
+    delta[9:, 2] = -0.004
+    results = []
+    for counting, scatter in ((False, False), (True, True)):
+        sc = SelfContact(
+            topology,
+            1,
+            margin=0.005,
+            gap=0.012,
+            broadphase="grid",
+            standalone=True,
+            force_storage="gather",
+            counting=counting,
+            scatter=scatter,
+        )
+        sc.detect(pos)
+        pairs = pair_lists(sc)
+        assert not pairs["overflow"] and pairs["ee_pairs"].size and pairs["vt_pairs"].size
+        out = _array(vec3, (model.particle_count, 1))
+        sc.force(pos, _positions(prev), out, dt=1 / 300, ke=1000, kd=0, mu=0.6, friction_epsilon=0.01)
+        trunc = truncation_module.Truncation(model.particle_count, 1, sc)
+        reset_reference(trunc, pos)
+        projected = _positions(x)
+        truncate_incremental(trunc, projected, pos, _positions(delta))
+        results.append((out.to_numpy(), projected.to_numpy(), pairs))
+    (force, projected, original), (actual, moved, compact) = results
+    assert np.linalg.norm(force) > 0
+    assert np.any(projected[:, 0, 2] > (x + delta)[:, 2])
+    np.testing.assert_allclose(actual, force, atol=2e-6, rtol=2e-6)
+    np.testing.assert_allclose(moved, projected, atol=1e-7, rtol=0)
+    for key in ("ee_pairs", "vt_pairs"):
+        expected = {tuple(row) for row in original[key] if key == "vt_pairs" or row[0] < row[1]}
+        assert expected == set(map(tuple, compact[key]))
+
+
+@pytest.mark.parametrize("joint", [False, True])
+def test_two_level_grid_matches_exhaustive_detection(joint):
+    floor = morphs.cloth_grid(dim_x=2, dim_y=2, cell_x=0.25, cell_y=0.25, mass=0.01, label="floor")
+    patch = morphs.cloth_grid(
+        dim_x=2, dim_y=2, cell_x=0.012, cell_y=0.012, mass=0.01, pos=(0.242, 0.242, 0.003), label="patch"
+    )
+    model = build_model([floor, patch])
+    topology = SelfContactTopology.from_model(model)
+    contacts = [
+        SelfContact(
+            topology,
+            1,
+            margin=0.005,
+            gap=0.019,
+            broadphase=method,
+            standalone=True,
+            counting=True,
+            scatter=True,
+            bilateral=joint,
+            cross_split=9 if joint else 0,
+        )
+        for method in ("brute_force", "grid")
+    ]
+    assert contacts[1].sizes.levels == 2
+    for scale in (1.0, 0.1, 5.0):
+        x = model.particle_q.copy()
+        x[:9] *= scale
+        x[9:, :2] += 0.25 * (scale - 1.0)
+        pos = _positions(x)
+        for contact in contacts:
+            contact.detect(pos)
+        reference, actual = (pair_lists(c) for c in contacts)
+        assert not actual["overflow"]
+        for key in ("vt_pairs", "ee_pairs"):
+            assert len(reference[key]) and len(reference[key]) == len(actual[key])
+            assert _pair_set(reference[key]) == _pair_set(actual[key])
+
+
+@pytest.mark.parametrize("graph", [False, True])
+@pytest.mark.parametrize("bins", [False, True])
+def test_scatter_repack_is_per_table_and_environment(graph, bins):
+    model = _two_sheets()
+    x = model.particle_q
+    lifted = x.copy()
+    lifted[9:, 2] += 0.05
+    topology = SelfContactTopology.from_model(model)
+
+    def contact(vt, ee, distance_bins=False):
+        return SelfContact(
+            topology,
+            2,
+            margin=0.005,
+            gap=0.002,
+            broadphase="grid",
+            standalone=True,
+            counting=True,
+            scatter=True,
+            distance_bins=distance_bins,
+            vt_capacity=vt,
+            ee_capacity=ee,
+        )
+
+    reference = contact(32, 64)
+    reference.detect(_positions(x, lifted))
+    expected = pair_lists(reference, 0)
+    mask = _array(qd.i32, (2,), np.array([1, 1], np.int32))
+    for vt, ee in [(2, 64), (32, 2), (32, 64)]:
+        sc = contact(vt, ee, bins)
+        sc.detect(_positions(x, lifted), active_envs=mask, graph=graph)
+        actual = pair_lists(sc, 0)
+        assert not actual["overflow"]
+        for kind, capacity in (("vt", vt), ("ee", ee)):
+            flag = getattr(sc.pairs, kind + "_repack").to_numpy()
+            assert flag.tolist() == [int(capacity == 2), 0]
+            key = kind + "_pairs"
+            assert len(actual[key]) == len(expected[key])
+            assert _pair_set(actual[key]) == _pair_set(expected[key])
+        # Rebuild just the second environment, preserving the first one's offsets and flags.
+        sc.detect(_positions(lifted, x), active_envs=_array(qd.i32, (2,), np.array([0, 1], np.int32)), graph=graph)
+        for env in range(2):
+            for key in ("vt_pairs", "ee_pairs"):
+                assert _pair_set(pair_lists(sc, env)[key]) == _pair_set(expected[key])
+        sc.detect(_positions(lifted, lifted), active_envs=mask, graph=graph)
+        for kind in ("vt", "ee"):
+            assert not getattr(sc.pairs, kind + "_repack").to_numpy().any()
+            assert not getattr(sc.pairs, kind + "_count").to_numpy().any()
+
+
+def test_scatter_repack_reports_pool_exhaustion():
+    model = _two_sheets()
+    sc = SelfContact(
+        SelfContactTopology.from_model(model),
+        1,
+        margin=0.005,
+        gap=0.012,
+        counting=True,
+        standalone=True,
+        scatter=True,
+        vt_capacity=1,
+        ee_capacity=1,
+    )
+    errno = _array(qd.i32, (1,), np.array([64], np.int32))
+    sc.detect(_positions(model.particle_q), errno, vt_error=1, ee_error=2)
+    assert sc.pairs.overflow.to_numpy()[0] == VT_OVERFLOW | EE_OVERFLOW
+    assert errno.to_numpy()[0] == 67
+
+
+def test_scatter_bounds_follow_each_proposal():
+    model = _two_sheets()
+    topology = SelfContactTopology.from_model(model)
+    x = model.particle_q
+    origin = _positions(x)
+    trajectories = []
+    for scatter in (False, True):
+        sc = SelfContact(topology, 1, margin=0.005, gap=0.012, standalone=True, counting=True, scatter=scatter)
+        sc.detect(origin)
+        trunc = truncation_module.Truncation(model.particle_count, 1, sc)
+        reset_reference(trunc, origin)
+        proposals = []
+        for dz in (0.0, -0.005, 0.001):
+            delta = np.zeros_like(x)
+            delta[9:, 2] = dz
+            result = _positions(x)
+            truncate_incremental(trunc, result, origin, _positions(delta))
+            proposals.append(result.to_numpy())
+        trajectories.append(proposals)
+    np.testing.assert_array_equal(*trajectories)
+
+
+def test_scatter_force_bounds_follow_current_pose():
+    """The same contact list can leave and re-enter the force band without a new query."""
+    model = _two_sheets()
+    topology = SelfContactTopology.from_model(model)
+    x = model.particle_q
+    origin = _positions(x)
+    forces = []
+    for scatter in (False, True):
+        sc = SelfContact(topology, 1, margin=0.005, gap=0.012, standalone=True, counting=True, scatter=scatter)
+        sc.detect(origin)
+        out = _array(vec3, (model.particle_count, 1))
+        samples = []
+        for dz in (0.004, 0.0, 0.004):
+            pose = x.copy()
+            pose[9:, 2] += dz
+            sc.force(_positions(pose), origin, out, dt=1 / 300, ke=1000, kd=0, mu=0.6, friction_epsilon=0.01)
+            samples.append(out.to_numpy())
+        forces.append(samples)
+    assert not forces[0][0].any()
+    assert np.linalg.norm(forces[0][1]) > 0
+    np.testing.assert_allclose(*forces, rtol=2e-6, atol=2e-6)
+
+
+def test_distance_bins_preserve_distant_contacts():
+    """A distant pair can re-enter the force band without a new detection."""
+    model = _two_sheets(height=0.012)
+    topology = SelfContactTopology.from_model(model)
+    x = model.particle_q
+    origin = _positions(x)
+    close = x.copy()
+    close[9:, 2] -= 0.009
+    samples = []
+    lists = []
+    for bins in (False, True):
+        sc = SelfContact(
+            topology, 1, margin=0.005, gap=0.012, standalone=True, counting=True, scatter=True, distance_bins=bins
+        )
+        sc.detect(origin)
+        lists.append(pair_lists(sc))
+        if bins:
+            for kind in ("vt", "ee"):
+                ends = getattr(sc.pairs, kind + "_ends").to_numpy()
+                assert np.all(np.diff(ends, axis=2) >= 0)
+                near = ends[:, :, 7]
+                total = getattr(sc.pairs, kind + "_count").to_numpy()
+                np.testing.assert_array_equal(ends[:, :, -1], total)
+                assert np.all(near <= total)
+                assert near.sum() < total.sum()
+        out = _array(vec3, (model.particle_count, 1))
+        sc.force(_positions(close), origin, out, dt=1 / 300, ke=1000, kd=0, mu=0.6, friction_epsilon=0.01)
+        samples.append(out.to_numpy())
+    for key in ("vt_pairs", "ee_pairs"):
+        assert _pair_set(lists[0][key]) == _pair_set(lists[1][key])
+    assert np.linalg.norm(samples[0]) > 0
+    np.testing.assert_allclose(*samples, atol=2e-6, rtol=2e-6)
+
+
+@pytest.mark.parametrize("layout", ["cloth_first", "interleaved", "body_self"])
+def test_joint_grid_matches_full_search(layout):
+    model = _two_sheets()
+    edges = model.edge_indices.copy()
+    if layout == "interleaved":
+        edges[[0, -1]] = edges[[-1, 0]]
+    topology = SelfContactTopology.build(model.particle_q, model.tri_indices, edges)
+    pos = _positions(model.particle_q)
+    pairs = []
+    triangles = []
+    # Reference visits both orientations and uses neither the grid nor
+    # the scatter row restriction. Compare the undirected pair sets.
+    for scatter in (False, True):
+        contact = SelfContact(
+            topology,
+            1,
+            margin=0.005,
+            gap=0.002,
+            broadphase="grid" if scatter else "brute_force",
+            standalone=True,
+            counting=True,
+            scatter=scatter,
+            bilateral=True,
+            cross_split=9,
+            body_self_contact=layout == "body_self",
+            distance_bins=scatter,
+        )
+        contact.detect(pos)
+        result = pair_lists(contact)
+        assert not result["overflow"]
+        assert bool(contact.sizes.edge_grid_start) == (scatter and layout == "cloth_first")
+        triangles.append(_pair_set(result["vt_pairs"]))
+        pairs.append({(min(e, f), max(e, f)) for e, f in result["ee_pairs"]})
+    assert pairs[0] and pairs[0] == pairs[1]
+    assert triangles[0] and triangles[0] == triangles[1]

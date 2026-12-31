@@ -861,7 +861,7 @@ class DeploymentBase(ConfigurableMixin[DeploymentOptions], ABC):
         self._validate_on_motion_end()
 
         self._repointed_refs: list[tuple[Any, str]] = []
-        self._repointed_command_refs: list[tuple[Any, str]] = []
+        self._repointed_command_refs: list[tuple[Any, str, Any]] = []
         self._swapped_commands: dict[str, Any] = {}
         sim_entity = self._swap_in_state_entity()
         try:
@@ -1540,7 +1540,8 @@ class DeploymentBase(ConfigurableMixin[DeploymentOptions], ABC):
     # its own position loop or takes its gains once at connect (the Wuji and XHand hands, the
     # Franka): there :meth:`set_gains` changes nothing on the robot, so a policy slot switch
     # cannot bring that slot's gains along.
-    sends_command_gains: ClassVar[bool] = True
+    _non_parameter_names: ClassVar[frozenset[str]] = frozenset({"sends_command_gains"})
+    sends_command_gains: bool = True
 
     # Heading on the operator cheat-sheet; defaults to the class name.
     operator_guide_title: ClassVar[str] = ""

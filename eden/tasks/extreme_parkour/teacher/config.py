@@ -45,7 +45,7 @@ from eden.managers.terms.rewards.locomotion import (
     WeightedPosePenalty,
 )
 from eden.learning.wrappers.rsl_rl.rma import RslRlRmaActorOptions, RslRlRmaPpoAlgorithmOptions
-from eden.options import ObservationGroupOptions
+from eden.options import CudaGraphOptions, ObservationGroupOptions
 from eden.options.learning.rsl_rl import RslRlCriticOptions, RslRlOnPolicyRunnerOptions
 from eden.options.entities import TerrainOptions
 from eden.tasks import TASK_REGISTRY
@@ -227,7 +227,7 @@ def _make_terrain_scene(terrain_generators: list[list], horizontal_scale: float)
     )
 
 
-def _make_env_options(num_envs: int) -> EnvOptions:
+def _make_env_options(num_envs: int, *, cuda_graph_options: CudaGraphOptions | None = None) -> EnvOptions:
     """Shared physics/env settings of the teacher and student phases (they differ only in scale)."""
     return EnvOptions(
         num_envs=num_envs,
@@ -241,6 +241,7 @@ def _make_env_options(num_envs: int) -> EnvOptions:
         batch_links_info=True,  # RandomizeMassShift / RandomizeComShift write per-env link info
         enable_multi_contact=False,
         enable_self_collision=True,
+        cuda_graph_options=cuda_graph_options,
     )
 
 
@@ -392,7 +393,7 @@ class ExtremeParkourTerrainSamplerMod(TaskMod):
 class ExtremeParkourTeacherConfig(EdenRLConfig):
     """Extreme Parkour teacher (see module docstring for the 753-dim obs slot table)."""
 
-    env_options: EnvOptions = _make_env_options(num_envs=4096)
+    env_options: EnvOptions = _make_env_options(num_envs=4096, cuda_graph_options=CudaGraphOptions(require_cuda=False))
 
     scene_options: SceneOptions = _make_terrain_scene(_make_parkour_grid(), _HORIZONTAL_SCALE)
 

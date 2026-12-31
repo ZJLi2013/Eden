@@ -325,7 +325,7 @@ becomes `-sign(2g - 1)`, as Isaac-GR00T's LIBERO client maps it.
 
 ## Writing a new client
 
-The `/wire-vla` skill (`.claude/skills/wire-vla/SKILL.md`) walks a coding agent through analyzing a policy server's
+The `wire-vla` skill (`.agents/skills/wire-vla/SKILL.md`) walks a coding agent through analyzing a policy server's
 repository and generating the client files. By hand, the checklist is:
 
 - [ ] `class MyPolicy(ClientMixin, PolicyBase, ConfigurableMixin[RemotePolicyOptions])` (or `SetupClientMixin` for

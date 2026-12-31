@@ -57,7 +57,7 @@ def _require_at_rest(state: dict, what: str, path: str) -> None:
         raise ValueError(f"{path}: {what} is fixed in the scene but moves in the file (|v| up to {speed:.3g}).")
 
 
-def load_family(path: str, pair: Pair, insertive_com: Sequence[float]) -> ResetStateBuffer:
+def load_family(path: str, insertive_com: Sequence[float]) -> ResetStateBuffer:
     """One UWLab ``resets_<family>.pt`` as a buffer; ``insertive_com`` is the insertive object's CoM in its frame."""
     data = torch.load(path, map_location="cpu", weights_only=True)
     if data.get("quat_convention") != "xyzw":
@@ -154,5 +154,5 @@ def convert(pair: Pair, families: Sequence[str] = RESET_FAMILIES) -> ResetStateB
     buffers = {}
     for family in families:
         path = hf_hub_download(UWLAB_REPO, pair.dataset_file(family), repo_type="dataset", revision=DATASETS_REVISION)
-        buffers[family] = load_family(path, pair, pair.insertive_com)
+        buffers[family] = load_family(path, pair.insertive_com)
     return ResetStateBuffer.from_families(buffers)

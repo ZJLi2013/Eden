@@ -487,9 +487,9 @@ def test_a_run_name_is_sanitized_into_the_middle_and_the_id_stays_last(frozen_no
 
 
 def test_import_eden_names_the_genesis_to_install_when_the_installed_one_predates_eden(monkeypatch, tmp_path):
-    """genesis-world 1.4.7 lacks the API Eden is written for, and a commit after it that has the API still calls itself
-    1.4.7: the API tells them apart. Checked at `import eden`, ahead of the first module to import a part of the API
-    1.4.7 lacks, without importing Genesis.
+    """genesis-world 1.4.7, 1.5.0, 1.5.1, and 1.6.0 lack APIs Eden 1.7.0 is written for, and a commit between releases
+    still calls itself the earlier one: the API files on disk tell them apart. Checked at `import eden`, ahead of the
+    first module to use a 1.7.0 API, without importing Genesis.
     """
     import importlib.machinery
     import importlib.util
@@ -497,7 +497,7 @@ def test_import_eden_names_the_genesis_to_install_when_the_installed_one_predate
     from eden.utils.distribution import GENESIS_SOURCE
 
     old = tmp_path / "genesis"
-    (old / "engine").mkdir(parents=True)  # a Genesis without `engine/render_context.py`
+    (old / "engine").mkdir(parents=True)  # a 1.4.x Genesis without `engine/render_context`
     find_spec = importlib.util.find_spec
     old_spec = importlib.machinery.ModuleSpec("genesis", None, is_package=True)
     old_spec.submodule_search_locations = [str(old)]
@@ -510,8 +510,21 @@ def test_import_eden_names_the_genesis_to_install_when_the_installed_one_predate
         en._require_genesis_api()
     assert "uv sync" in str(raised.value) and (GENESIS_SOURCE is None or GENESIS_SOURCE in str(raised.value))
     assert str(old) in str(raised.value)  # the Genesis it found, which may shadow the one installed
+    assert "1.5.0" in str(raised.value) and "1.7.0" in str(raised.value)
     sourceless = old / "engine" / "render_context.pyc"
     sourceless.touch()
+    # A 1.5.0 Genesis has `render_context` but lacks the 1.5.1+ API (fisheye shaders, anchored sensors, etc.)
+    with pytest.raises(ImportError, match="predates the Genesis API Eden is written for") as raised_150:
+        en._require_genesis_api()
+    assert "1.5.1" in str(raised_150.value) and "1.7.0" in str(raised_150.value)
+    fisheye_shader = old / "ext" / "pyrender" / "shaders" / "fisheye.vert"
+    fisheye_shader.parent.mkdir(parents=True)
+    fisheye_shader.touch()
+    # A 1.5.1/1.6.0 Genesis has the fisheye shader but lacks the 1.7.0 rigid motion planner package.
+    with pytest.raises(ImportError, match="predates the Genesis API Eden is written for") as raised_151:
+        en._require_genesis_api()
+    assert "1.7.0" in str(raised_151.value)
+    (old / "engine" / "solvers" / "rigid" / "planner").mkdir(parents=True)
     en._require_genesis_api()
     sourceless.unlink()
     (old / "engine" / "render_context").mkdir()  # a package
@@ -522,3 +535,10 @@ def test_import_eden_names_the_genesis_to_install_when_the_installed_one_predate
     en._require_genesis_api()
     monkeypatch.undo()
     en._require_genesis_api()  # the installed one
+
+
+def test_init_defaults_performance_mode_to_none():
+    """Eden defers performance_mode=None to Genesis (which honors GS_ENABLE_NDARRAY and defaults to False)."""
+    import inspect
+
+    assert inspect.signature(en.init).parameters["performance_mode"].default is None

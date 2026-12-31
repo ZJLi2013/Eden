@@ -9,15 +9,11 @@ import pytest
 import torch
 from tensordict import TensorDict
 
-from eden.envs.wrappers.rsl_rl_compat import MEAN_REWARD_KEY, UpdateResult, loss_dict_of
+from eden.envs.wrappers.rsl_rl_compat import MEAN_REWARD_KEY
 from eden.extensions.policies.husky.constants import NUM_JOINTS
-from eden.learning.wrappers.rsl_rl import MIN_RSL_RL_VERSION
-from eden.options.learning.rsl_rl.translate import detect_rsl_rl_version, translate_runner_dict
+from eden.options.learning.rsl_rl.translate import translate_runner_dict
 from eden.tasks import TASK_REGISTRY
 from tests.support.ddp import ddp_spawn
-from tests.support.rsl_rl import runner_unpacks_stats
-
-pytestmark = pytest.mark.skipif(detect_rsl_rl_version() < MIN_RSL_RL_VERSION, reason="AmpPPO needs rsl-rl-lib >= 5.5.1")
 
 NUM_ENVS = 6
 NUM_STEPS = 4
@@ -72,15 +68,11 @@ def test_the_style_reward_lands_only_where_the_gate_is_set():
     stored = alg.storage.rewards[0].squeeze(-1)
     assert (stored[~gate] == 0.0).all()
     assert (stored[gate] > 0.0).all()  # LSGAN reward is non-negative and a fresh discriminator scores near 0
-    # The logged episode reward is the env's own, as before rsl-rl-lib 6.0; the style reward has its own metric.
-    if runner_unpacks_stats():
-        assert torch.equal(step[MEAN_REWARD_KEY], rewards)
-    else:
-        assert step is None
+    # The logged episode reward is the env's own; the style reward has its own metric.
+    assert torch.equal(step[MEAN_REWARD_KEY], rewards)
     assert len(alg.amp_replay) == NUM_ENVS  # every window is banked, gated or not
 
 
-@pytest.mark.skipif(not runner_unpacks_stats(), reason="before rsl-rl-lib 6.0 the runner logs the env's rewards itself")
 def test_with_rnd_the_logged_rewards_keep_the_intrinsic_reward_and_leave_out_the_style_reward():
     """What rsl-rl-lib 5.x's runner logged with RND: the env's reward plus the intrinsic one, and the env's alone."""
     gate = torch.ones(NUM_ENVS, dtype=torch.bool)
@@ -110,10 +102,8 @@ def test_an_update_trains_the_discriminator_and_a_checkpoint_round_trips_it():
             _obs(gate, seed=step + 1), torch.randn(NUM_ENVS), torch.zeros(NUM_ENVS, dtype=torch.long), {}
         )
     alg.compute_returns(obs)
-    result = alg.update()
-    # The shape the installed OnPolicyRunner unpacks: the loss dict before 6.0, (loss_dict, stats_dict) from 6.0.
-    assert isinstance(result, tuple) == runner_unpacks_stats()
-    losses = loss_dict_of(result)
+    losses, stats = alg.update()
+    assert isinstance(stats, dict)
 
     for key in ("amp", "amp_grad_pen", "amp_expert_d", "amp_policy_d", "amp_style_reward"):
         assert torch.isfinite(torch.tensor(losses[key])), key
@@ -136,7 +126,7 @@ def test_a_mis_sized_amp_group_names_the_expected_layout():
         alg.process_env_step(short, torch.zeros(NUM_ENVS), torch.zeros(NUM_ENVS, dtype=torch.long), {})
 
 
-def _rollout_and_update(alg, gate: torch.Tensor, seed: int = 0) -> UpdateResult:
+def _rollout_and_update(alg, gate: torch.Tensor, seed: int = 0) -> tuple[dict[str, float], dict[str, float]]:
     with torch.inference_mode():
         for step in range(NUM_STEPS):
             alg.act(_obs(gate, seed=seed + step))

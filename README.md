@@ -11,7 +11,7 @@
 [![PyPI Downloads](https://static.pepy.tech/personalized-badge/eden-world?period=total&units=ABBREVIATION&left_color=GREY&right_color=BLUE&left_text=downloads)](https://pepy.tech/projects/eden-world)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.12%2B-blue.svg)](pyproject.toml)
-[![Genesis 1.5.0](https://img.shields.io/badge/genesis-1.5.0-ff69b4.svg)](https://github.com/Genesis-Embodied-AI/genesis-world/releases/tag/v1.5.0)
+[![Genesis 1.7.0](https://img.shields.io/badge/genesis-1.7.0-ff69b4.svg)](https://github.com/Genesis-Embodied-AI/genesis-world/releases/tag/v1.7.0)
 [![Docs](https://img.shields.io/badge/docs-online-brightgreen.svg)](https://embodied-ai-nexus.github.io/Eden)
 
 [Installation](#installation) · [Quick start](#quick-start) · [Gallery](#gallery) · [Documentation](https://embodied-ai-nexus.github.io/Eden) · [Citation](#citation)
@@ -27,21 +27,23 @@ run the same policy on a real robot.
 ## Highlights
 
 - **One typed config per task**: scene, MDP and learning runner in one Pydantic object; variants become CLI flags.
-- **246 composable MDP terms**, searchable with `eden terms --grep <text>`; any decorated function becomes a new term.
+- **247 composable MDP terms**, searchable with `eden terms --grep <text>`; any decorated function becomes a new term.
 - **47 robots and 11 composite rigs**: humanoids, quadrupeds, arms and dexterous hands.
 - **67 tasks**, from locomotion and piano to calligraphy, plus robosuite, LIBERO, SIMPLER and PolaRiS ports.
-- **Multi-physics**: every Genesis solver, plus GPU Mochi for coupled rigid, cloth, soft-body and rod dynamics.
+- **Multi-physics**: every Genesis solver, GPU Mochi for coupled rigid, cloth, soft-body, rod and articulated soft-skin dynamics, plus AERO for coupled aerodynamics.
 - **Sensing and rendering**: RGB-D, lidar, tactile, IMU and audio; batched Gaussian-splat scenes and path tracing.
 - **Motion data and teleop**: retarget human motion, teleoperate, and record HDF5 or LeRobot datasets.
-- **Train and deploy**: rsl-rl, rl_games, skrl or SB3 on multi-GPU DDP, then `eden deploy` to hardware or MuJoCo.
+- **Train and deploy**: CUDA-graph-accelerated rsl-rl (plus FlashSAC, rl_games, skrl and SB3) on multi-GPU DDP, then `eden deploy` to hardware or MuJoCo.
 - **21-policy zoo**: SONIC, BeyondMimic, π0.5, GR00T, … with `eden inference --policy <name>`.
-- **Built for coding agents**: strict configs, error messages that name the fix, and a shipped [`AGENTS.md`](AGENTS.md).
+- **Built for coding agents**: strict configs, error messages that name the fix, `eden doctor` / `eden audit`, shipped workflow skills (`eden skills list`), and [`AGENTS.md`](AGENTS.md).
 
 ## Installation
 
 Eden needs Python 3.12+ and runs on Linux, macOS (Apple silicon) and Windows. Linux with an NVIDIA GPU is the
-primary platform; macOS and Windows are best-effort, and a few extras need more: Nyx path tracing has no macOS
-build, Gaussian-splat rendering needs CUDA, and the Wuji Glove SDK is Linux-only.
+primary platform (AMD GPUs via ROCm are covered in the
+[installation guide](https://embodied-ai-nexus.github.io/Eden/getting-started/installation/)); macOS and Windows are
+best-effort, and a few extras need more: Nyx path tracing has no macOS build, Gaussian-splat rendering needs CUDA, and
+the Wuji Glove SDK is Linux-only.
 
 ```bash
 pip install eden-world            # or, in a uv project: uv add eden-world
@@ -64,7 +66,7 @@ uv sync --all-extras --all-groups # the groups add the extras' git-only packages
 source .venv/bin/activate         # Windows: .venv\Scripts\activate
 ```
 
-`uv sync` alone installs the core plus the dev tools (ruff, pre-commit, pytest).
+`uv sync` alone installs the core plus the dev tools (ruff, ty, pre-commit, pytest).
 
 ## Quick start
 
@@ -74,6 +76,8 @@ eden train --task reacher                     # train a Yam arm to reach, 4096 e
 eden inference --task reacher --checkpoint <path/to/model.pt> --vis
 eden inference --policy sonic --vis           # roll out a published policy, no task needed
 eden terms --grep friction                    # find a term and its parameters
+eden doctor                                   # check environment, GPU, and asset readiness
+eden skills list                              # browse shipped agent workflow skills
 ```
 
 Sim-to-sim, sim-to-real and export:
@@ -81,7 +85,7 @@ Sim-to-sim, sim-to-real and export:
 ```bash
 eden deploy --task <task> --checkpoint model.pt --mujoco    # sim-to-sim check
 eden deploy --task <task> --checkpoint model.pt             # real hardware
-eden export --task <task> --checkpoint model.pt             # ONNX / TorchScript + policy_spec.json
+eden export --task <task> --checkpoint model.pt             # ONNX + policy_spec.json
 ```
 
 ### A task is one config
@@ -208,6 +212,10 @@ A huge thank you to everyone whose early feedback and contributions have helped 
     <td align="center"><a href="https://github.com/yxKryptonite"><img src="https://github.com/yxKryptonite.png?size=128" width="64" alt="yxKryptonite"><br><sub>yxKryptonite</sub></a></td>
     <td align="center"><a href="https://github.com/duburcqa"><img src="https://github.com/duburcqa.png?size=128" width="64" alt="duburcqa"><br><sub>duburcqa</sub></a></td>
     <td align="center"><a href="https://github.com/YilingQiao"><img src="https://github.com/YilingQiao.png?size=128" width="64" alt="YilingQiao"><br><sub>YilingQiao</sub></a></td>
+  </tr>
+  <tr>
+    <td align="center"><a href="https://github.com/devrim"><img src="https://github.com/devrim.png?size=128" width="64" alt="devrim"><br><sub>devrim</sub></a></td>
+    <td align="center"><a href="https://github.com/ZJLi2013"><img src="https://github.com/ZJLi2013.png?size=128" width="64" alt="ZJLi2013"><br><sub>ZJLi2013</sub></a></td>
   </tr>
 </table>
 

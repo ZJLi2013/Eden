@@ -39,7 +39,7 @@ from eden.managers.action_manager import ACTION_TERM_REGISTRY
 from eden.managers.event_manager import EVENT_TERM_REGISTRY
 from eden.managers.reward_manager import REWARD_TERM_REGISTRY
 from eden.managers.terms.actions.joint_actions import is_joint_position_controller
-from eden.options import ObservationGroupOptions
+from eden.options import CudaGraphOptions, ObservationGroupOptions
 from eden.options.managers.base import ManagerOptions
 from eden.options.learning.rsl_rl import (
     RslRlOnPolicyRunnerOptions,
@@ -422,6 +422,7 @@ class VelocityTrackingBaseConfig(EdenRLConfig):
         batch_dofs_info=False,
         batch_links_info=True,  # RandomizeComShift writes per-env link COMs
         enable_multi_contact=False,
+        cuda_graph_options=CudaGraphOptions(require_cuda=False),
     )
 
     observation_options: ObservationManagerOptions = ObservationManagerOptions(

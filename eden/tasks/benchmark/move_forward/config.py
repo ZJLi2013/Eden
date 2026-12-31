@@ -15,7 +15,7 @@ from eden.utils.configs import (
     ActionManagerOptions,
 )
 import eden as en
-from eden.options import ObservationGroupOptions
+from eden.options import CudaGraphOptions, ObservationGroupOptions
 from eden.options.learning.rl_games import (
     RlGamesNetworkOptions,
     RlGamesPpoRunnerOptions,
@@ -249,6 +249,7 @@ class MoveForwardConfig(EdenRLConfig):
         use_gjk_collision=False,
         batch_dofs_info=False,
         enable_multi_contact=False,
+        cuda_graph_options=CudaGraphOptions(require_cuda=False),
     )
 
     observation_options: ObservationManagerOptions = ObservationManagerOptions(

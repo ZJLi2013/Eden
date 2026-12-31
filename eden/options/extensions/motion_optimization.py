@@ -274,7 +274,11 @@ class TCRSRobotOptions(ConfigurableOptions):
     @property
     def mid_foot_offset(self) -> tuple[float, float, float]:
         """Midpoint of toe and heel contact points (upstream ``MID_FOOT_OFFSET``)."""
-        return tuple(0.5 * (t + h) for t, h in zip(self.toe_offset, self.heel_offset))
+        return (
+            0.5 * (self.toe_offset[0] + self.heel_offset[0]),
+            0.5 * (self.toe_offset[1] + self.heel_offset[1]),
+            0.5 * (self.toe_offset[2] + self.heel_offset[2]),
+        )
 
     @property
     def pelvis_ankle_reach(self) -> float:

@@ -105,7 +105,7 @@ class RemotePolicyOptions(PolicyOptions, ClientOptions):
     """Merged options for policies that combine ``ClientMixin`` and ``PolicyBase``.
 
     Use as the type argument when subclassing both: ``class FooPolicy(
-    ClientMixin, PolicyBase, ConfigurableMixin[RemotePolicyOptions]):``. Without
-    this third base, ``__init_subclass__`` would resolve ``_options_class_`` to
+    ClientMixin[RemotePolicyOptions], PolicyBase[RemotePolicyOptions]):``. Without
+    parameterizing both bases, ``__init_subclass__`` resolves ``_options_class_`` to
     whichever parent appears first in MRO, hiding the other parent's fields.
     """

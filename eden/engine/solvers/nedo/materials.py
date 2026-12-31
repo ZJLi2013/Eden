@@ -9,12 +9,16 @@ The defaults are the materials of the pull request's example scenes, which NeDO 
 ``PR/examples/nedo_scene.py:26-30`` and ``example_nedo_cloth_hang.py``, the first block of ``example_nedo_tet_drop.py``.
 """
 
-from typing import ClassVar, Self
+import math
+from typing import TYPE_CHECKING, ClassVar, Self
 
 import genesis as gs
 from genesis.constants import STRUCTURE
 from genesis.engine.materials.base import Material
 from genesis.typing import NonNegativeFloat, PositiveFloat
+
+if TYPE_CHECKING:
+    from eden.engine.solvers.nedo.entity import NedoEntity  # noqa: F401
 
 
 class NedoMaterial(Material["NedoEntity"]):
@@ -100,14 +104,16 @@ class NedoElastic(NedoMaterial):
         Parameters
         ----------
         E : float
-            Young's modulus in Pa, positive.
+            Young's modulus in Pa, finite and positive.
         nu : float
-            Poisson ratio in (-1, 0.5).
+            Poisson ratio in [0, 0.5).
         **kwargs
             The other fields of the material.
         """
-        if not (E > 0.0 and -1.0 < nu < 0.5):
-            gs.raise_exception(f"NedoElastic.from_young takes E > 0 and -1 < nu < 0.5, got E={E!r} and nu={nu!r}.")
+        if not (math.isfinite(E) and E > 0.0 and math.isfinite(nu) and 0.0 <= nu < 0.5):
+            gs.raise_exception(
+                f"NedoElastic.from_young takes finite E > 0 and 0 <= nu < 0.5, got E={E!r} and nu={nu!r}."
+            )
         return cls(k_mu=E / (2.0 * (1.0 + nu)), k_lambda=E * nu / ((1.0 + nu) * (1.0 - 2.0 * nu)), **kwargs)
 
 

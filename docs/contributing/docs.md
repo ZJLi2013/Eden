@@ -47,7 +47,7 @@ test fails.
 
 | Content | Rule | Checked by |
 |---|---|---|
-| `docs/api/terms/catalog.md` | **Generated.** Never edit it by hand: run `uv run python -m eden.managers.catalog` after adding, renaming or re-parameterizing a term. It also rewrites `eden/resources/term_catalog.md`, the index that ships in the wheel. `eden terms --markdown` prints the same page. | `tests/resources/test_term_catalog.py` |
+| `docs/api/terms/catalog.md` | **Generated.** Never edit it by hand: run `uv run python -m eden.managers.catalog` after adding, renaming or re-parameterizing a term. It also rewrites `.agents/term_catalog.md`, the index that ships in the wheel. `eden terms --markdown` prints the same page. | `tests/resources/test_term_catalog.py` |
 | The `<!-- step-order-table -->` block and the manager-order rows of `docs/guides/environments.md` | Parsed and compared with the env classes; keep the columns and their formatting. | `tests/envs/test_base.py` |
 | The `inherited_members: [...]` lists in `docs/api/managers.md` | Each must name every field the term kind's mixin declares. | `tests/managers/test_base.py` |
 | Every install command in `docs/**/*.md` | `pip install 'eden-world[<extra>]'`, never `eden[<extra>]`; only extras declared in `pyproject.toml`; never pip for an extra in `UV_ONLY_EXTRAS`; every `uv sync` that names an extra or group needs `--inexact`, and an extra that has a `-git` group needs that group too. | `tests/test_pyproject.py` |

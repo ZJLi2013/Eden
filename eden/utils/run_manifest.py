@@ -94,6 +94,7 @@ def build_run_manifest(
     argv: list[str],
     resumed_from: str | None = None,
     rl_backend: str | None = None,
+    episode_record: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Assemble the run-manifest dict, resolving the eden/Genesis/RL-library versions.
 
@@ -132,13 +133,16 @@ def build_run_manifest(
         Eden's runner-backend key (``"rsl_rl"`` / ``"rl_games"``) — the library that will
         write this run's checkpoints. Its installed version is resolved and recorded under
         ``rl_library`` (see :func:`get_rl_library`); ``None`` records ``rl_library: null``.
+    episode_record : dict | None
+        Optional linked episode-provenance pointer (path, parent recording hash, certification)
+        written by :mod:`eden.utils.episode_provenance`. Omitted from ``run.json`` when ``None``.
 
     Returns
     -------
     dict
         The JSON-serializable manifest.
     """
-    return {
+    manifest: dict[str, Any] = {
         "schema_version": RUN_MANIFEST_SCHEMA_VERSION,
         "run_id": run_id,
         "run_name": run_name,
@@ -158,6 +162,27 @@ def build_run_manifest(
         # compatible version of *it*, not just of eden/genesis.
         "rl_library": get_rl_library(rl_backend),
     }
+    if episode_record is not None:
+        manifest["episode_record"] = episode_record
+    return manifest
+
+
+def link_episode_record(
+    log_dir: str,
+    record_path: str,
+    *,
+    parent_recording_sha256: str | None = None,
+    unassisted_physics_certified: bool | None = None,
+) -> dict[str, Any]:
+    """Attach a linked episode-provenance pointer onto ``<log_dir>/run.json`` (creating/updating it)."""
+    manifest = read_run_manifest(log_dir) or {"schema_version": RUN_MANIFEST_SCHEMA_VERSION}
+    manifest["episode_record"] = {
+        "path": os.path.abspath(record_path),
+        "parent_recording_sha256": parent_recording_sha256,
+        "unassisted_physics_certified": unassisted_physics_certified,
+    }
+    write_run_manifest(log_dir, manifest)
+    return manifest
 
 
 def write_run_manifest(log_dir: str, manifest: dict[str, Any]) -> str:

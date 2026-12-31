@@ -13,6 +13,8 @@ broadcast (``SplatCamera``) or per-env (``BatchSplatCamera``) is a *camera* choi
 
 from __future__ import annotations
 
+from typing import Any
+
 import torch
 from genesis.options.renderers import RendererOptions
 
@@ -203,7 +205,7 @@ class _SplatEnvMixin:
 
     @assert_unbuilt
     def _setup_cameras(self):
-        self.cameras: dict[str, object] = {}
+        self.cameras: dict[str, Any] = {}
         for camera_name in self.cameras_options.keys():
             camera_options: CameraOptions = getattr(self.cameras_options, camera_name)
             cam_cls = self._splat_camera_class(camera_options)
@@ -257,12 +259,13 @@ class SplatEnvBase(_SplatEnvMixin, EnvBase[EdenSplatConfig]):
 
 # _SplatEnvMixin must stay first so its _setup_cameras / _load_managers override EnvBase's
 # (see the mixin docstring).
-class SplatRLEnvBase(_SplatEnvMixin, RLEnvBase, EnvBase[EdenSplatRLConfig]):
+class SplatRLEnvBase(_SplatEnvMixin, RLEnvBase[EdenSplatRLConfig]):
     """RL environment with a gsplat splat background (splat scene + full RL surface).
 
     The RL counterpart of :class:`SplatEnvBase`, sharing its splat plumbing via
-    :class:`_SplatEnvMixin`; the extra ``EnvBase[EdenSplatRLConfig]`` base re-binds the config leaf,
-    the same way :class:`~eden.envs.base.MimicRLEnvBase` does.
+    :class:`_SplatEnvMixin`; subscripting :class:`~eden.envs.base.RLEnvBase` with
+    :class:`~eden.options.config.EdenSplatRLConfig` re-binds the config leaf, the same way
+    :class:`~eden.envs.base.MimicRLEnvBase` does.
     """
 
     def __init__(

@@ -262,11 +262,6 @@ class SonicPolicy(PolicyBase):
         # MJCF (Eden) DOF order — matches the motion file and Genesis kinematic state.
         _, dofs_idx = robot.find_named_dofs_idx_local(G1Dofs29().dofs_name, preserve_order=True)
         self._dofs_idx_mj = torch.as_tensor(dofs_idx, dtype=torch.long, device=device)
-        # Pelvis (anchor) idx_local in Genesis kinematic-tree order (BFS in genesis 1.1.x,
-        # DFS in 1.2.0). Name-resolved, so it indexes the robot's own get_links_* correctly
-        # under either ordering (it is NOT used to slice the motion npz).
-        _, pelvis_idx = robot.find_named_links_idx_local([_ANCHOR_BODY], preserve_order=True)
-        self._pelvis_link_idx = torch.as_tensor(pelvis_idx, dtype=torch.long, device=device)
 
         # Permutations: MJCF → IsaacLab (gather index that picks each IL slot's
         # value out of an MJCF-ordered tensor) and the inverse.

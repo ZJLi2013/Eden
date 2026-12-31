@@ -61,7 +61,6 @@ from eden.managers.terms.observations.camera import rgb_image
 from eden.options.extensions.policies import RemotePolicyOptions
 from eden.options.managers.observations import ObservationGroupOptions
 from eden.terms import ObsTerm
-from eden.utils.common import ConfigurableMixin
 
 if TYPE_CHECKING:
     from eden.managers.terms.actions.joint_actions import ImplicitPDController
@@ -76,7 +75,7 @@ _ACTION_FIX = "MolmoAct2Policy.action_options(), passing the rig's arm / gripper
 
 
 @POLICY_REGISTRY.register()
-class MolmoAct2Policy(ClientMixin, PolicyBase, ConfigurableMixin[RemotePolicyOptions]):
+class MolmoAct2Policy(ClientMixin[RemotePolicyOptions], PolicyBase[RemotePolicyOptions]):
     """Client for the MolmoAct2 DROID inference server (absolute joint control)."""
 
     action_dim: ClassVar[int | None] = 8  # ``[joint_position (7), gripper (1)]``

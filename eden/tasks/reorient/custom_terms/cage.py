@@ -131,14 +131,15 @@ class CageEscape(MetricTerm):
         upper[:, 2] = cage_in_palm[:, :, 2].max(dim=1).values + self.z_upper_margin
 
         outside_by = torch.relu(lower - cube_in_palm) + torch.relu(cube_in_palm - upper)
-        self.escape_dist = outside_by.sum(dim=-1)
-        self.outside = self.escape_dist > 0.0
+        self.escape_dist.copy_(outside_by.sum(dim=-1))
+        self.outside.copy_(self.escape_dist > 0.0)
 
-        self.penalty_counter = torch.where(
+        next_counter = torch.where(
             self.outside,
             self.penalty_counter + 1.0,
             (self.penalty_counter - self.counter_decay_rate).clamp(min=0.0),
         ).clamp(max=self.counter_max)
+        self.penalty_counter.copy_(next_counter)
 
         # Escalates with how long the excursion has lasted, and is zero while inside -- so a
         # brief overshoot the policy recovers from costs far less than a slide out of the hand.

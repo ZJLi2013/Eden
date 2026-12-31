@@ -39,7 +39,7 @@ ROBOT_NAMES: tuple[str, ...] = tuple(
         if issubclass(COMPOSITE_ROBOT_REGISTRY.get(name), ManipulatorOptions)
     )
 )
-RobotName = Literal[ROBOT_NAMES]  # type: ignore[valid-type]
+RobotName = Literal[ROBOT_NAMES]  # ty: ignore[invalid-type-form]
 
 #: robosuite ``Panda.init_qpos``: ``[0, pi/16, 0, -pi/2 - pi/3, 0, pi - 0.2, pi/4]``.
 PANDA_HOME = {

@@ -15,12 +15,26 @@ Usage:
     uv run python examples/recipes/rendering/minimal_nyx.py
 """
 
+import sys
+
 import matplotlib.pyplot as plt
 
-import genesis as gs
+import eden as en
+from eden.utils.nyx_smoke import STAGE_PREFIX, verify_moving_frames
+
+
+def _mark(stage: str) -> None:
+    print(f"{STAGE_PREFIX}{stage}", file=sys.stderr, flush=True)
 
 
 def main():
+    smoke = en.is_smoke()
+    res = (320, 240) if smoke else (640, 480)
+    spp = 4 if smoke else 16
+
+    _mark("init")
+    import genesis as gs
+
     gs.init(seed=0, precision="32", backend=gs.gpu, logging_level="warning")
 
     # Nyx auto-registers ``startup``/``shutdown`` with Genesis on import via
@@ -34,7 +48,7 @@ def main():
         show_viewer=False,
     )
 
-    scene.add_entity(
+    sphere = scene.add_entity(
         gs.morphs.Sphere(
             pos=(0.0, 0.0, 0.0),
             radius=1.0,
@@ -46,12 +60,12 @@ def main():
 
     cam = scene.add_sensor(
         NyxCameraOptions(
-            res=(640, 480),
+            res=res,
             pos=(5.0, 5.0, 3.0),
             lookat=(0.0, 0.0, 0.0),
             up=(0.0, 0.0, 1.0),
             fov=60.0,
-            spp=16,
+            spp=spp,
             denoise=True,
             # Nyx requires at least one light or env map to illuminate the scene.
             lights=[
@@ -65,14 +79,33 @@ def main():
         )
     )
 
-    scene.build(n_envs=1)
+    try:
+        _mark("build")
+        scene.build(n_envs=1)
 
-    scene.step()
-    data = cam.read()
-    print(f"RGB shape: {data.rgb.shape}")
+        _mark("frame_0")
+        scene.step()
+        rgb0 = tensor_to_array(cam.read().rgb[0])
+        print(f"Frame 0 RGB shape: {rgb0.shape}")
 
-    plt.imsave("nyx_output.png", tensor_to_array(data.rgb[0]))
-    print("Saved to nyx_output.png")
+        _mark("displace")
+        sphere.set_pos((1.0, 0.0, 0.0))
+        scene.step()
+
+        _mark("frame_1")
+        rgb1 = tensor_to_array(cam.read().rgb[0])
+
+        _mark("verify")
+        metrics = verify_moving_frames(rgb0, rgb1, expected_res=res)
+        print(f"Verified moving Nyx frames: {metrics}")
+
+        if not smoke:
+            plt.imsave("nyx_output.png", rgb0)
+            plt.imsave("nyx_output_moved.png", rgb1)
+            print("Saved nyx_output.png and nyx_output_moved.png")
+    finally:
+        _mark("shutdown")
+        scene.destroy()
 
 
 if __name__ == "__main__":

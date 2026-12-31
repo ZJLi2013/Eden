@@ -13,14 +13,6 @@ the arrays through ``NedoSolver.data`` as it does a stock solver's:
 
 The body-particle contact records are declared with the contact detection (``collision/colliders.py``).
 
-NeDO bodies (stage 3, spec section 12) have structs of their own, allocated only in a scene holding at least one
-NeDO body, so that a particle-only scene allocates, passes and launches nothing for them: the state
-:class:`NedoBodies` (``NedoSolver.nedo_bodies``) and the model :class:`NedoRigidInfo` (``NedoSolver.nedo_rigid_info``),
-filled from the host model :class:`~eden.engine.solvers.nedo.rigid_model.NedoRigidModel`. They keep Newton's layouts,
-so that a kernel ported from Newton reads them as Newton's arrays: a pose is a Newton transform of 7 float32 ``(px, py,
-pz, qx, qy, qz, qw)`` (quaternion xyzw, unlike Genesis' wxyz), a body velocity or wrench is 6 float32 ``(linear,
-angular)`` in the world frame, the linear velocity that of the centre of mass and the torque about it.
-
 The element structs of the model (triangles, tetrahedra, bending edges, springs, the graph of the network and the
 rest frames) and the per-iteration buffers of the stepper are declared by the modules that read them (``model.py``,
 ``forces.py``, ``optimizer.py``, ``stepper.py``) and registered with ``NedoSolver.register_struct``.
@@ -29,6 +21,17 @@ rest frames) and the per-iteration buffers of the stepper are declared by the mo
 import quadrants as qd
 from genesis.engine.state_change import StateChange
 from genesis.utils.data import ENVS, Data, DataKind, Size, field
+
+SKIN_VERTICES = Size("skin_vertices")
+
+
+class NedoSkin(Data, kind=DataKind.CONSTANT):
+    """Tetrahedral embedding of an independent visual surface."""
+
+    corners: qd.Tensor = field((qd.i32, 4), shape=(SKIN_VERTICES,))
+    weights: qd.Tensor = field((qd.f32, 4), shape=(SKIN_VERTICES,))
+    vertices: qd.Tensor = field((qd.f32, 3), shape=(SKIN_VERTICES, ENVS), labels="vertices", kind=DataKind.SCRATCH)
+
 
 #: The particles of every NeDO entity of the scene, one range per entity.
 PARTICLES = Size("particles")
@@ -72,7 +75,7 @@ class NedoParticlesInfo(Data, kind=DataKind.INFO, shape=(PARTICLES,)):
     a zero mass; kernels read it rather than divide, so that a fast-math kernel rounds as Newton does. `flags` holds
     Newton's particle flags (`PARTICLE_FLAG_ACTIVE`). `group` is the normalisation group of the optimizer
     (`NedoOptions.scale_by`; cloths are numbered before solids), `entity_idx` the NeDO entity holding the particle (its
-    index among the solver's entities, the model's object).
+    index among all solver entities, including rigid ones).
     """
 
     rest_pos: qd.Tensor = field((qd.f32, 3), kind=DataKind.CONSTANT)
@@ -265,7 +268,8 @@ class NedoJointsInfo(Data, kind=DataKind.CONSTANT, shape=(JOINTS,)):
     coordinate and DOF of each joint), `dof_dim` (linear, angular DOF counts), `constraint_start` / `constraint_dim`
     (VBD's scalar rows: FREE 0, BALL 1, FIXED 2, REVOLUTE and PRISMATIC 3), `enabled` and `articulation`.
 
-    Per DOF (``JOINT_DOFS``): `axis` (in the joint frame), the drive `target_ke` / `target_kd`, the limits
+    Per DOF (``JOINT_DOFS``): `axis` (in the joint frame), the drive `target_ke` / `target_kd`,
+    its `force_range` (N or N m on the child), `passive` (stiffness, damping, armature), `spring_ref` (equilibrium), the limits
     `limit_lower` / `limit_upper` (``-+1e10`` for none, Newton's ``MAXVAL``) and `limit_ke` / `limit_kd`, and
     `rest_angle`. Per row (``JOINT_ROWS``): `material_k`, the penalty stiffness of the plain-penalty form, and
     `penalty_kd`, its damping.
@@ -287,6 +291,9 @@ class NedoJointsInfo(Data, kind=DataKind.CONSTANT, shape=(JOINTS,)):
     rest_angle: qd.Tensor = field(qd.f32, shape=(JOINT_DOFS,))
     target_ke: qd.Tensor = field(qd.f32, shape=(JOINT_DOFS,), kind=DataKind.INFO)
     target_kd: qd.Tensor = field(qd.f32, shape=(JOINT_DOFS,), kind=DataKind.INFO)
+    force_range: qd.Tensor = field((qd.f32, 2), shape=(JOINT_DOFS,), kind=DataKind.INFO)
+    spring_ref: qd.Tensor = field(qd.f32, shape=(JOINT_DOFS,), kind=DataKind.INFO)
+    passive: qd.Tensor = field((qd.f32, 3), shape=(JOINT_DOFS,), kind=DataKind.INFO)
     limit_lower: qd.Tensor = field(qd.f32, shape=(JOINT_DOFS,), kind=DataKind.INFO)
     limit_upper: qd.Tensor = field(qd.f32, shape=(JOINT_DOFS,), kind=DataKind.INFO)
     limit_ke: qd.Tensor = field(qd.f32, shape=(JOINT_DOFS,), kind=DataKind.INFO)

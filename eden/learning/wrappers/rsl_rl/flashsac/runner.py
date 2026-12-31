@@ -6,11 +6,13 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import functools
+import importlib.util
 
 import torch
 from tensordict import TensorDict
 
 import eden as en
+from eden.envs.wrappers.rsl_rl_compat import MEAN_REWARD_KEY, ppo_stats
 from eden.envs.wrappers.rsl_rl_env import EDEN_RUNNER_MIXINS, DDPRunnerMixin, RslRlVecEnvWrapper
 from eden.learning.wrappers.rsl_rl.flashsac.options import RslRlFlashSacRunnerOptions
 from eden.utils import distributed as eden_dist
@@ -23,28 +25,135 @@ if TYPE_CHECKING:
     from eden.utils.configs import EdenConfig
 
 
+def _iter_labeled_tensors(item, prefix: str):
+    """Yield ``(label, tensor)`` pairs from a tensor or nested mapping / ``TensorDict``."""
+    if isinstance(item, torch.Tensor):
+        yield prefix, item
+    elif hasattr(item, "items"):
+        for key, value in item.items():
+            yield from _iter_labeled_tensors(value, f"{prefix}/{key}" if prefix else str(key))
+
+
+def _check_nan(*args: torch.Tensor | TensorDict) -> None:
+    """``rsl-rl-lib`` 5.x ``check_nan`` shim for ``rsl_rl_flashsac`` on ``rsl-rl-lib >= 6.1``.
+
+    Batches all non-finite flags into a single host sync per call and names every offending tensor or
+    nested observation group in the error.
+    """
+    labeled: list[tuple[str, torch.Tensor]] = []
+    for idx, item in enumerate(args):
+        prefix = f"arg[{idx}]"
+        for label, tensor in _iter_labeled_tensors(item, prefix):
+            labeled.append((label, ~torch.isfinite(tensor).all()))
+    if not labeled:
+        return
+    device = labeled[0][1].device
+    values = torch.stack([flag.to(device) for _, flag in labeled]).tolist()
+    bad = [label for (label, _), failed in zip(labeled, values) if failed]
+    if bad:
+        raise ValueError(f"Non-finite value (NaN or Inf) detected in {', '.join(bad)}.")
+
+
+def _install_flashsac_rsl_rl_compat() -> None:
+    """Expose ``rsl_rl.utils.check_nan`` for ``rsl_rl_flashsac`` (removed in ``rsl-rl-lib 6.0``)."""
+    if importlib.util.find_spec("rsl_rl_flashsac") is None:
+        return
+    import rsl_rl.utils
+
+    if not hasattr(rsl_rl.utils, "check_nan"):
+        rsl_rl.utils.check_nan = _check_nan  # type: ignore[attr-defined]
+
+
 def _import_runner():
+    _install_flashsac_rsl_rl_compat()
     try:
         from rsl_rl_flashsac.runners import OffPolicyRunner
-    except ImportError as e:
+    except ModuleNotFoundError as e:
+        if e.name != "rsl_rl_flashsac":
+            raise
         raise ImportError(
             "Training with RslRlFlashSacRunnerOptions needs rsl_rl_flashsac, which is not installed. It is not on "
-            f"PyPI, so the `flashsac` extra alone does not bring it: install it with {install_hint('flashsac')} "
-            "(it needs rsl-rl-lib >= 5.4)."
+            f"PyPI, so the `flashsac` extra alone does not bring it: install it with {install_hint('flashsac')}."
         ) from e
     return OffPolicyRunner
+
+
+class _FlashSacRslRl61CompatMixin:
+    """Adapt ``rsl_rl_flashsac.runners.OffPolicyRunner``'s 5.x logger calls to ``rsl-rl-lib >= 6.1``.
+
+    ``OffPolicyRunner`` (written for rsl-rl-lib 5.x) initializes ``current_learning_iteration = 0`` and starts
+    ``learn()`` at ``current_learning_iteration`` (not ``+ 1``), calls
+    ``logger.process_env_step(rewards, dones, extras, intrinsic_rewards=None)``, and calls
+    ``logger.log(..., learning_rate=..., action_std=..., rnd_weight=None)``. This mixin adapts those two
+    ``Logger`` calls in place right after ``OffPolicyRunner.__init__`` creates ``self.logger``.
+    """
+
+    _starts_at_current_iteration = True
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        logger = getattr(self, "logger", None)
+        if logger is None:
+            return
+
+        orig_process_env_step = logger.process_env_step
+
+        def _compat_process_env_step(
+            first: torch.Tensor,
+            second: torch.Tensor | dict,
+            third: dict,
+            intrinsic_rewards: torch.Tensor | None = None,
+        ) -> None:
+            # Forward-compatible if upstream OffPolicyRunner adopts 6.x's (dones, extras, step_dict) call.
+            if isinstance(second, dict):
+                orig_process_env_step(first, second, third)
+                return
+            step_dict = {MEAN_REWARD_KEY: first}
+            if intrinsic_rewards is not None:
+                step_dict["RND/mean_intrinsic_reward"] = intrinsic_rewards
+            orig_process_env_step(second, third, step_dict)
+
+        orig_log = logger.log
+
+        def _compat_log(
+            *log_args,
+            learning_rate: float | None = None,
+            action_std: torch.Tensor | float | None = None,
+            rnd_weight: float | None = None,
+            stats_dict: dict[str, float] | None = None,
+            **log_kwargs,
+        ) -> None:
+            if stats_dict is None:
+                std_tensor = (
+                    action_std
+                    if isinstance(action_std, torch.Tensor) or action_std is None
+                    else torch.tensor(float(action_std))
+                )
+                stats_dict = ppo_stats(learning_rate if learning_rate is not None else 0.0, std_tensor)
+                if learning_rate is None:
+                    stats_dict.pop("Optimizer/learning_rate", None)
+                if rnd_weight is not None:
+                    stats_dict["RND/weight"] = float(rnd_weight)
+            orig_log(*log_args, stats_dict=stats_dict, **log_kwargs)
+
+        logger.process_env_step = _compat_process_env_step
+        logger.log = _compat_log
 
 
 @functools.cache
 def _runner_class(distributed: bool) -> type:
     """``rsl_rl_flashsac``'s ``OffPolicyRunner`` with what Eden adds to every rsl_rl runner (``EDEN_RUNNER_MIXINS``:
-    ``progress.json``, the agent log theme, ``keep_last_checkpoints``) and, under
+    ``progress.json``, the agent log theme, ``keep_last_checkpoints``), the rsl-rl-lib 6.1 logger adapter, and, under
     ``torchrun``, :class:`DDPRunnerMixin`: Eden gives each rank one GPU (``cuda:0`` to every rank) and starts NCCL
     itself, where rsl_rl's own multi-GPU setup expects ``cuda:<local_rank>`` and starts it again.
 
     Built on first use, since ``rsl_rl_flashsac`` is an optional extra.
     """
-    mixins = (*EDEN_RUNNER_MIXINS, DDPRunnerMixin) if distributed else EDEN_RUNNER_MIXINS
+    mixins = (
+        (*EDEN_RUNNER_MIXINS, DDPRunnerMixin, _FlashSacRslRl61CompatMixin)
+        if distributed
+        else (*EDEN_RUNNER_MIXINS, _FlashSacRslRl61CompatMixin)
+    )
     name = "DDPFlashSacRunner" if distributed else "FlashSacRunner"
     return type(name, (*mixins, _import_runner()), {"__module__": __name__, "__qualname__": name})
 

@@ -140,6 +140,14 @@ class ParkourProprio(ObservationTerm):
         self._history_out = torch.zeros_like(self._history_buffer)
         ParkourProprio._by_env[self._env] = self
 
+    def prepare_graded_graph(self) -> None:
+        """Update the yaw cache from the same checkpointed clock as post_reset and depth."""
+        if self._env.common_step_counter % self.update_interval == 0:
+            yaw = self.resolve_entity(self.entity_name).get_heading()
+            # NOT wrapped — matches the source.
+            self._delta_yaw.copy_(self._command.target_yaw - yaw)
+            self._delta_next_yaw.copy_(self._command.next_target_yaw - yaw)
+
     def post_physics_refresh(self) -> None:
         # All persistent buffers are updated with copy_ (never rebound): this runs under
         # torch.inference_mode, and a rebound inference tensor could no longer be mutated by
@@ -150,11 +158,8 @@ class ParkourProprio(ObservationTerm):
         self._contact_filt.copy_(contact | self._last_contacts)
         self._last_contacts.copy_(contact)
 
-        if self._env.common_step_counter % self.update_interval == 0:
-            yaw = entity.get_heading()
-            # NOT wrapped — matches the source.
-            self._delta_yaw.copy_(self._command.target_yaw - yaw)
-            self._delta_next_yaw.copy_(self._command.next_target_yaw - yaw)
+        if getattr(self._env, "_graded_graph", None) is None:
+            self.prepare_graded_graph()
 
         # Pre-append snapshot: the exposed history excludes the current frame.
         self._history_out.copy_(self._history_buffer)
@@ -258,10 +263,15 @@ class ParkourScanDots(GridScanDots):
         # outside inference mode after the tick wrote it inside.
         self._scan = torch.zeros(self.num_envs, scan_dim, device=self.device)
 
-    def post_physics_refresh(self) -> None:
+    def prepare_graded_graph(self) -> None:
+        """Sample terrain only on due steps, outside the graph and its binding watch."""
         if self._env.common_step_counter % self.update_interval == 0:
-            raw = super().compute()  # terrain_z - base_z
+            raw = super().compute()
             self._scan.copy_(torch.clip(-raw - 0.3, -1.0, 1.0))
+
+    def post_physics_refresh(self) -> None:
+        if getattr(self._env, "_graded_graph", None) is None:
+            self.prepare_graded_graph()
 
     def compute(self, *args, **kwargs) -> torch.Tensor:
         return self._scan

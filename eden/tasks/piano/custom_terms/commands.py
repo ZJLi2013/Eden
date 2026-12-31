@@ -264,6 +264,8 @@ class SongCommand(CommandTerm):
         self.key_down[idx] = False
         return extras
 
+    _resample_accepts_empty_mask = True
+
     def _resample_command(self, envs_idx) -> None:
         """Nothing to draw: the score is fixed and :meth:`_update_command` reads it off the episode clock."""
 

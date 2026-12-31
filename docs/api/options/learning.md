@@ -1,11 +1,7 @@
 # Learning Options
 
-Typed options for the RL runners. A task's `runner_options` holds one; Eden translates it into the configuration
-dict the installed library version expects, so a task on rsl_rl's own algorithms trains on every rsl-rl-lib version
-the pin admits (`>=3.0`). Some of Eden's own algorithms need newer: AMP-PPO and RMA need 5.5.1
-(`MIN_RSL_RL_VERSION` in `eden.learning.wrappers.rsl_rl`), and the `flashsac` extra 5.4.2, while HIM adapts itself to
-3.x (see
-[Across rsl-rl-lib versions](../../guides/training-runs.md#custom-algorithms-algorithmclass_name)).
+Typed options for the RL runners. A task's `runner_options` holds one; Eden prepares the configuration dict for
+`rsl-rl-lib >= 6.1` (`MIN_RSL_RL_VERSION` in `eden.learning.wrappers.rsl_rl`).
 The [training runs guide](../../guides/training-runs.md) explains runners, checkpoints and resuming; the algorithms
 Eden adds on top of a library are on the [learning page](../learning.md).
 
@@ -45,10 +41,9 @@ from eden.options.learning.rsl_rl.rl import RslRlOnPolicyRunnerOptions, RslRlPpo
     options:
       show_root_heading: false
 
-### Version translation
+### Runner-dict preparation
 
-Helpers that detect the installed rsl-rl-lib version and translate the typed options into the runner dict it
-expects.
+Helpers that validate the installed rsl-rl-lib version (`>= 6.1`) and prepare the typed options dict for the runner.
 
 ::: eden.options.learning.rsl_rl.translate
     options:

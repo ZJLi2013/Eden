@@ -37,6 +37,8 @@ def env():
         sensors_options=SensorsOptions(
             imu=SensorOptions(sensor=gs.sensors.IMU(pos_offset=(0.1, 0.2, 0.3)), attach_entity_name="robot"),
             imu_yawed=SensorOptions(sensor=gs.sensors.IMU(euler_offset=(0.0, 0.0, 90.0)), attach_entity_name="robot"),
+            # The fields earlier Eden wrote into the options, naming another entity: the attach_* names win
+            legacy=SensorOptions(sensor=gs.sensors.IMU(entity_idx=3, link_idx_local=0), attach_entity_name="robot"),
             noisy_imu=SensorOptions(
                 sensor=gs.sensors.IMU(acc_noise=(0.1, 0.1, 0.1), gyro_noise=(0.1, 0.1, 0.1)),
                 attach_entity_name="robot",
@@ -44,9 +46,7 @@ def env():
             # An IMU: genesis-world 1.5 refuses an unattached Contact sensor, which measures nothing without its link
             static=SensorOptions(sensor=gs.sensors.IMU(pos_offset=(1.0, 2.0, 3.0))),
             prox=SensorOptions(
-                sensor=gs.sensors.SurfaceDistanceProbe(
-                    probe_local_pos=[(0.0, 0.0, 0.0)], probe_radius=1.0, track_link_idx=(0,)
-                ),
+                sensor=gs.sensors.SurfaceDistanceProbe(probe_local_pos=[(0.0, 0.0, 0.0)], probe_radius=1.0),
                 attach_entity_name="robot",
                 attach_link_name="box_baselink",
                 track_link_names=["sphere1", "sphere2"],  # a bare entity name tracks every link of it
@@ -68,13 +68,20 @@ def env():
 
 
 def _link_pose(env, sensor_name):
-    link = env.sensors[sensor_name]._sensor._link  # the Genesis link the sensor rides; Eden exposes no handle
+    link = env.sensors[sensor_name]._sensor.link  # the Genesis link the sensor rides; Eden exposes no handle
     return link.get_pos(), link.get_quat()
 
 
 def test_is_attached_reports_the_mount(env):
     assert env.sensors["imu"].is_attached is True
     assert env.sensors["static"].is_attached is False
+
+
+def test_written_entity_idx_gives_way_to_the_attach_names(env):
+    """Genesis refuses ``entity_idx`` / ``link_idx_local`` beside an anchor, so Eden drops them for its own."""
+    sensor = env.sensors["legacy"]._sensor
+    assert sensor.entity is env.entities["robot"]._entity
+    assert sensor.link.idx == env.entities["robot"]._entity.base_link.idx
 
 
 def test_attached_sensor_sits_at_its_link_plus_the_rotated_offset(env):
@@ -96,8 +103,13 @@ def test_attached_sensor_orientation_is_link_then_offset(env, name, offset):
 
 def test_static_sensor_sits_at_its_offset_in_every_env(env):
     sensor = env.sensors["static"]
-    torch.testing.assert_close(sensor.get_pos().cpu(), torch.tensor([[1.0, 2.0, 3.0]] * 2))
-    torch.testing.assert_close(sensor.get_quat().cpu(), torch.tensor([IDENTITY] * 2))
+    pos, quat = sensor.get_pos(), sensor.get_quat()
+    assert pos.dtype == gs.tc_float and quat.dtype == gs.tc_float
+    torch.testing.assert_close(pos.cpu(), torch.tensor([[1.0, 2.0, 3.0]] * 2, dtype=gs.tc_float))
+    torch.testing.assert_close(quat.cpu(), torch.tensor([IDENTITY] * 2, dtype=gs.tc_float))
+    idx = torch.tensor([1], device=env.device)
+    torch.testing.assert_close(sensor.get_pos(envs_idx=idx), pos[idx])
+    torch.testing.assert_close(sensor.get_quat(envs_idx=idx), quat[idx])
 
 
 def test_set_offsets_move_an_attached_sensor(env):
@@ -131,11 +143,42 @@ def test_a_static_sensor_refuses_offsets(env, setter):
 
 
 def test_named_links_resolve_to_the_genesis_link_indices(env):
-    """``track_link_names`` / ``filter_link_names`` land on the Genesis sensor as solver-global link indices."""
+    """``track_link_names`` / ``filter_link_names`` land on the Genesis sensor without mutating caller options."""
+
+    def resolved(selectors):
+        with gs.indices.scope(env.scene):
+            return [link.idx for selector in selectors for link in selector.resolve()]
+
     spheres = [env.entities[name].get_link("sphere_baselink").idx for name in ("sphere1", "sphere2")]
-    assert env.sensors["prox"]._options.sensor.track_link_idx == tuple(spheres)
+    assert resolved(env.sensors["prox"]._sensor._options.track_link_idx) == spheres
+    assert env.sensors["prox"]._options.sensor.track_link_idx == (0, 0)  # caller options untouched
     obstacle = env.entities["obstacle"].get_link("box_baselink").idx
-    assert env.sensors["force"]._options.sensor.filter_link_idx == (obstacle,)
+    assert resolved(env.sensors["force"]._sensor._options.filter_link_idx) == [obstacle]
+    assert env.sensors["force"]._options.sensor.filter_link_idx == ()  # caller options untouched
+
+
+def test_locked_config_with_attached_and_filtered_sensors_builds():
+    """Locking a config before build (as ``save_as_json`` does) must not break ``Sensor.pre_build``."""
+    config = EdenConfig(
+        env_options=EnvOptions(num_envs=1, sim_dt=0.005),
+        scene_options=SceneOptions(
+            robot=BoxOptions(size=(0.2, 0.2, 0.2), default_root_pos=(0.0, 0.0, 1.0)),
+            obstacle=BoxOptions(size=(0.2, 0.2, 0.2), fixed=True, default_root_pos=(0.0, 2.0, 0.1)),
+        ),
+        sensors_options=SensorsOptions(
+            legacy=SensorOptions(sensor=gs.sensors.IMU(entity_idx=3, link_idx_local=0), attach_entity_name="robot"),
+            force=SensorOptions(
+                sensor=gs.sensors.ContactForce(), attach_entity_name="robot", filter_link_names=["obstacle"]
+            ),
+        ),
+    )
+    config.lock()
+    built = build_env(config)
+    try:
+        assert built.sensors["legacy"]._sensor.entity is built.entities["robot"]._entity
+        assert built.sensors["force"]._sensor._options.filter_link_idx is not None
+    finally:
+        built.destroy()
 
 
 def test_a_sensor_added_after_config_construction_is_built(env):

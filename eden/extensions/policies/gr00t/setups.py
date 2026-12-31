@@ -128,13 +128,13 @@ class SetupBase(PolicySetupBase):
     """Strategy for a single GR00T embodiment configuration."""
 
     # Default chunk-execution policy. Subclasses override.
-    pred_action_horizon: int = 8
-    exec_horizon: int = 4
+    pred_action_horizon: ClassVar[int] = 8
+    exec_horizon: ClassVar[int] = 4
 
     # Default image_size used by ``Gr00tPolicy`` when the policy attribute is
     # left at None (so each setup can match the size its training pipeline
     # used). Subclasses override.
-    default_image_size: tuple[int, int] = (224, 224)
+    default_image_size: ClassVar[tuple[int, int]] = (224, 224)
 
     # The order in which per-key (B, T, 1) action streams are concatenated to
     # produce a single (B, T, D) action tensor. Subclasses override.
@@ -310,13 +310,13 @@ class WidowxSimplerSetup(SetupBase):
     Upstream's SimplerEnv README launches this server with ``--use-sim-policy-wrapper``.
     """
 
-    pred_action_horizon: int = 8  # MODALITY_CONFIGS["simpler_env_widowx"]["action"].delta_indices length
+    pred_action_horizon: ClassVar[int] = 8  # MODALITY_CONFIGS["simpler_env_widowx"]["action"].delta_indices length
     # examples/SimplerEnv/README.md runs the WidowX rollout with --n-action-steps 4.
-    exec_horizon: int = 4
+    exec_horizon: ClassVar[int] = 4
     # Matches gr00t/eval/sim/SimplerEnv/simpler_env.py:WidowXBridgeEnv.
-    default_image_size: tuple[int, int] = (256, 256)
+    default_image_size: ClassVar[tuple[int, int]] = (256, 256)
     action_keys: tuple[str, ...] = ("x", "y", "z", "roll", "pitch", "yaw", "gripper")
-    action_dim: int = 7
+    action_dim: ClassVar[int] = 7
     video_keys: tuple[str, ...] = (_WIDOWX_VIDEO_KEY,)
     state_keys: tuple[str, ...] = ("x", "y", "z", "roll", "pitch", "yaw", "pad", "gripper")
     language_key: str = _WIDOWX_LANGUAGE_KEY
@@ -522,12 +522,12 @@ class LiberoSetup(SetupBase):
     """
 
     # The served LIBERO_PANDA modality config's action delta_indices length (checked against the server on connect).
-    pred_action_horizon: int = 16
+    pred_action_horizon: ClassVar[int] = 16
     # examples/LIBERO/README.md runs the LIBERO rollout with --n-action-steps 8.
-    exec_horizon: int = 8
-    default_image_size: tuple[int, int] = (256, 256)
+    exec_horizon: ClassVar[int] = 8
+    default_image_size: ClassVar[tuple[int, int]] = (256, 256)
     action_keys: tuple[str, ...] = ("x", "y", "z", "roll", "pitch", "yaw", "gripper")
-    action_dim: int = 7
+    action_dim: ClassVar[int] = 7
     video_keys: tuple[str, ...] = ("image", "wrist_image")
     state_keys: tuple[str, ...] = ("x", "y", "z", "roll", "pitch", "yaw", "gripper")
     language_key: str = _LIBERO_LANGUAGE_KEY
@@ -714,13 +714,13 @@ class OxeDroidSetup(SetupBase):
     Rate: 15 Hz, ``DROID_CONTROL_FREQUENCY`` of ``main_gr00t.py`` (DROID's data-collection rate).
     """
 
-    pred_action_horizon: int = 40  # delta_indices=list(range(40))
+    pred_action_horizon: ClassVar[int] = 40  # delta_indices=list(range(40))
     # NVIDIA's DROID client re-queries every open_loop_horizon=15 steps (examples/DROID/main_gr00t.py).
-    exec_horizon: int = 15
+    exec_horizon: ClassVar[int] = 15
     # Order matters: decode_response concatenates the streams in this order.
     # eef_9d (9) + gripper_position (1) + joint_position (7) = 17 columns.
     action_keys: tuple[str, ...] = ("eef_9d", "gripper_position", "joint_position")
-    action_dim: int = 17
+    action_dim: ClassVar[int] = 17
     video_keys: tuple[str, ...] = ("exterior_image_1_left", "wrist_image_left")
     state_keys: tuple[str, ...] = ("eef_9d", "gripper_position", "joint_position")
     language_key: str = _OXE_DROID_LANGUAGE_KEY
@@ -740,7 +740,7 @@ class OxeDroidSetup(SetupBase):
 
     # Isaac-GR00T's DROID client letterboxes every camera to (180, 320) with
     # resize_with_pad (examples/DROID/main_gr00t.py RESOLUTION, utils.py).
-    default_image_size: tuple[int, int] = (180, 320)
+    default_image_size: ClassVar[tuple[int, int]] = (180, 320)
 
     # Number of video frames to send per modality key. Must match the running
     # server's modality config (``len(video.delta_indices)``). The stock OXE-DROID

@@ -12,12 +12,13 @@ import torch
 
 from genesis.utils.geom import inv_transform_by_quat, transform_by_quat
 
-from eden.entities.dofs_default_mixin import DofDefaultsMixin
+from eden.entities.dofs_default_mixin import DofDefaultsMixin, DofSelection
 from eden.options.entities import RESOLVED_DOF_TENSOR_FIELD_NAMES
 from eden.utils.geom import heading_from_quat, quat_mul, yaw_from_quat
 
 if TYPE_CHECKING:
     from eden.entities.base import Entity
+    from eden.entities.rigid import RigidEntity
 
 
 @dataclass
@@ -32,7 +33,7 @@ class RobotState:
     full_dofs_pos: np.ndarray | None = None
     extra: dict[str, Any] = field(default_factory=dict)
 
-    def to(self, device: torch.device = "cpu") -> RobotState:
+    def to(self, device: torch.device | str = "cpu") -> RobotState:
         return RobotState(
             stamp=self.stamp,
             base_quat=torch.from_numpy(self.base_quat).to(device) if self.base_quat is not None else None,
@@ -124,7 +125,7 @@ class RobotStateEntity(DofDefaultsMixin):
         "default_dofs_kd",
     )
 
-    def __init__(self, sim_entity: Entity, device: torch.device) -> None:
+    def __init__(self, sim_entity: RigidEntity, device: torch.device) -> None:
         self.device = device
         # Kept as the kinematics oracle: link-level getters (get_links_pos, etc.)
         # delegate here, with the sim entity's qpos synced from real state in update().
@@ -136,9 +137,11 @@ class RobotStateEntity(DofDefaultsMixin):
         self.dofs_idx_local = sim_entity.dofs_idx_local.clone().to(device)
         self.dofs_idx_map: dict[int, int] = dict(sim_entity.dofs_idx_map)
         # ``_dofs_columns``' memo: an index tensor's columns by its ``id`` (with a weakref, so the entry goes
-        # with the tensor), and a list's or range's by value.
+        # with the tensor), and a list's or range's by value; ``_selection_columns`` caches cross-device copies
+        # of ``DofSelection.columns`` the same way.
         self._columns_by_tensor: dict[int, tuple[weakref.ref, int | None, torch.Tensor]] = {}
         self._columns_by_value: dict[tuple[int, ...] | range, torch.Tensor] = {}
+        self._selection_columns: dict[int, tuple[weakref.ref, torch.Tensor]] = {}
         # Cloned onto ``device``, so nothing read through this wrapper aliases the sim entity's
         # memory (``_DEFAULT_DOFS_ATTRS`` says why a fall-through is wrong). Tolerant per property:
         # ``post_build`` resolves gains on actuated entities only and skips the dynamics properties
@@ -434,9 +437,25 @@ class RobotStateEntity(DofDefaultsMixin):
 
     # -- DOF getters ------------------------------------------------------
 
-    def _select_dofs(self, data: torch.Tensor, dofs_idx_local) -> torch.Tensor:
+    def _select_dofs(self, data: torch.Tensor, dofs_idx_local, *, caller: str) -> torch.Tensor:
         if dofs_idx_local is None:
             return data
+        if isinstance(dofs_idx_local, DofSelection):
+            self._check_dof_selection(dofs_idx_local, caller)
+            cols = dofs_idx_local.columns
+            if cols.device != data.device:
+                key = id(cols)
+                cached = self._selection_columns.get(key)
+                if cached is not None and cached[0]() is cols and cached[1].device == data.device:
+                    cols = cached[1]
+                else:
+                    converted = cols.to(data.device)
+                    self._selection_columns[key] = (
+                        weakref.ref(cols, lambda _, key=key, cache=self._selection_columns: cache.pop(key, None)),
+                        converted,
+                    )
+                    cols = converted
+            return data[:, cols]
         return data[:, self._dofs_columns(dofs_idx_local)]
 
     def _dofs_columns(self, dofs_idx_local) -> torch.Tensor:
@@ -483,16 +502,16 @@ class RobotStateEntity(DofDefaultsMixin):
         return torch.tensor([self.dofs_idx_map[int(i)] for i in dofs_idx_local], dtype=torch.long, device=self.device)
 
     def get_dofs_pos(self, dofs_idx_local=None, envs_idx=None) -> torch.Tensor:
-        return self._select_dofs(self._dofs_pos, dofs_idx_local)
+        return self._select_dofs(self._dofs_pos, dofs_idx_local, caller="get_dofs_pos")
 
     def get_dofs_vel(self, dofs_idx_local=None, envs_idx=None) -> torch.Tensor:
-        return self._select_dofs(self._dofs_vel, dofs_idx_local)
+        return self._select_dofs(self._dofs_vel, dofs_idx_local, caller="get_dofs_vel")
 
     def get_dofs_force(self, dofs_idx_local=None, envs_idx=None) -> torch.Tensor:
-        return self._select_dofs(self._dofs_torque, dofs_idx_local)
+        return self._select_dofs(self._dofs_torque, dofs_idx_local, caller="get_dofs_force")
 
     def get_dofs_control_force(self, dofs_idx_local=None, envs_idx=None) -> torch.Tensor:
-        return self._select_dofs(self._dofs_torque, dofs_idx_local)
+        return self._select_dofs(self._dofs_torque, dofs_idx_local, caller="get_dofs_control_force")
 
     # -- link getters (delegate to sim entity, kept in sync via update()) ----
 

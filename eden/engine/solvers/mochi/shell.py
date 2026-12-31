@@ -301,6 +301,92 @@ def func_fold_missing(G, is_missing):
 
 
 @qd.func
+def func_sym_kronecker_2x2(y, a):
+    """Symmetric Kronecker product of symmetric 2x2 tensors y, a (stored as [00, 01, 11]) in reduced 3x3 layout
+    [C00, C11, C22, C01, C02, C12] representing the bilinear form 0.5 * tr(y d1 a d2 + a d1 y d2).
+    """
+    return qd.Vector(
+        [
+            y[0] * a[0],
+            0.25 * (y[0] * a[2] + y[2] * a[0]) + 0.5 * y[1] * a[1],
+            y[2] * a[2],
+            0.5 * (y[0] * a[1] + y[1] * a[0]),
+            y[1] * a[1],
+            0.5 * (y[1] * a[2] + y[2] * a[1]),
+        ],
+        dt=gs.qd_float,
+    )
+
+
+@qd.func
+def func_apply_sym2_tangent(C, x0, x1, x2):
+    """Apply reduced symmetric 3x3 tangent [C00, C11, C22, C01, C02, C12] to symmetric 2x2 [x0, x1, x2]."""
+    two_x1 = 2.0 * x1
+    return qd.Vector(
+        [
+            C[0] * x0 + C[3] * two_x1 + C[4] * x2,
+            C[3] * x0 + C[1] * two_x1 + C[5] * x2,
+            C[4] * x0 + C[5] * two_x1 + C[2] * x2,
+        ],
+        dt=gs.qd_float,
+    )
+
+
+@qd.func
+def func_shell_strain_stiffening(eps_m, A_inv, k_stiffen, tiny):
+    """Tension-only membrane strain stiffening k * sum_i max(eps_i, 0)^3 for mixed 2x2 membrane strain eps_m:
+    energy density, contravariant stress contribution 3 k eps_+^2 A^-1, and exact PSD reduced material tangent
+    6 k (a * (eps_+ A^-1) (*) A^-1 + b * (P0 A^-1) (x) (P0 A^-1)).
+    """
+    t = eps_m[0, 0] + eps_m[1, 1]
+    d = eps_m[0, 0] * eps_m[1, 1] - eps_m[0, 1] * eps_m[1, 0]
+    diff = eps_m[0, 0] - eps_m[1, 1]
+    rho = qd.sqrt(qd.max(diff * diff + 4.0 * eps_m[0, 1] * eps_m[1, 0], 0.0))
+    sigma = t + (rho if t >= 0.0 else -rho)
+    far_root = 0.5 * sigma
+    near_root = 2.0 * d / (sigma if qd.abs(sigma) > 0.0 else 1.0)
+    e0 = far_root if t >= 0.0 else near_root
+    e1 = near_root if t >= 0.0 else far_root
+
+    has_mixed = d < 0.0
+    inv_gap = 1.0 / qd.max(e0 - e1, tiny) if has_mixed else gs.qd_float(0.0)
+    r = e0 * inv_gap
+    a = r if has_mixed else (gs.qd_float(1.0) if t >= 0.0 else gs.qd_float(0.0))
+    b = -r * e1
+    I2 = qd.Matrix.identity(gs.qd_float, 2)
+    P0 = inv_gap * (eps_m - e1 * I2)
+    eps_plus = a * eps_m + b * I2
+
+    e0p = qd.max(e0, 0.0)
+    e1p = qd.max(e1, 0.0)
+    psi = k_stiffen * (e0p * e0p * e0p + e1p * e1p * e1p)
+
+    S = (3.0 * k_stiffen) * ((eps_plus @ eps_plus) @ A_inv)
+    stress = func_sym2(S[0, 0], 0.5 * (S[0, 1] + S[1, 0]), S[1, 1])
+
+    a_inv_v = qd.Vector([A_inv[0, 0], A_inv[0, 1], A_inv[1, 1]], dt=gs.qd_float)
+    ep_A = eps_plus @ A_inv
+    ep_v = qd.Vector([ep_A[0, 0], 0.5 * (ep_A[0, 1] + ep_A[1, 0]), ep_A[1, 1]], dt=gs.qd_float)
+    P0_A = P0 @ A_inv
+    p0_v = qd.Vector([P0_A[0, 0], 0.5 * (P0_A[0, 1] + P0_A[1, 0]), P0_A[1, 1]], dt=gs.qd_float)
+    six_k = 6.0 * k_stiffen
+    kron = func_sym_kronecker_2x2((six_k * a) * ep_v, a_inv_v)
+    outer_scale = six_k * b
+    outer = qd.Vector(
+        [
+            outer_scale * p0_v[0] * p0_v[0],
+            outer_scale * p0_v[1] * p0_v[1],
+            outer_scale * p0_v[2] * p0_v[2],
+            outer_scale * p0_v[0] * p0_v[1],
+            outer_scale * p0_v[0] * p0_v[2],
+            outer_scale * p0_v[1] * p0_v[2],
+        ],
+        dt=gs.qd_float,
+    )
+    return psi, stress, kron + outer
+
+
+@qd.func
 def func_shell_elastic(
     x,
     X,
@@ -312,6 +398,8 @@ def func_shell_elastic(
     mu,
     alpha,
     beta,
+    k_collapse,
+    k_stiffen,
     ss_weight,
     eps_ss,
     s_ss,
@@ -320,11 +408,12 @@ def func_shell_elastic(
     assem_dres,
 ):
     """Membrane and bending energy of a stencil, the residual on its 18 coordinates and the 18x18 tangent (membrane:
-    material term plus the metric-projected geometric term; bending: material term only).
+    material term plus the metric-projected geometric term, plus optional tension-only strain stiffening and membrane
+    collapse barrier; bending: material term only).
     """
     xe = func_extrapolate_stencil(x, is_missing)
     Xe = func_extrapolate_stencil(X, is_missing)
-    e0, e1, _a = func_shell_metric(xe)
+    e0, e1, a_cur = func_shell_metric(xe)
     E0, E1, _A = func_shell_metric(Xe)
     du0 = e0 - E0
     du1 = e1 - E1
@@ -333,9 +422,22 @@ def func_shell_elastic(
         0.5 * (E0.dot(du1) + du0.dot(E1 + du1)),
         E1.dot(du1) + 0.5 * du1.dot(du1),
     )
-    eps_m = A_inv @ eps_flat - ss_weight * eps_ss
+    eps_m_plain = A_inv @ eps_flat
+    eps_m = eps_m_plain - ss_weight * eps_ss
     energy = area * func_svk_energy(eps_m, lam, mu)
     dpsi_da = 0.5 * func_svk_stress(eps_m, A_inv, lam, mu)
+
+    # Tension-only membrane strain stiffening (evaluated at plain strain, excluded from stiffness damping).
+    d2psi_stiffen = qd.Vector.zero(gs.qd_float, 6)
+    if k_stiffen > 0.0:
+        tiny_stiffen = gs.qd_float(2.0**-1022) if qd.static(gs.qd_float == qd.f64) else gs.qd_float(2.0**-126)
+        psi_stiff, stress_stiff, d2psi_stiffen = func_shell_strain_stiffening(
+            eps_m_plain, A_inv, k_stiffen, tiny_stiffen
+        )
+        energy += area * psi_stiff
+        dpsi_da = dpsi_da + 0.5 * stress_stiff
+
+    membrane_res_stress = dpsi_da
 
     res = qd.Vector.zero(gs.qd_float, 18)
     K = qd.Matrix.zero(gs.qd_float, 18, 18)
@@ -351,24 +453,62 @@ def func_shell_elastic(
         Ga[6 + i, 0] = 0.0
         Ga[6 + i, 1] = e0[i]
         Ga[6 + i, 2] = 2.0 * e1[i]
+
+    # Membrane collapse barrier k * max(tr(C^-1) - 2, 0)^3 (evaluated at plain strain, excluded from stiffness damping).
+    # Keep tangent assembly out of this branch so Quadrants generates no SSA PHI nodes over the 18x18 K matrix.
+    barrier_gn_scale = gs.qd_float(0.0)
+    barrier_M_hat = qd.Matrix.zero(gs.qd_float, 2, 2)
+    if k_collapse > 0.0:
+        C = A_inv @ a_cur
+        adj_C = qd.Matrix([[C[1, 1], -C[0, 1]], [-C[1, 0], C[0, 0]]], dt=gs.qd_float)
+        det_A = qd.max(4.0 * area * area, eps)
+        det_C = e0.cross(e1).norm_sqr() / det_A
+        tr_C = C[0, 0] + C[1, 1]
+        tr_c_floor = gs.qd_float(2.0**-1022) if qd.static(gs.qd_float == qd.f64) else gs.qd_float(2.0**-126)
+        inv_tr_C = 1.0 / qd.max(tr_C, tr_c_floor)
+        u = det_C * inv_tr_C
+        adj_eps = adj_C @ eps_m_plain
+        p = qd.max(-2.0 * (adj_eps[0, 0] + adj_eps[1, 1]) * inv_tr_C, 0.0) if tr_C >= tr_c_floor else gs.qd_float(1.0)
+        u0 = gs.qd_float(2.0**-128) if qd.static(gs.qd_float == qd.f64) else gs.qd_float(2.0**-16)
+        u0_4 = (u0 * u0) * (u0 * u0)
+        u0_5 = u0_4 * u0
+        p_bar = p if u >= u0 else gs.qd_float(1.0 - 2.0 * u0)
+        inv_u_bar = 1.0 / qd.max(u, u0)
+        g_bar = p_bar * inv_u_bar
+        u_gap = gs.qd_float(0.0) if u >= u0 else (u0 - u)
+        energy += (k_collapse * area) * (g_bar * g_bar) * (g_bar + 3.0 * u_gap * (inv_u_bar * inv_u_bar))
+
+        adj_C_hat = inv_tr_C * adj_C
+        M_raw = -((adj_C_hat @ adj_C_hat) @ A_inv)
+        barrier_M_hat = func_sym2(M_raw[0, 0], 0.5 * (M_raw[0, 1] + M_raw[1, 0]), M_raw[1, 1])
+        u4 = (u * u) * (u * u)
+        u_bar4 = qd.max(u4, u0_4)
+        membrane_res_stress = membrane_res_stress + (3.0 * k_collapse * p_bar * p_bar / u_bar4) * barrier_M_hat
+        barrier_gn_scale = 6.0 * k_collapse * area * p / (u4 * u + u0_5)
+
     for p in qd.static(range(9)):
-        res[p] += area * func_colon(func_sym2(Ga[p, 0], Ga[p, 1], Ga[p, 2]), dpsi_da)
+        res[p] += area * func_colon(func_sym2(Ga[p, 0], Ga[p, 1], Ga[p, 2]), membrane_res_stress)
     if assem_dres:
         S_proj = dpsi_da
         if qd.static(project):
             S_proj = func_project_psd_metric(dpsi_da, A_inv, eps)
-        # G_p : D2Psi : G_q over the pairs of dofs from per-dof factors (see func_svk_tangent_dof)
+        # G_p : D2Psi : G_q over the pairs of dofs from per-dof factors (SVK + strain stiffening + collapse barrier).
         Ha = qd.Matrix.zero(gs.qd_float, 9, 3)
         ta = qd.Vector.zero(gs.qd_float, 9)
+        dq_dx = qd.Vector.zero(gs.qd_float, 9)
         for p in qd.static(range(9)):
-            h, t = func_svk_tangent_dof(func_sym2(Ga[p, 0], Ga[p, 1], Ga[p, 2]), A_inv)
+            Gp = func_sym2(Ga[p, 0], Ga[p, 1], Ga[p, 2])
+            h, t = func_svk_tangent_dof(Gp, A_inv)
+            hs = func_apply_sym2_tangent(d2psi_stiffen, Ga[p, 0], Ga[p, 1], Ga[p, 2])
             for k in qd.static(range(3)):
-                Ha[p, k] = h[k]
+                Ha[p, k] = 2.0 * mu * h[k] + hs[k]
             ta[p] = t
+            dq_dx[p] = func_colon(Gp, barrier_M_hat)
         for p in qd.static(range(9)):
+            scaled_barrier = barrier_gn_scale * dq_dx[p]
             for q in qd.static(range(p, 9)):
                 colon = Ga[p, 0] * Ha[q, 0] + 2.0 * Ga[p, 1] * Ha[q, 1] + Ga[p, 2] * Ha[q, 2]
-                K[p, q] += 0.25 * area * (2.0 * mu * colon + lam * ta[p] * ta[q])
+                K[p, q] += 0.25 * area * (colon + lam * ta[p] * ta[q]) + scaled_barrier * dq_dx[q]
         for na in qd.static(range(3)):
             for nb in qd.static(range(na, 3)):
                 h = qd.static(_METRIC_HESSIAN[na][nb])

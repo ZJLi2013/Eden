@@ -25,7 +25,7 @@ from genesis.repr_base import RBC
 from eden.utils.format import format_table
 
 from eden.options.envs import EnvOptions
-from eden.options.options import Options
+from eden.options.options import ConfigurableOptions, Options
 from eden.utils.common import ConfigurableFuncWrapperMixin, ConfigurableMixin
 from eden.utils.misc import resolve_named_entity, sanitize_envs_idx
 from eden.utils.registry import Registry
@@ -36,7 +36,7 @@ if TYPE_CHECKING:
 
 
 T = TypeVar("T", bound=Options)
-_TermOptionsT = TypeVar("_TermOptionsT", bound=Options)
+_TermOptionsT = TypeVar("_TermOptionsT", bound=ConfigurableOptions)
 
 
 class ManagerTermBase(RBC):
@@ -323,7 +323,7 @@ class ManagerBase(RBC, Generic[T], metaclass=ABCMeta):
         return self._env.num_envs
 
     @property
-    def device(self) -> str:
+    def device(self) -> torch.device:
         """The torch device the manager's tensors live on."""
         return self._env.device
 

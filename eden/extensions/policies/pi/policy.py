@@ -49,23 +49,23 @@ See :mod:`eden.extensions.policies.pi.setups` for the per-setup details.
 """
 
 from __future__ import annotations
+from collections.abc import Mapping
 from typing import ClassVar
 
 from eden.extensions.policies.base import POLICY_REGISTRY, PolicyBase
 from eden.extensions.policies.client import PolicySetupBase, SetupClientMixin
 from eden.extensions.policies.pi.setups import SETUP_REGISTRY
 from eden.options.extensions.policies import RemotePolicyOptions
-from eden.utils.common import ConfigurableMixin
 
 
 @POLICY_REGISTRY.register()
-class PiPolicy(SetupClientMixin, PolicyBase, ConfigurableMixin[RemotePolicyOptions]):
+class PiPolicy(SetupClientMixin[RemotePolicyOptions], PolicyBase[RemotePolicyOptions]):
     """OpenPI (pi0 / pi0-FAST) remote inference client.
 
     All class attributes are configurable via ``PiPolicy.configure(...)``.
     """
 
-    SETUP_REGISTRY: ClassVar[dict[str, type[PolicySetupBase]]] = SETUP_REGISTRY
+    SETUP_REGISTRY: ClassVar[Mapping[str, type[PolicySetupBase]]] = SETUP_REGISTRY
 
     # ------------------------------------------------------------------
     # Connection

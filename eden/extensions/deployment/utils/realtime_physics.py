@@ -47,7 +47,7 @@ from dataclasses import dataclass
 import threading
 import time
 import traceback
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from typing import Any, Protocol
 
@@ -259,7 +259,7 @@ class RealtimePhysics:
             self._anchor(self._clock())
 
     @contextmanager
-    def exclusive(self) -> Iterator[_SteppableSim]:
+    def exclusive(self) -> Generator[_SteppableSim, None, None]:
         """Hold the physics thread off while the caller touches the simulator from another thread.
 
         For the simulator mutations a deployment makes outside a command -- rigging or cranking

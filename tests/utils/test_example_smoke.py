@@ -41,6 +41,15 @@ def test_gpu_example_skips_on_cpu_only_machine(runnable_cpu_spec):
     assert skip_reason(gpu_spec, has_gpu=True) is None
 
 
+def test_missing_local_script_skips_with_checkout_hint(runnable_cpu_spec, tmp_path, monkeypatch):
+    """An entry from the bundled catalog whose file is absent locally skips cleanly instead of raising."""
+    monkeypatch.setattr(example_smoke, "REPO_ROOT", tmp_path)
+    reason = skip_reason(runnable_cpu_spec, has_gpu=True)
+    assert reason is not None
+    assert "example file not present locally" in reason
+    assert "sparse-checkout" in reason
+
+
 def test_smoke_run_runs_the_example_in_the_given_directory(tmp_path, monkeypatch):
     """Examples write their outputs under the working directory, so ``cwd`` decides where a run leaves them."""
     repo = tmp_path / "repo"  # a stand-in checkout holding one example, so the spec's path stays repo-relative

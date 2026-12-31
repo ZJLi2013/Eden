@@ -134,8 +134,8 @@ Details that matter when you rely on it:
   directory or from before a rollback, is kept and reported once, because `--resume` would pick it.
 - A save to any other file name (an export, say) prunes nothing. Checkpoints already uploaded to wandb stay there.
 - While wandb or neptune uploads a checkpoint in the background, one extra checkpoint is kept. With wandb it goes when
-  `learn()` returns and the wandb run has finished; with neptune, or under rsl-rl-lib 3, nothing signals the end of the
-  upload and the extra checkpoint stays.
+  `learn()` returns and the wandb run has finished; with neptune, nothing signals the end of the upload and the extra
+  checkpoint stays.
 - rl_games (`RlGamesPpoRunnerOptions`) takes the same option. rl_games writes
   `nn/last_<name>_ep_<epoch>_rew_<reward>.pth` every `save_frequency` epochs and never deletes one, so Eden prunes those
   the same way. Its best-reward checkpoint `nn/<name>.pth` is never deleted.
@@ -264,20 +264,19 @@ the seeded RNGs. rsl-rl-lib never applies the field itself.
   `eden.utils.random.apply_run_seed(cfg.runner_options.seed)` first; nothing else on that path will.
 - **Seeds are non-negative.** A negative seed is rejected when the config loads.
 
-## Checkpoints need a matching rsl-rl-lib
+## Checkpoints and rsl-rl-lib versions
 
-The layout of a `.pt` file belongs to rsl-rl-lib, not to Eden: rsl-rl-lib 3.x saves one `model_state_dict`, while
-4.x to 6.x split it into `actor_state_dict` and `critic_state_dict`. Eden's dependency (`rsl-rl-lib>=3.0`) admits both,
-so a checkpoint may not replay under the rsl-rl-lib you have installed.
+The layout of a `.pt` file belongs to rsl-rl-lib, not to Eden: rsl-rl-lib 3.x saved one `model_state_dict`, while
+rsl-rl-lib >= 4 splits it into `actor_state_dict` and `critic_state_dict`. Eden requires `rsl-rl-lib >= 6.1` and
+migrates legacy 3.x MLP checkpoints on load:
 
-Eden handles the two directions differently:
-
-- **A 3.x checkpoint under 4.x to 6.x** is converted: the file is rewritten into a `<name>.<std_type>.converted.pt`
-  sibling and loaded from there (your file is never modified). This also covers a `DistillationRunner`. The conversion
-  needs the destination's `std_type`, read from the runner's `actor` (else `teacher`, else `student`) options; a
-  runner config that states none raises instead of guessing.
-- **A 4.x to 6.x checkpoint under 3.x** cannot load. The error names both versions and the keys the file holds, instead
-  of rsl_rl's bare `KeyError: 'model_state_dict'`.
+- **A legacy 3.x MLP checkpoint** is converted automatically: the file is rewritten into a
+  `<name>.<std_type>.converted.pt` sibling and loaded from there (your file is never modified). This also covers
+  bootstrapping a `DistillationRunner` teacher from a 3.x RL checkpoint. The conversion needs the destination's
+  `std_type`, read from the runner's `actor` (else `teacher`, else `student`) options; a runner config that states none
+  raises instead of guessing.
+- **Unrecognized or incompatible checkpoint layouts** (such as 3.x recurrent or 3.x distillation checkpoints) fail fast
+  before anything is converted or loaded, naming both versions and the keys the file holds.
 
 Before loading, Eden reads the checkpoint's sibling `run.json` (`rl_library`) and warns when the version that trained
 it differs from the installed one. A checkpoint copied out of its run directory loses that record, so move `run.json`
@@ -418,28 +417,17 @@ Optional hooks Eden reads off these classes:
 - `distributed_unsupported` on the algorithm class, a message: under `torchrun`, `eden train` exits with it before the
   build (`RmaPPO`). An algorithm that does train under DDP extends rsl_rl's parameter broadcast and gradient reduction
   to its own modules (`AmpPPO` syncs its discriminator).
-- `adapt_runner_dict(runner_dict, major)` on the algorithm options runs on the runner dict after Eden translates it
-  for the installed rsl-rl-lib major version. Eden's translation knows only rsl_rl's own models, so an algorithm whose
-  construction differs adapts its own entries here.
+- `adapt_runner_dict(runner_dict, major)` on the algorithm options runs on the prepared runner dict when defined.
 
-!!! note "Across rsl-rl-lib versions"
-    rsl-rl-lib 4 to 6 build every algorithm through `construct_algorithm`; 3 builds the model from
-    `policy.class_name` and calls `AlgClass(model, storage, device=..., **alg_cfg)`. HIM covers 3 with two factories
-    its `adapt_runner_dict` routes to (`HIMActorCritic.from_rsl_rl_v3`, `HIMPPO.from_rsl_rl_v3`). AMP-PPO and RMA need
-    rsl-rl-lib 5.5.1 or newer. To check another major version without changing your environment:
-    `uv run --with rsl-rl-lib==3.3.0 pytest tests/learning/wrappers/rsl_rl/him/test_ppo.py`.
-
-    rsl-rl-lib 6.0 changed what the runner expects back from an algorithm. `update()` returns
-    `(loss_dict, stats_dict)`, where `stats_dict` carries the learning rate and the policy std that older runners read
-    off the algorithm, and `process_env_step()` returns the per-env values the logger sums over each episode
-    (`{"Training/mean_reward": rewards}`). `eden.envs.wrappers.rsl_rl_compat` builds both shapes for the
-    installed release. A PPO subclass writes its extra losses into `loss_dict_of(super().update())`, returns that
-    result, and returns what `super().process_env_step()` returned. An algorithm written from scratch returns
-    `update_result(loss_dict, ppo_stats(lr, std))` and `env_step_result(rewards)`. A runner that drives rsl_rl's
-    `Logger` itself calls `log_env_step` and `log_iteration`. rsl-rl-lib 6.0 also renamed its TensorBoard tags
-    (`Train/mean_reward` is now `Training/mean_reward`, `Perf/*` is `Performance/*`, `Policy/mean_std` is
-    `Model/mean_policy_std`, and `Loss/learning_rate` is `Optimizer/learning_rate`), so curves from runs on either
-    side of 6.0 sit under different names.
+!!! note "rsl-rl-lib >= 6.1 algorithm contract"
+    Eden targets `rsl-rl-lib >= 6.1`: `OnPolicyRunner` builds algorithms through `construct_algorithm`, `update()`
+    returns `(loss_dict, stats_dict)` (where `stats_dict` carries `"Optimizer/learning_rate"` and
+    `"Model/mean_policy_std"` — see `eden.envs.wrappers.rsl_rl_compat.ppo_stats`), and `process_env_step()` returns the
+    per-env values the logger sums over each episode (`{"Training/mean_reward": rewards}` —
+    `eden.envs.wrappers.rsl_rl_compat.MEAN_REWARD_KEY`). A PPO subclass unpacks `loss_dict, stats_dict = super().update()`,
+    adds its extra losses to `loss_dict`, and returns what `super().process_env_step()` returned. Note that rsl-rl-lib
+    6.x uses `Training/mean_reward`, `Performance/*`, `Model/mean_policy_std`, and `Optimizer/learning_rate` as its
+    TensorBoard tags (renamed from 5.x's `Train/*`, `Perf/*`, `Policy/mean_std`, `Loss/learning_rate`).
 
 ### Custom runners: `runner_options.class_name`
 
@@ -516,5 +504,5 @@ Two behaviors have cost real debugging time in ports because they look like bugs
 - [Task Configuration](task-config.md): where `runner_options` sits in a task config
 - [Using Eden with Another RL Library](rl-libraries.md): gymnasium, stable-baselines3, skrl, CleanRL
 - [Multi-GPU Training](ddp.md): `torchrun` and SLURM
-- [Exporting a Policy](policy-export.md): ONNX / TorchScript for your own runtime
+- [Exporting a Policy](policy-export.md): ONNX for your own runtime
 - [Deployment](deployment.md): running a checkpoint on a robot, and MuJoCo sim-to-sim

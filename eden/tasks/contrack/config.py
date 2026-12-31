@@ -70,7 +70,7 @@ from eden.tasks.contrack.dataset import (
     hand_joint_names,
 )
 from eden.learning.wrappers.rsl_rl_contrack import RslRlContrackRunnerOptions
-from eden.options import ObservationGroupOptions, RewardGroupOptions
+from eden.options import CudaGraphOptions, ObservationGroupOptions, RewardGroupOptions
 from eden.options.entities import EntityOptions
 from eden.options.materials import RigidMaterialOptions
 from eden.options.managers.motions import MotionManagerOptions
@@ -534,6 +534,7 @@ class ContrackConfig(EdenMimicConfig):
         # 450 iterations, 8000 envs, off -> on: mean reward 865 -> 1297, episode length 46 -> 67.
         enable_torsional_friction=True,
         batch_dofs_info=False,
+        cuda_graph_options=CudaGraphOptions(require_cuda=False),
     )
 
     termination_options: TerminationManagerOptions = TerminationManagerOptions(

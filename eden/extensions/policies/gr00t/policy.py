@@ -46,6 +46,7 @@ Currently supported setups
 """
 
 from __future__ import annotations
+from collections.abc import Mapping
 from typing import Any, ClassVar
 
 import numpy as np
@@ -53,19 +54,18 @@ import numpy as np
 from eden.extensions.policies.base import POLICY_REGISTRY, PolicyBase
 from eden.extensions.policies.client import PolicySetupBase, SetupClientMixin
 from eden.extensions.policies.gr00t.setups import SETUP_REGISTRY, to_sim_wrapper_request, wire_format_hint
-from eden.options.extensions.policies import RemotePolicyOptions
-from eden.utils.common import ConfigurableMixin
+from eden.options.extensions.policies import RemotePolicyOptions, ShortChunk
 from eden.utils.policy_client.errors import ServerError
 
 
 @POLICY_REGISTRY.register()
-class Gr00tPolicy(SetupClientMixin, PolicyBase, ConfigurableMixin[RemotePolicyOptions]):
+class Gr00tPolicy(SetupClientMixin[RemotePolicyOptions], PolicyBase[RemotePolicyOptions]):
     """NVIDIA Isaac-GR00T remote-inference client.
 
     All class attributes are configurable via :meth:`Gr00tPolicy.configure`.
     """
 
-    SETUP_REGISTRY: ClassVar[dict[str, type[PolicySetupBase]]] = SETUP_REGISTRY
+    SETUP_REGISTRY: ClassVar[Mapping[str, type[PolicySetupBase]]] = SETUP_REGISTRY
     #: Fields only some setups read: the union of every setup's ``SetupBase.policy_fields``. A
     #: non-default value under a setup that ignores it raises instead of being silently dropped.
     _SETUP_SPECIFIC_FIELDS: ClassVar[tuple[str, ...]] = tuple(
@@ -84,7 +84,7 @@ class Gr00tPolicy(SetupClientMixin, PolicyBase, ConfigurableMixin[RemotePolicyOp
     # Isaac-GR00T's PolicyServer registers a "reset" endpoint (gr00t/policy/server_client.py).
     reset_endpoint: str | None = "reset"
     # GR00T setups execute min(exec_horizon, T) rows and never reject a short chunk.
-    short_chunk: str = "accept"
+    short_chunk: ShortChunk = "accept"
 
     # ------------------------------------------------------------------
     # Setup selection and wire format

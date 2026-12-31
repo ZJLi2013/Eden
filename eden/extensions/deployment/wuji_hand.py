@@ -965,7 +965,7 @@ class WujiHandDeployment(DeploymentBase):
     """
 
     # Gains are programmed once at connect (see the class docstring), never per command.
-    sends_command_gains: ClassVar[bool] = False
+    sends_command_gains: bool = False
     # A command grades this tick's hand (and whatever sync_scene writes): see "Loop order".
     sync_before_commands: ClassVar[bool] = True
     # The scene is never stepped here, and action warm-ups and clip clocks read the episode clock.

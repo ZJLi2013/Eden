@@ -8,12 +8,13 @@ import quadrants as qd
 import torch
 
 from eden.engine.solvers.nedo.checkpoint import RIGID_WEIGHTS, NedoCheckpoint, fetch_nedo_weights, load_nedo_checkpoint
-from eden.engine.solvers.nedo.network import NedoNetwork, NetworkTopology, _array
+from eden.engine.solvers.nedo.network import NedoNetwork, NetworkTopology
+from eden.engine.solvers.nedo.network.quadrants import _array
 
 # PR_PARITY: the deformable parity tensors of newton-neural PR 8, recorded from the training code. RECORDINGS: the
 # recordings of PR 8's solver (task S1.0), per scene the model's NeDO graph and, per iteration of each detail step, the
 # network's inputs and outputs.
-from tests.engine.solvers.nedo.recorded_scenes import PR8_ROOT, PR_PARITY, RECORDINGS, weights_path
+from tests.engine.solvers.nedo.recorded_scenes import PR8_ROOT, PR_PARITY, PR_WEIGHTS, RECORDINGS, weights_path
 
 RECORDED_SCENES = ("cloth_hang", "cloth_sphere", "tet_drop", "two_layer")
 #: The rigid parity tensors of newton-neural PR 8, recorded from the training code: two worlds, an articulation and a
@@ -54,7 +55,7 @@ def parity_topology(parity: dict) -> NetworkTopology:
     return NetworkTopology(parity["graph_edges"][0].numpy(), parity["row_ptr"].numpy(), parity["node_ids"].numpy())
 
 
-def parity_inputs(parity: dict, iteration: dict) -> tuple[torch.Tensor, torch.Tensor]:
+def parity_inputs(parity: dict, iteration: dict, *, include_history=False) -> tuple[torch.Tensor, torch.Tensor]:
     """``(features (N, 9), log_scale (G, 1))`` of one recorded iteration, computed as the PR's optimizer kernels
     compute them (``_src/nedo/optimizer_kernels.py:96-112``, ``293-353``); the test of the PR does the same.
     """
@@ -79,6 +80,11 @@ def parity_inputs(parity: dict, iteration: dict) -> tuple[torch.Tensor, torch.Te
     last_update = iteration["last_update"] * free[:, None]
     scale = log_scale.exp()[group]
     features = torch.cat((local(gradient / rms), local(last_gradient / rms), local(last_update) / scale), 1)
+    if include_history:
+        older = iteration["older"] * free[:, None]
+        for pair in older.split(6, dim=1):
+            features = torch.cat((features, local(pair[:, :3] / rms), local(pair[:, 3:]) / scale), dim=1)
+        features = torch.cat((features, rms.log10()), dim=1)
     return 10.0 * torch.tanh(features / 10.0), log_scale.contiguous()
 
 
@@ -184,16 +190,17 @@ def batch_inputs(features: torch.Tensor, log_scale: torch.Tensor, envs: int, see
 # ----------------------------------------------------------------------------------------------------------------
 
 
-def test_matches_the_training_recording(checkpoint, parity):
+def test_matches_the_training_recording(parity):
     """S1.7 acceptance: the update and the new log scale of every recorded iteration within 1e-4, as the PR's
     ``test_deformable_network_parity`` checks its own network.
     """
     topology = parity_topology(parity)
+    checkpoint = load_nedo_checkpoint(PR_WEIGHTS)
     assert np.array_equal(topology.row_ptr, parity["row_ptr"].numpy())
     network = NedoNetwork(checkpoint, topology, 1)
     group, pinned = parity["node_ids"], parity["pinned"]
     for iteration in parity["iterations"]:
-        features, log_scale = parity_inputs(parity, iteration)
+        features, log_scale = parity_inputs(parity, iteration, include_history=checkpoint.settings["input_size"] == 22)
         direction, new_log_scale = run_quadrants(network, features[:, None], log_scale[:, None])
         direction, new_log_scale = direction[:, 0], new_log_scale[:, 0]
         step = torch.exp(new_log_scale[group, 0])[:, None] * direction
@@ -207,7 +214,7 @@ def test_matches_the_network_in_float64(checkpoint, parity):
     topology = parity_topology(parity)
     network = NedoNetwork(checkpoint, topology, 1)
     for iteration in parity["iterations"]:
-        features, log_scale = parity_inputs(parity, iteration)
+        features, log_scale = parity_inputs(parity, iteration, include_history=checkpoint.settings["input_size"] == 22)
         direction, new_log_scale = run_quadrants(network, features[:, None], log_scale[:, None])
         expected = torch_forward(checkpoint, topology, features, log_scale)
         assert output_error(direction[:, 0], new_log_scale[:, 0], *expected, log_scale) < 1.0e-5
@@ -412,3 +419,44 @@ def test_topology_from_pairs_is_the_graph_of_the_pr():
     assert np.array_equal(topology.inv_degree, np.float32([1 / 3, 1 / 3, 1 / 3, 1.0]))
     with pytest.raises(ValueError, match=r"a pair names node -1 or 2, outside 0..3"):
         NetworkTopology.from_pairs(np.array([[-1, 0], [1, 2]]), 4, np.zeros(4, dtype=np.int64))
+
+
+def test_network_stays_float32_under_genesis_double_precision(checkpoint):
+    """Under ``gs.init(precision='64')``, ``NedoNetwork`` must keep float32 literals and match ``precision='32'``
+    outputs bit for bit.
+    """
+    import genesis as gs
+
+    import eden as en
+
+    topology = NetworkTopology.from_pairs(np.array([[0, 1], [1, 2]]), 3, np.zeros(3, dtype=np.int64))
+    gen = torch.Generator().manual_seed(3)
+    features = 5.0 * torch.tanh(torch.randn((3, 2, 9), generator=gen))
+    log_scale = (np.log(1.0e-4) + torch.randn((1, 2, 1), generator=gen)).float()
+
+    gs.destroy()
+    gs.init(backend=gs.cpu, precision="32", seed=0, debug=True, logging_level="warning", theme="raw")
+    try:
+        dir32, scale32 = run_quadrants(NedoNetwork(checkpoint, topology, 2), features, log_scale)
+        gs.destroy()
+        gs.init(backend=gs.cpu, precision="64", seed=0, debug=True, logging_level="warning", theme="raw")
+        dir64, scale64 = run_quadrants(NedoNetwork(checkpoint, topology, 2), features, log_scale)
+    finally:
+        gs.destroy()
+        en.init(debug=True)
+    assert torch.equal(dir32, dir64)
+    assert torch.equal(scale32, scale64)
+
+
+def test_single_rigid_body_matches_float64(rigid_checkpoint):
+    from eden.engine.solvers.nedo.network.single_body import SingleBodyNetwork
+
+    topology = NetworkTopology.from_pairs(np.empty((0, 2), dtype=int), 1, np.zeros(1, dtype=int))
+    network = SingleBodyNetwork(rigid_checkpoint, "cpu")
+    for seed in range(5):
+        features, scale = rigid_inputs(topology, 1, seed)
+        direction = torch.empty(1, 1, 6)
+        new_scale = torch.empty_like(scale)
+        network.forward(features, scale, direction, new_scale)
+        expected = torch_forward(rigid_checkpoint, topology, features[:, 0], scale[:, 0])
+        assert output_error(direction[:, 0], new_scale[:, 0], *expected, scale[:, 0]) < 1.0e-5

@@ -440,9 +440,9 @@ class CompositeDeployment(DeploymentBase):
         """The parts of ``rig`` with joints -- the ones deployed -- by name, parent first (:func:`_parent_first`)."""
         options = rig.entity_options()
         return {
-            name: options[name]
+            name: part
             for name in _parent_first(rig)
-            if isinstance(options[name], RobotOptions) and options[name].dofs_name
+            if isinstance(part := options[name], RobotOptions) and part.dofs_name
         }
 
     @classmethod

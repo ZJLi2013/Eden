@@ -20,6 +20,15 @@ from eden.engine.solvers.nedo import morphs
 from eden.engine.solvers.nedo.collision.self_contact import SelfContact, SelfContactTopology, _array, vec3
 from eden.engine.solvers.nedo.collision.truncation import Truncation, max_displacement
 from eden.engine.solvers.nedo.model import build_model
+from tests.engine.solvers.nedo.reference_contact import (
+    p4_prepare_pass,
+    pair_lists,
+    reset_reference,
+    truncate,
+    truncate_incremental,
+    truncate_p4_pass,
+    truncation_fractions,
+)
 
 PROGRESS = Path(os.environ.get("NEDO_PROGRESS", "<NEDO_PROGRESS unset>"))
 RECORDINGS = Path(os.environ.get("NEDO_RUN_RECORDINGS", PROGRESS / "recordings"))
@@ -73,14 +82,14 @@ def test_approaching_vertex_stops_at_the_plane_near_the_static_triangle():
     model, contact, truncation = _scene(h)
     x = model.particle_q
     contact.detect(_positions(x))
-    assert {tuple(p) for p in contact.pair_lists(0)["vt_pairs"].tolist()} == {(3, 0), (4, 0), (5, 0)}
-    truncation.reset_reference(_positions(x))
+    assert {tuple(p) for p in pair_lists(contact, 0)["vt_pairs"].tolist()} == {(3, 0), (4, 0), (5, 0)}
+    reset_reference(truncation, _positions(x))
     displacement = np.zeros_like(x)
     displacement[3:, 2] = -delta
     _set(truncation.state.displacement, displacement)
     out = _positions(x)
-    truncation.truncate(out)
-    ts = truncation.ts()[:, 0]
+    truncate(truncation, out)
+    ts = truncation_fractions(truncation)[:, 0]
     s0 = h - 0.05 * h - 1.0e-6
     expected = GAMMA * s0 / delta
     # float32 rounding tilts the normal by about 1e-6, which the 20 cm triangle turns into 2e-7 m of gap
@@ -96,13 +105,13 @@ def test_moving_apart_or_short_of_the_plane_keeps_the_whole_displacement():
     x = model.particle_q
     contact.detect(_positions(x))
     for dz in (0.002, -0.001):  # up, and down by less than the 2.85 mm to the plane
-        truncation.reset_reference(_positions(x))
+        reset_reference(truncation, _positions(x))
         displacement = np.zeros_like(x)
         displacement[3:, 2] = dz
         _set(truncation.state.displacement, displacement)
         out = _positions(x)
-        truncation.truncate(out)
-        assert np.all(truncation.ts() == 1.0)
+        truncate(truncation, out)
+        assert np.all(truncation_fractions(truncation) == 1.0)
         np.testing.assert_array_equal(out.to_numpy()[:, 0], x + displacement)
 
 
@@ -111,13 +120,13 @@ def test_a_pair_without_a_strict_separator_is_skipped():
     model, contact, truncation = _scene(0.0)
     x = model.particle_q
     contact.detect(_positions(x))
-    assert len(contact.pair_lists(0)["vt_pairs"]) == 3
-    truncation.reset_reference(_positions(x))
+    assert len(pair_lists(contact, 0)["vt_pairs"]) == 3
+    reset_reference(truncation, _positions(x))
     displacement = np.zeros_like(x)
     displacement[3:, 2] = -0.001
     _set(truncation.state.displacement, displacement)
-    truncation.truncate(_positions(x))
-    assert np.all(truncation.ts() == 1.0)
+    truncate(truncation, _positions(x))
+    assert np.all(truncation_fractions(truncation) == 1.0)
 
 
 def test_displacement_length_is_capped_with_self_contact_and_free_without():
@@ -127,24 +136,24 @@ def test_displacement_length_is_capped_with_self_contact_and_free_without():
     displacement = np.zeros_like(x)
     displacement[1] = [0.03, -0.04, 0.0]  # a corner of the big triangle, 5 cm, moving away from every pair
     cap = max_displacement(0.005, 0.005, GAMMA, True)
-    truncation.reset_reference(_positions(x))
+    reset_reference(truncation, _positions(x))
     _set(truncation.state.displacement, displacement)
     out = _positions(x)
-    truncation.truncate(out)
+    truncate(truncation, out)
     np.testing.assert_allclose(truncation.state.displacement.to_numpy()[1, 0], [0.6 * cap, -0.8 * cap, 0.0], rtol=1e-6)
     free = Truncation(model.particle_count, 1, None, GAMMA)
-    free.reset_reference(_positions(x))
+    reset_reference(free, _positions(x))
     _set(free.state.displacement, displacement)
     out = _positions(x)
-    free.truncate(out)
-    assert np.all(free.ts() == 1.0)
+    truncate(free, out)
+    assert np.all(truncation_fractions(free) == 1.0)
     np.testing.assert_array_equal(out.to_numpy()[:, 0], x + displacement)
 
 
 def test_reset_reference_takes_the_positions_and_clears_the_displacement():
     model, _, truncation = _scene(0.003)
     _set(truncation.state.displacement, np.ones_like(model.particle_q))
-    truncation.reset_reference(_positions(model.particle_q))
+    reset_reference(truncation, _positions(model.particle_q))
     np.testing.assert_array_equal(truncation.state.ref_pos.to_numpy()[:, 0], model.particle_q)
     assert np.all(truncation.state.displacement.to_numpy() == 0.0)
 
@@ -158,6 +167,123 @@ def test_mismatched_self_contact_raises():
     _, contact, _ = _scene(0.003)
     with pytest.raises(ValueError, match="self-contact is of 6 particles in 1 environments; the truncation of 6 in 2"):
         Truncation(6, 2, contact, GAMMA)
+
+
+def test_incremental_truncation_lets_comoving_layers_advance_past_stale_reference():
+    """Issue #1432 regression: two cloth triangles 1 mm apart moving together +1.5 mm/iter in +z. Stale-reference
+    ``truncate()`` builds separating planes at the frozen ``ref_pos`` and traps the trailing triangle below 1 mm even
+    after the leading triangle moves to 4 mm; ``truncate_incremental()`` builds planes at the current iterate so both
+    layers advance together while still blocking any approaching intersection.
+    """
+    h, step_dz = 0.001, 0.0015
+    model, contact, truncation = _scene(h)
+    x = model.particle_q
+    contact.detect(_positions(x))
+
+    # Stale-reference truncate() traps the trailing triangle behind small's initial z = 1 mm
+    reset_reference(truncation, _positions(x))
+    pos_stale = _positions(x)
+    disp = np.zeros_like(x)
+    for _ in range(2):
+        disp[:, 2] += step_dz
+        _set(truncation.state.displacement, disp)
+        truncate(truncation, pos_stale)
+        disp = truncation.state.displacement.to_numpy()[:, 0]
+    assert pos_stale.to_numpy()[:3, 0, 2].max() < h
+
+    # Incremental truncate_incremental() clips iter 0 against small's initial z = h, then on iter 1 sees small has
+    # moved to h + step_dz and lets big take the full step_dz well past h (while staying strictly separated)
+    reset_reference(truncation, _positions(x))
+    pos_inc = _positions(x)
+    delta = np.zeros_like(x)
+    delta[:, 2] = step_dz
+    delta_arr = _positions(delta)
+    for _ in range(2):
+        origin = _positions(pos_inc.to_numpy()[:, 0])
+        truncate_incremental(truncation, pos_inc, origin, delta_arr)
+    after_comove = pos_inc.to_numpy()[:, 0]
+    expected_big = GAMMA * (0.95 * h - 1.0e-6) + step_dz
+    np.testing.assert_allclose(after_comove[:3, 2], expected_big, rtol=1e-3)
+    np.testing.assert_allclose(after_comove[3:, 2], h + 2.0 * step_dz, rtol=1e-5)
+    assert after_comove[:3, 2].min() > 2.0 * h
+
+    # An approaching move on the next iteration is still strictly blocked before crossing the leading triangle
+    approach = np.zeros_like(x)
+    approach[:3, 2] = 0.002
+    origin = _positions(after_comove)
+    truncate_incremental(truncation, pos_inc, origin, _positions(approach))
+    after_approach = pos_inc.to_numpy()[:, 0]
+    assert after_approach[:3, 2].max() < after_approach[3:, 2].min()
+    assert after_approach[:3, 2].max() > expected_big
+
+
+def test_incremental_truncation_ray_clamps_to_conservative_ball():
+    """When ``origin != ref_pos`` and ``origin + delta`` leaves ``B(ref_pos, max_displacement)``, incremental DAT
+    clamps along the ray from ``origin`` so the iterate stays inside the detection ball and on the valid side of
+    every separating plane.
+    """
+    model, contact, truncation = _scene(0.003)
+    x = model.particle_q
+    cap = truncation.max_displacement
+    contact.detect(_positions(x))
+    reset_reference(truncation, _positions(x))
+
+    # Move corner 1 (far from the small triangle) off ref_pos, then apply a ray exiting the ball
+    origin_np = x.copy()
+    origin_np[1] += np.array([0.0, 0.0, 0.003], np.float32)
+    delta_np = np.zeros_like(x)
+    delta_np[1] = np.array([0.004, 0.0, 0.002], np.float32)
+    out = _positions(origin_np)
+    truncate_incremental(truncation, out, _positions(origin_np), _positions(delta_np))
+
+    pos_after = out.to_numpy()[1, 0]
+    disp_after = truncation.state.displacement.to_numpy()[1, 0]
+    np.testing.assert_allclose(disp_after, pos_after - x[1], atol=1e-7)
+    np.testing.assert_allclose(np.linalg.norm(disp_after), cap, rtol=1e-5)
+    # Applied step is a positive fraction of delta (ray clamp, not radial projection from ref_pos)
+    step = pos_after - origin_np[1]
+    ratio = step / np.where(delta_np[1] != 0.0, delta_np[1], 1.0)
+    assert 0.0 < ratio[0] < 1.0
+    np.testing.assert_allclose(ratio[0], ratio[2], rtol=1e-5)
+
+
+def test_p4_refresh_pass_is_masked_per_environment():
+    """In a 2-env batch where env 0 exceeds ``max_displacement`` and env 1 does not, pass 0 flags only env 0, and
+    masked refresh advances env 0 past the single-pass cap while leaving env 1 bit-for-bit untouched.
+    """
+    model, contact, truncation = _scene(0.003, n_envs=2)
+    x = model.particle_q
+    cap = truncation.max_displacement
+    pos = _positions(x, x)
+    contact.detect(pos)
+    reset_reference(truncation, pos)
+
+    d0 = np.zeros_like(x)
+    d0[:, 0] = 0.010  # > 2 * cap, needs refresh
+    d1 = np.zeros_like(x)
+    d1[:, 0] = 0.001  # < cap, done in pass 0
+    _set(truncation.state.displacement, d0, d1)
+    _set(truncation.state.target, x + d0, x + d1)
+    # Seed stale 1s in refresh_b to verify pass 0 clears it before flagging active envs
+    truncation.state.refresh_b.fill(1)
+
+    truncate_p4_pass(truncation, pos, truncation.state.refresh_b)
+    np.testing.assert_array_equal(truncation.state.refresh_b.to_numpy(), [1, 0])
+    env1_after_pass0 = pos.to_numpy()[:, 1].copy()
+    np.testing.assert_allclose(pos.to_numpy()[:, 0, 0] - x[:, 0], cap, rtol=1e-5)
+    np.testing.assert_allclose(env1_after_pass0[:, 0] - x[:, 0], 0.001, rtol=1e-5)
+
+    # Masked refresh pass 1: only env 0 runs
+    contact.detect(pos, active_envs=truncation.state.refresh_b)
+    p4_prepare_pass(truncation, pos, truncation.state.refresh_b, truncation.state.refresh_a)
+    truncate_p4_pass(truncation, pos, truncation.state.refresh_a, active_envs=truncation.state.refresh_b)
+    np.testing.assert_array_equal(truncation.state.refresh_a.to_numpy(), [1, 0])
+    np.testing.assert_allclose(pos.to_numpy()[:, 0, 0] - x[:, 0], 2.0 * cap, rtol=1e-5)
+    np.testing.assert_array_equal(pos.to_numpy()[:, 1], env1_after_pass0)
+
+    free = Truncation(model.particle_count, 2, None, GAMMA)
+    with pytest.raises(ValueError, match="requires self_contact"):
+        truncate_p4_pass(free, pos, free.state.refresh_b)
 
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -193,8 +319,8 @@ def test_truncation_equals_the_recorded_one(scene, step, iterations):
         _set(truncation.state.ref_pos, run[key + "pos_prev_collision_detection"].numpy())
         _set(truncation.state.displacement, run[key + "displacements_in"].numpy())
         out = _positions(run[key + "particle_q"].numpy() * 0.0)
-        truncation.truncate(out)
-        ts = truncation.ts()[:, 0]
+        truncate(truncation, out)
+        ts = truncation_fractions(truncation)[:, 0]
         recorded = run[key + "truncation_ts"].numpy()
         np.testing.assert_array_equal(ts < 1.0, recorded < 1.0, err_msg=key)
         # ts in [0, 1]: its float bits order like the floats, so their difference counts ulps
@@ -223,8 +349,8 @@ def test_repeatable_and_independent_of_the_batch(scene, step, iterations):
         _set(truncation.state.ref_pos, *[e[1] for e in env_list])
         _set(truncation.state.displacement, *[e[2] for e in env_list])
         out = _positions(*[e[1] for e in env_list])
-        truncation.truncate(out)
-        return truncation.ts(), out.to_numpy()
+        truncate(truncation, out)
+        return truncation_fractions(truncation), out.to_numpy()
 
     ts, pos = evaluate(envs)
     assert (ts[:, 1] < 1.0).sum() > 0, "the test needs a clipped row"

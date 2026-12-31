@@ -1,15 +1,14 @@
 """Algorithm options for :class:`~eden.learning.wrappers.rsl_rl.muon_ppo.ppo.MuonPPO`.
 
-Declarative only — importing this module pulls in neither rsl_rl's algorithm API nor ``torch.optim.Muon``, so a task
-config that uses it still imports under any rsl_rl Eden supports. The algorithm its ``class_name`` names needs
-rsl-rl-lib >= 5 and torch >= 2.10, and says so when imported without them.
+Declarative only — importing this module pulls in neither rsl_rl's algorithm API nor ``torch.optim.Muon``.
+The algorithm its ``class_name`` names needs ``torch >= 2.10``.
 """
 
 from __future__ import annotations
 
 from eden.options.learning.rsl_rl.rl import RslRlPpoAlgorithmOptions
 
-# A literal (not imported from the algorithm module) so this module stays importable without rsl-rl-lib >= 5;
+# A literal (not imported from the algorithm module) so config imports stay lightweight;
 # ``tests/learning/wrappers/rsl_rl/muon_ppo/test_ppo.py`` pins it against the implementation.
 _MUON_PPO_CLASS_NAME = "eden.learning.wrappers.rsl_rl.muon_ppo.ppo:MuonPPO"
 

@@ -544,25 +544,40 @@ class _JointPDControllerBase(ActionTerm):
             )
             self._delta_reference[:] = self.entity.get_dofs_pos(dofs_idx_local=delta_idx)
         if self._accumulated_target is None:
-            self._processed_action = self._compute_pos_target(self._raw_action)
+            target = self._compute_pos_target(self._raw_action)
         else:
             # ReferenceSource.ACCUMULATE: integrate raw * scale (build rejects a non-zero offset,
             # and no reference applies) onto the running target and clamp it to the soft joint
             # limits, in place to keep the hot path allocation-free. The joint-position offset is
             # added to the result, never integrated.
             self._accumulated_target.add_(self._raw_action * self._scale).clamp_(self._target_lower, self._target_upper)
-            self._processed_action = self._accumulated_target
+            target = self._accumulated_target
             if self._mimic_cols is not None:
-                self._processed_action = self._expand_mimic(self._processed_action)
+                target = self._expand_mimic(target)
             if self._dofs_pos_offset is not None:
-                self._processed_action = self._processed_action + self._dofs_pos_offset
+                target = target + self._dofs_pos_offset
 
         # Apply the control-step modifiers (e.g., envelope clip, backlash). A delay is not one of
         # them: it acts per physics step, in `_applied_command`.
         # The target is already absolute (delta + dofs_pos), so state-dependent
         # modifiers (e.g. EnvelopeClip) receive correct absolute joint positions.
-        if self._modifier is not None:
-            self._processed_action = self._modifier.modify_processed_action(self._processed_action)
+        target = self._modify_target(target)
+        # Write in place so CUDA graphs watching `_processed_action` keep a fixed buffer address.
+        self._processed_action.copy_(target)
+
+    def _modify_target(self, target: torch.Tensor) -> torch.Tensor:
+        """Check every modifier result before a buffer write can broadcast it across joints or envs."""
+        if self._modifier is None:
+            return target
+        modified = self._modifier.modify_processed_action(target)
+        expected = (self.num_envs, self._n_dofs)
+        if modified.shape != expected:
+            raise ValueError(
+                f"{term_subject(self)}: {type(self._modifier).__name__}.modify_processed_action returned "
+                f"shape {tuple(modified.shape)}, expected {expected}. Return one target per environment "
+                "and controlled DOF."
+            )
+        return modified
 
     def _applied_command(self) -> torch.Tensor:
         """``processed_action`` as the actuator acts on it during this physics step.
@@ -603,6 +618,13 @@ class ImplicitPDController(_JointPDControllerBase):
     (kd * substep_dt) is added to the mass matrix for numerical stability. This matches
     the behavior of MuJoCo, making it suitable for sim2sim transfer.
     """
+
+    @property
+    def needs_substep_apply(self) -> bool:
+        return type(self).apply_actions is not ImplicitPDController.apply_actions or (
+            self._modifier is not None
+            and type(self._modifier).modify_applied_target is not ActionModifier.modify_applied_target
+        )
 
     def apply_actions(self) -> None:
         target = self._applied_command()
@@ -776,8 +798,7 @@ class VelocityFeedforwardPDController(_JointPDControllerBase):
 
         # Apply the control-step modifiers to the position half (e.g., envelope clip); a delay acts
         # on the whole command per physics step, in `apply_actions`.
-        if self._modifier is not None:
-            joint_pos = self._modifier.modify_processed_action(joint_pos)
+        joint_pos = self._modify_target(joint_pos)
 
         self._processed_action[:, :n_dofs] = joint_pos
         self._processed_action[:, n_dofs:] = joint_vel
@@ -816,6 +837,13 @@ class ImplicitVelocityController(_JointPDControllerBase):
                 f"the action is interpreted as a target velocity."
             )
         super().build()
+
+    @property
+    def needs_substep_apply(self) -> bool:
+        return type(self).apply_actions is not ImplicitVelocityController.apply_actions or (
+            self._modifier is not None
+            and type(self._modifier).modify_applied_target is not ActionModifier.modify_applied_target
+        )
 
     def apply_actions(self) -> None:
         target = self._applied_command()
@@ -964,6 +992,10 @@ class NullJointAction(ActionTerm):
 
     def compute(self, actions: torch.Tensor) -> None:
         pass
+
+    @property
+    def needs_substep_apply(self) -> bool:
+        return type(self).apply_actions is not NullJointAction.apply_actions
 
     def apply_actions(self) -> None:
         # The term's DOFs may be a subset of the entity's, or ordered differently: pass its own index.

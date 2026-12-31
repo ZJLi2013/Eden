@@ -110,7 +110,9 @@ HANDS = {
 
 def contacts(env: EnvBase, entity_name: str) -> set[tuple[int, int]]:
     """Geom pairs in contact with ``entity_name`` in its current pose, without stepping."""
-    return {tuple(sorted(map(int, pair))) for pair in env.entities[entity_name].detect_collision()}
+    coll = env.entities[entity_name].detect_collision(envs_idx=[0])[0]
+    valid = (coll[:, 0] >= 0) & (coll[:, 1] >= 0)
+    return {tuple(sorted(map(int, pair))) for pair in coll[valid].tolist()}
 
 
 def owner(env: EnvBase, geom: int) -> str:

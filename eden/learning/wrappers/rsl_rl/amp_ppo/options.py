@@ -1,15 +1,14 @@
 """Algorithm options for :class:`~eden.learning.wrappers.rsl_rl.amp_ppo.ppo.AmpPPO`.
 
-Declarative only — importing this module pulls in neither rsl_rl's algorithm API nor the discriminator, so a task
-config that uses it still imports under any rsl_rl Eden supports. The algorithm its ``class_name`` names needs
-rsl-rl-lib >= 5.5.1 and says so when imported without it.
+Declarative only — importing this module pulls in neither rsl_rl's algorithm API nor the discriminator, keeping config
+imports lightweight.
 """
 
 from __future__ import annotations
 
 from eden.options.learning.rsl_rl.rl import RslRlPpoAlgorithmOptions
 
-# A literal (not imported from the algorithm module) so this module stays importable without rsl-rl-lib >= 5.5.1;
+# A literal (not imported from the algorithm module) so config imports stay lightweight;
 # ``tests/learning/wrappers/rsl_rl/amp_ppo/test_ppo.py`` pins it against the implementation.
 _AMP_PPO_CLASS_NAME = "eden.learning.wrappers.rsl_rl.amp_ppo.ppo:AmpPPO"
 

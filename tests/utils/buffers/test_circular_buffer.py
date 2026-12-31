@@ -19,6 +19,17 @@ def test_append_returns_history_oldest_first():
     assert buffer.buffer.squeeze(-1).tolist() == [[1.0, 2.0, 3.0], [10.0, 20.0, 30.0]]
 
 
+@pytest.mark.parametrize(("batch_size", "max_len"), [(1, 3), (3, 1), (1, 1)])
+def test_history_snapshot_survives_append_and_reset(batch_size, max_len):
+    buffer = CircularBuffer(max_len=max_len, batch_size=batch_size, device="cpu")
+    buffer.append(torch.ones(batch_size, 1))
+    snapshot = buffer.buffer
+    expected = snapshot.clone()
+    buffer.append(torch.full((batch_size, 1), 2.0))
+    buffer.reset()
+    assert torch.equal(snapshot, expected)
+
+
 def test_append_past_capacity_overwrites_the_oldest():
     buffer = CircularBuffer(max_len=2, batch_size=1, device="cpu")
     for t in (1, 2, 3):

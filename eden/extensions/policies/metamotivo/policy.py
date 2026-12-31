@@ -76,7 +76,6 @@ class MetaMotivoPolicy(PolicyBase):
         super().__init__(env, options)
 
         self._z: torch.Tensor | None = None
-        self._step_count = 0
         self._model = None
 
         self._load_model()
@@ -157,8 +156,6 @@ class MetaMotivoPolicy(PolicyBase):
                 z=self._z.float(),
                 mean=True,
             )
-
-            self._step_count += 1
 
         return dict(smpl_actuator=action)
 

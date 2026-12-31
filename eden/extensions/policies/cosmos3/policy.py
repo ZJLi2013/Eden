@@ -84,7 +84,6 @@ from eden.extensions.policies.client import ClientMixin
 from eden.utils.image import prepare_image_padded
 from eden.utils.torch import to_numpy_unbatched
 from eden.options.extensions.policies import RemotePolicyOptions
-from eden.utils.common import ConfigurableMixin
 
 if TYPE_CHECKING:
     from eden.managers.terms.actions.joint_actions import ImplicitPDController
@@ -98,7 +97,7 @@ _SUBJECT = "Cosmos3Policy"
 
 
 @POLICY_REGISTRY.register()
-class Cosmos3Policy(ClientMixin, PolicyBase, ConfigurableMixin[RemotePolicyOptions]):
+class Cosmos3Policy(ClientMixin[RemotePolicyOptions], PolicyBase[RemotePolicyOptions]):
     """Cosmos3-Nano-Policy-DROID remote inference client (WebSocket).
 
     All class attributes are configurable via ``Cosmos3Policy.configure(...)``.

@@ -125,7 +125,7 @@ def transform_identity(transform: XmlTransform) -> tuple[str, ...]:
             *(repr(argument) for argument in transform.args),
             *(f"{key}={value!r}" for key, value in sorted(transform.keywords.items())),
         )
-    return (f"{transform.__module__}.{transform.__qualname__}",)
+    return (f"{transform.__module__}.{getattr(transform, '__qualname__', repr(transform))}",)
 
 
 def materialize_xml(
@@ -212,7 +212,7 @@ def extract_wrapped_object_body(root: ET.Element, _source_dir: Path, *, strict: 
     outer_bodies = worldbody.findall("./body")
     wrapper = outer_bodies[0] if len(outer_bodies) == 1 else None
     source_body = wrapper.find("./body[@name='object']") if wrapper is not None else None
-    if source_body is None:
+    if source_body is None or wrapper is None:
         if strict:
             raise ValueError(
                 "object descriptor must be one wrapper body with a direct child body named 'object', "
@@ -289,6 +289,7 @@ def root_at_child_body(root: ET.Element, _source_dir: Path) -> bool:
             f"found {found}. Apply it before add_freejoint_to_root_body, and only to a file whose root is an adapter."
         )
     worldbody = root.find("worldbody")
+    assert worldbody is not None
     child = children[0]
     for attribute in _WRAPPER_POSE_ATTRIBUTES:
         child.attrib.pop(attribute, None)
@@ -449,6 +450,8 @@ def flatten_cube_textures(root: ET.Element, source_dir: Path) -> bool:
         if not name:
             continue
         file_attribute = texture.get("file")
+        if not file_attribute:
+            continue
         path = Path(file_attribute) if os.path.isabs(file_attribute) else source_dir / texture_dir / file_attribute
         flattened[name] = _mean_texture_rgb(path)
         asset.remove(texture)

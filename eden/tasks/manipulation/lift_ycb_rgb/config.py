@@ -91,7 +91,7 @@ from eden.tasks.manipulation.lift_box_rgb.config import (
 )
 from eden.tasks.registry import TASK_REGISTRY, TaskMod
 from eden.terms import RewardTerm
-from eden.utils.configs import RewardManagerOptions, SceneOptions
+from eden.utils.configs import EnvOptions, RewardManagerOptions, SceneOptions
 
 # Curated graspable set: cans / boxes / a brick / fruit that fit the Robotiq
 # 2F85 (~85 mm) opening and stay near the 5 cm cube's scale. Distinct textures
@@ -345,6 +345,11 @@ class ManipulationLiftYCBRGBConfig(ManipulationLiftBoxRGBConfig):
     inherited untouched; the deltas are the object bank, the per-env resting-height metric,
     the four lift rewards retargeted to it, and its own experiment name.
     """
+
+    # Keep disabled until ``ObjectRestHeight._rest_z`` is made in-place and verified on CUDA.
+    env_options: EnvOptions = ManipulationLiftBoxRGBConfig.model_fields["env_options"].default.model_copy(
+        update={"cuda_graph_options": None}
+    )
 
     scene_options: SceneOptions = _ycb_lift_scene()
 

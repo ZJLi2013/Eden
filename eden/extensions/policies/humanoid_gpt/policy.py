@@ -79,7 +79,7 @@ _MOTION_BODY_NAMES: list[str] = [_ROOT_BODY, "torso_link"]
 OBS_GROUP = "policy"
 
 #: ``observation_options`` default for a knob the caller leaves out: the class's own setting.
-_CLASS_SETTING = object()
+_CLASS_SETTING: Any = object()
 
 # Released checkpoint paths (relative to HF ``Kashu7100/eden_policies``).
 _MLP_CHECKPOINT: str = "humanoid_gpt/pns_wo_priv216.onnx"

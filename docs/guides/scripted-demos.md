@@ -15,8 +15,7 @@ eden datagen --task robosuite_stack --robot ur5e_2f85 --export succeeded   # OCB
 eden datagen --task robosuite_lift --p_mistake 0.0                          # no deliberate mistakes
 eden datagen --task robosuite_pick_place --camera_only                      # sees through the task camera
 eden datagen --task robosuite_door --latch no_latch                         # a task variant flag
-eden datagen --task simpler_put_carrot_on_plate \
-    --override 'env_options: {use_gjk_collision: false}'                    # SIMPLER: see below
+eden datagen --task simpler_put_carrot_on_plate                             # SIMPLER: see below
 ```
 
 | Flag | Default | Meaning |
@@ -359,10 +358,10 @@ carry the full reasoning.
 
 ### SIMPLER
 
-- **Run with MPR collision**: `--override 'env_options: {use_gjk_collision: false}'`. Genesis's GJK narrowphase
-  can report a non-finite contact between thin convex geoms (the WidowX's finger pads are thin boxes), which a
-  long scripted rollout eventually hits. The generator stops with this fix in its message; catching the error and
-  resetting does not help, because every env's solver state is invalid after it.
+- **Keep MPR collision (the default)**: do not override `use_gjk_collision: true` on SIMPLER. Genesis's GJK
+  narrowphase can report a non-finite contact between thin convex geoms (the WidowX's finger pads are thin boxes),
+  which a long scripted rollout eventually hits. If GJK is forced on, the generator stops with a fix in its message;
+  catching the error and resetting does not help, because every env's solver state is invalid after it.
 - Every SIMPLER task enables torsional friction with a 2 cm contact patch on the fingers: without it, a spoon
   pinched at its thin handle spins about the line between the pads.
 - `RoutineDemonstrator` keeps commanding a move's target through the waits and gripper motions that follow it,

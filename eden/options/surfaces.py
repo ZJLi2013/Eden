@@ -22,14 +22,14 @@ class SurfaceOptions(ConfigurableOptions):
     lazily via :meth:`to_genesis_surface` at build time.
 
     Subclasses set ``_genesis_surface_cls`` to the corresponding ``gs.surfaces.*`` class;
-    every non-``None`` field (declared or extra) is forwarded to it.
+    every non-``None`` declared field is forwarded to it.
 
     Parameters
     ----------
     color : array-like[float] | None, optional
         Surface color. Shortcut for the primary texture with a single color (RGB or RGBA).
-    opacity : float | None, optional
-        Opacity of the surface in [0, 1].
+    opacity : float | gs.OPACITY_MODE | Literal["opaque", "transparent"] | None, optional
+        Opacity of the surface in [0, 1], or a static opacity mode (``"opaque"`` / ``"transparent"``).
     roughness : float | None, optional
         Roughness of the surface in [0, 1].
     metallic : float | None, optional
@@ -47,7 +47,7 @@ class SurfaceOptions(ConfigurableOptions):
     """
 
     color: FArrayType | None = None
-    opacity: UnitInterval | None = None
+    opacity: UnitInterval | Literal["opaque", "transparent"] | None = None
     roughness: UnitInterval | None = None
     metallic: UnitInterval | None = None
     emissive: FArrayType | None = None
@@ -60,8 +60,8 @@ class SurfaceOptions(ConfigurableOptions):
 
     def to_genesis_surface(self) -> Surface:
         """Materialize the Genesis surface. Must be called after ``gs.init()``."""
-        # Forward every set value (declared fields + dynamic extras), dropping unset
-        # ``None`` shortcuts so the Genesis surface keeps its own defaults.
+        # Forward every non-None declared field, dropping unset ``None`` shortcuts so the
+        # Genesis surface keeps its own defaults.
         kwargs = {key: value for key, value in self.dict().items() if value is not None}
         return self._genesis_surface_cls(**kwargs)
 
@@ -94,6 +94,12 @@ class GlassSurfaceOptions(SurfaceOptions):
     """Options for ``gs.surfaces.Glass``."""
 
     _genesis_surface_cls: ClassVar[type[Surface]] = gs.surfaces.Glass
+
+
+class WaterSurfaceOptions(SurfaceOptions):
+    """Options for ``gs.surfaces.Water``."""
+
+    _genesis_surface_cls: ClassVar[type[Surface]] = gs.surfaces.Water
 
 
 class EmissionSurfaceOptions(SurfaceOptions):

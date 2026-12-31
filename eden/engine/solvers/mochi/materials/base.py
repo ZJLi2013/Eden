@@ -1,4 +1,4 @@
-from typing import TYPE_CHECKING, Annotated
+from typing import TYPE_CHECKING, Annotated, Literal
 
 from genesis.engine.materials.base import Material
 from genesis.typing import NonNegativeFloat, PositiveFloat, ValidFloat
@@ -33,9 +33,10 @@ class Base[EntityT: "Entity"](Material[EntityT]):
         apart before they touch (a contact skin), negative values allow some interpenetration before responding.
         Default is 0.001.
     friction_falloff_vel : float, optional
-        Sliding speed in m/s below which the Coulomb friction force is regularized towards zero. Larger values give
-        smoother, more robust stick-slip transitions with more creep under static load; smaller values approach exact
-        Coulomb friction with a stiffer system. Default is 0.01.
+        Sliding speed in m/s below which velocity-regularized Coulomb friction is regularized towards zero. Larger
+        values give smoother, more robust stick-slip transitions with more creep under static load; smaller values
+        approach exact Coulomb friction with a stiffer system. Used when elasto-plastic friction is not active on the
+        contact pair. Default is 0.01.
     viscous_friction : float, optional
         Tangential viscous friction coefficient in s/m, multiplying the normal force and the sliding velocity.
         Default is 0.
@@ -63,8 +64,30 @@ class Base[EntityT: "Entity"](Material[EntityT]):
     penalty_smoothing_half_distance: NonNegativeFloat = 5e-3
     penalty_threshold: ValidFloat = 1e-3
     friction_falloff_vel: NonNegativeFloat = 1e-2
+    prefer_elasto_plastic_friction: StrictBool = False
+    """Whether to prefer elasto-plastic Coulomb friction over velocity-regularized Coulomb friction against rigid
+    colliders (static or dynamic, including articulated links). Elasto-plastic friction measures tangential
+    displacement from a per-contact material anchor on the collider, holding tangential loads below the Coulomb
+    limit without resting creep. A pair uses elasto-plastic friction only when both bodies prefer it; contacts
+    against deformable/point-cloud colliders always use velocity-regularized friction. Default is False."""
+    presliding_displacement: PositiveFloat = 1e-4
+    """Presliding displacement in meters of elasto-plastic Coulomb friction. Below this tangential displacement from
+    the contact anchor, friction ramps elastically from zero to the Coulomb limit; beyond it the anchor advances
+    by radial return. Combined as the geometric mean of the two bodies (or the colliding body's value when the
+    collider is static). Default is 1e-4."""
     viscous_friction: NonNegativeFloat = 0.0
     normal_viscous_damping: NonNegativeFloat = 0.0
     max_alignment_normals: Annotated[ValidFloat, Field(ge=-1.0, le=1.0)] = 0.0
+    alignment_smoothing_fraction: Annotated[ValidFloat, Field(ge=0.0, le=1.0)] = 0.1
+    """Fraction in [0, 1] of the alignment range [-1, `max_alignment_normals`] over which the contact penalty fades
+    smoothly from 1 to 0 around `max_alignment_normals` (centered there, weight 1/2 at `max_alignment_normals`).
+    Set to 0 for an abrupt cutoff. Default is 0.1."""
     has_gravity: StrictBool = True
     contact_layer: str = "default"
+    boundary_subsampling_density: Annotated[ValidFloat, Field(gt=0.0, le=1.0)] = 1.0
+    """Fraction in (0, 1] of boundary collision triangles kept as active contact samples. Active samples are
+    reweighted to preserve total surface area. Default is 1.0 (no subsampling)."""
+    boundary_subsampling_strategy: Literal["uniform", "area_proportional"] = "uniform"
+    """Strategy for selecting active boundary faces when ``boundary_subsampling_density < 1.0``: ``"uniform"``
+    (equal inclusion probabilities in face order) or ``"area_proportional"``
+    (area-based inclusion probabilities with inverse-probability weights). Default is ``"uniform"``."""

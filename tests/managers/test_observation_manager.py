@@ -692,6 +692,7 @@ def test_a_term_shared_by_two_groups_computes_once_per_step(box_env, policy, cri
     mgr.compute()
 
     assert _computes(mgr) - before == 1
+    assert not mgr._raw_cache
 
 
 @pytest.mark.parametrize(
@@ -1237,3 +1238,13 @@ def test_get_term_miss_lists_the_terms_by_group(box_env):
 
     with pytest.raises(ValueError, match=r"'not_a_term' not found.*Available options: policy: a, critic: b"):
         mgr.get_term("not_a_term")
+
+
+def test_set_term_scale_on_locked_options_leaves_resolved_scale_untouched(box_env):
+    mgr = _manager(box_env, x=ScriptedObs.configure(dim=1, scale=2.0))
+    term = mgr.get_term("x")
+    term._options.lock()
+    with pytest.raises(RuntimeError, match="locked"):
+        mgr.set_term_scale("policy", "x", 5.0)
+    assert term._options.scale == 2.0
+    assert float(term._resolved_scale) == 2.0

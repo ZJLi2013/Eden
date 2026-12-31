@@ -38,7 +38,7 @@ class Keyboard(DeviceBase):
         The key bindings for the keyboard.
     """
 
-    def __init__(self, key_bindings: dict[str, KeyBinding] = None):
+    def __init__(self, key_bindings: dict[str, KeyBinding] | None = None):
         super().__init__()
         self._require_pynput()
 
@@ -152,7 +152,7 @@ class SE2Keyboard(Keyboard):
 
     def __init__(
         self,
-        key_bindings: dict[str, KeyBinding] = None,
+        key_bindings: dict[str, KeyBinding] | None = None,
         vel_max: float = 1.0,
         ang_max: float = 1.0,
     ):
@@ -259,7 +259,7 @@ class SE3Keyboard(Keyboard):
 
     def __init__(
         self,
-        key_bindings: dict[str, KeyBinding] = None,
+        key_bindings: dict[str, KeyBinding] | None = None,
         pos_max: float = 1.0,
         rot_max: float = 1.0,
     ):

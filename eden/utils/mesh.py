@@ -38,9 +38,10 @@ class SupportData:
 
 
 @dataclass
-class ExtendedSupportData(SupportData):
-    clearance: float = math.inf
+class ExtendedSupportData:
+    polygon: shapely.geometry.Polygon
     transform: torch.Tensor | None = None
+    clearance: float = math.inf
     normal: torch.Tensor | None = None
     valid_mask: torch.Tensor | None = None
     sample_points: torch.Tensor | None = None  # [n_points, 2]
@@ -76,7 +77,7 @@ def get_link_mesh(link: RigidLink, use_visual_mesh: bool = False) -> trimesh.Tri
         T = trans_quat_to_T(geom_pos.unsqueeze(0), geom_quat.unsqueeze(0))
         if T.ndim == 3:
             T = T[0]  # NOTE: we use the canonical space so batch can be ignored
-        mesh = geom.get_trimesh().copy()  # NOTE: avoid in-place write
+        mesh = geom.trimesh.copy()  # NOTE: avoid in-place write
         mesh.apply_transform(T)
         meshes.append(mesh)
     combined_mesh = trimesh.util.concatenate(meshes)
@@ -341,7 +342,7 @@ def extrude_surface(
     rays_per_area: int = 100,
     extrude_direction: np.ndarray = np.array([0, 0, 1]),
     distance_above_support: float = 1e-3,
-) -> tuple[list[np.ndarray], list[np.ndarray]]:
+) -> tuple[np.ndarray, np.ndarray]:
     """
     Extrudes a support polygon until collision.
 
@@ -372,7 +373,8 @@ def extrude_surface(
     pts = sample_polygon_uniform(polygon, count=num_rays)
 
     if len(pts) == 0:
-        return [], []
+        empty = np.empty((0, 3), dtype=np.float64)
+        return empty, empty
 
     points = np.c_[pts, np.zeros(len(pts)) + distance_above_support]
     xyz_coords = trimesh.transform_points(points=points, matrix=polygon_transform)
@@ -383,7 +385,8 @@ def extrude_surface(
         directions=np.array(len(pts) * [list(unit_vector(extrude_direction))]),
     )
     if len(intersections) == 0:
-        return [], []
+        empty = np.empty((0, 3), dtype=np.float64)
+        return empty, empty
 
     origins = xyz_coords[ray_ids]
     return origins, intersections

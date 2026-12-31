@@ -19,6 +19,7 @@ from eden.options.learning.rsl_rl import (
     RslRlGaussianDistributionOptions,
     RslRlPpoAlgorithmOptions,
 )
+from eden.options.envs import CudaGraphOptions
 from eden.options.managers.motions import MotionManagerOptions
 from eden.managers.motion_manager import MotionTerm
 from eden.tasks import TASK_REGISTRY
@@ -251,6 +252,7 @@ class BeyondMimicConfig(EdenMimicConfig):
         use_gjk_collision=False,
         enable_self_collision=False,
         enable_multi_contact=False,
+        cuda_graph_options=CudaGraphOptions(require_cuda=False),
     )
 
     observation_options: ObservationManagerOptions = ObservationManagerOptions(

@@ -8,7 +8,7 @@ import genesis as gs
 import torch
 
 from eden.constants import EventMode
-from eden.entities.rigid import StagedStateWrite
+from eden.entities.rigid import RigidEntity, StagedStateWrite
 from eden.managers.event_manager import EVENT_TERM_REGISTRY, EventTerm
 from eden.managers.resets.sampling import CategoryWeightedSampler, ResetConfigSampler, resolve_reset_config_sampler
 from eden.utils.buffers.reset_states import (
@@ -246,6 +246,7 @@ class ResetFromStateBuffer(EventTerm):
         selected = current.index_select(0, ids)
         for plan in fixed:
             entity = self.resolve_entity(plan.name)
+            assert isinstance(entity, RigidEntity)
             entity.set_pos(plan.states.root_pos.index_select(0, selected), envs_idx=ids, relative=True)
             entity.set_quat(plan.states.root_quat.index_select(0, selected), envs_idx=ids, relative=True)
 

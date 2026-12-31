@@ -1,7 +1,6 @@
 """Tests for the cable's routed goal, its welded end and a friction grasp, on ``mochi_route_the_cable``."""
 
 import genesis as gs
-import numpy as np
 import pytest
 import torch
 
@@ -72,10 +71,24 @@ def test_a_diverged_env_is_reset_while_the_others_go_on(env):
     for _ in range(3):
         env.step(action(env))
     length_before = env.episode_length_buf.clone()
-    # The flag the step kernel writes in env 1 when its solve diverges, which the end of the next step latches
-    env.mochi_solver._errno.from_numpy(np.array([0, int(MochiErrorCode.MOCHI_DIVERGED)], dtype=np.int32))
+    # Simulate the step kernel flagging env 1 when its solve diverges (at the end of the next sim step).
+    sim = env.scene._sim
+    orig_step = sim.step
+    flagged = False
 
-    env.step(action(env))
+    def flag_once(*args, **kwargs):
+        nonlocal flagged
+        result = orig_step(*args, **kwargs)
+        if not flagged:
+            flagged = True
+            env.mochi_solver.flag_errno(int(MochiErrorCode.MOCHI_DIVERGED), [1])
+        return result
+
+    sim.step = flag_once
+    try:
+        env.step(action(env))
+    finally:
+        sim.step = orig_step
     assert env.termination_manager.solver_errors.tolist() == [False, True]
     assert env.episode_length_buf.tolist() == [int(length_before[0]) + 1, 0]  # env 1 reset, env 0 carried on
     assert not env.get_solver_error_envs_mask().any()
@@ -108,9 +121,22 @@ def test_a_contact_capacity_overflow_raises_though_a_setter_clears_its_env(env):
 
     env.reset()
     env.step(action(env))
-    env.mochi_solver._errno.from_numpy(np.array([0, int(MochiErrorCode.OVERFLOW_MOCHI_CONTACTS)], dtype=np.int32))
+    sim = env.scene._sim
+    orig_step = sim.step
+    flagged = False
+
+    def flag_once(*args, **kwargs):
+        nonlocal flagged
+        result = orig_step(*args, **kwargs)
+        if not flagged:
+            flagged = True
+            env.mochi_solver.flag_errno(int(MochiErrorCode.OVERFLOW_MOCHI_CONTACTS), [1])
+        return result
+
+    sim.step = flag_once
     try:
         env.step(action(env))
+        sim.step = orig_step
         assert env.termination_manager.solver_errors.tolist() == [False, True]
         robot = env.entities["right"]
         robot.set_qpos(robot.get_qpos()[1:], envs_idx=torch.tensor([1], device=env.device))  # what a reset event does
@@ -118,6 +144,7 @@ def test_a_contact_capacity_overflow_raises_though_a_setter_clears_its_env(env):
         with pytest.raises(gs.GenesisException, match="Exceeding the capacity of a contact list"):
             env.step(action(env))
     finally:
+        sim.step = orig_step
         env.mochi_solver.clear_errno()
 
 
@@ -137,13 +164,27 @@ def test_a_contact_capacity_overflow_raises_though_a_substep_callback_clears_its
 
     env.reset()
     env.step(action(env))
-    env.mochi_solver._errno.from_numpy(np.array([0, int(MochiErrorCode.OVERFLOW_MOCHI_CONTACTS)], dtype=np.int32))
+    sim = env.scene._sim
+    orig_step = sim.step
+    flagged = False
+
+    def flag_once(*args, **kwargs):
+        nonlocal flagged
+        result = orig_step(*args, **kwargs)
+        if not flagged:
+            flagged = True
+            env.mochi_solver.flag_errno(int(MochiErrorCode.OVERFLOW_MOCHI_CONTACTS), [1])
+        return result
+
+    sim.step = flag_once
     env.register_substep_callback(overwrite_env_1)
     try:
         env.step(action(env))
+        sim.step = orig_step
         assert not env.termination_manager.solver_errors.any()  # the setter cleared the flag before it was read
         with pytest.raises(gs.GenesisException, match="Exceeding the capacity of a contact list"):
             env.step(action(env))
     finally:
+        sim.step = orig_step
         env._substep_callbacks.remove(overwrite_env_1)
         env.mochi_solver.clear_errno()

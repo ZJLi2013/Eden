@@ -90,9 +90,23 @@ def test_a_misaimed_compensation_fails_at_build(overrides, match):
         _gripper_env(**overrides)
 
 
-def test_sol_params_must_be_a_seven_tuple():
-    with pytest.raises(ValueError):
-        Robotiq2f85(default_equalities_sol_params=(0.002, 1.0))
+def test_sol_params_accepts_two_or_seven_tuple_and_rejects_other_lengths():
+    short = Robotiq2f85(default_equalities_sol_params=(0.002, 1.0))
+    assert short.default_equalities_sol_params == (0.002, 1.0, 0.9, 0.95, 0.001, 0.5, 2.0)
+    with pytest.raises(ValueError, match="2-tuple.*7-tuple"):
+        Robotiq2f85(default_equalities_sol_params=(0.002, 1.0, 0.9))
+
+
+def test_sol_params_updated_equalities_shorthand_applies_at_build():
+    """A 2-tuple written via ``updated()`` (skipping Pydantic validators) still expands at build for equalities."""
+    gripper = Robotiq2f85(default_root_pos=(0.0, 0.0, 0.3)).updated(default_equalities_sol_params=(0.003, 0.9))
+    built = build_scene(**_STIFF_STEP, plane=PlaneOptions(), gripper=gripper)
+    try:
+        eq_sol = built.rigid_solver.get_sol_params(eqs_idx=np.arange(built.rigid_solver.n_equalities)).cpu()
+        expected = torch.tensor([0.003, 0.9, 0.9, 0.95, 0.001, 0.5, 2.0]).expand_as(eq_sol)
+        torch.testing.assert_close(eq_sol, expected)
+    finally:
+        built.destroy()
 
 
 @pytest.mark.slow

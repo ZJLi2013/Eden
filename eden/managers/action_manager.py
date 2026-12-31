@@ -227,6 +227,16 @@ class ActionTerm(ConfigurableTermBase[ActionTermOptions]):
                 f"controller output size."
             )
 
+    @property
+    def needs_substep_apply(self) -> bool:
+        """Whether :meth:`apply_actions` must run on every decimation substep (True) or only on substep 0.
+
+        Persistent-target implicit controllers (``control_dofs_pos`` / ``control_dofs_vel``) with no
+        per-substep modifier keep their target across substeps in Genesis, so overriding this to False
+        avoids ``decimation - 1`` redundant host-to-sim writes per control step.
+        """
+        return True
+
     @abstractmethod
     def apply_actions(self) -> None:
         raise NotImplementedError
@@ -262,6 +272,8 @@ class ActionManager(FlatManagerBase[ActionManagerOptions]):
         # Cached once: the dict-action width check runs only in smoke mode (a process-level flag
         # set before construction), so real training pays nothing — not even the env lookup — per step.
         self._smoke = is_smoke()
+        self._all_terms = tuple(self._terms.values())
+        self._substep_terms = tuple(t for t in self._all_terms if t.needs_substep_apply)
 
     def _reject_no_op_terms(self) -> None:
         """Fail on a term that neither draws policy output nor commands a DOF.
@@ -514,6 +526,7 @@ class ActionManager(FlatManagerBase[ActionManagerOptions]):
                         torch.isnan(term_actions), term.action, term_actions
                     )
 
-    def apply_actions(self) -> None:
-        for term in self._terms.values():
+    def apply_actions(self, substep: int = 0) -> None:
+        terms = self._all_terms if substep == 0 else self._substep_terms
+        for term in terms:
             term.apply_actions()

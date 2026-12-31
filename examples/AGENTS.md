@@ -182,7 +182,7 @@ camera) · `robot` (go1, go2, g1, franka, xhand, ur5e, wx250s, aloha, …) · `t
 gello, spacemouse, ps4, metaquest, pico, wuji_glove, gui) · `dataset` (amass, arctic, dex_ycb, lafan1, omomo,
 phuma, seed, hhi_assist, bridge, droid) · `pose` (gvhmr) · `retarget` (hand, human, soma) · `term` (reward,
 observation, termination, command, event, curriculum, taskmod, profiling) · `render` (nyx,
-viser, green_screen, splat, camera) · `planning` (ompl, curobo, graspgen, graspgenx) · `task` (locomotion,
+viser, green_screen, splat, camera) · `planning` (genesis, graspgen, graspgenx) · `task` (locomotion,
 manipulation, mimic, reaching, sysid, dexterous) · `scene` (libero, placement,
 heterogeneous) · `deploy` (real_robot) · `collision` (mask, contype) · `terrain` (procedural) · `rl`
 (gymnasium, sb3, skrl, cleanrl — training with an RL library other than `eden train`'s).
@@ -193,7 +193,7 @@ Add a leaf freely; add a **namespace** only by updating this list and `CAP_NAMES
 
 ### Optional-dep set
 
-`libuipc` · `madrona` · `curobo` · `ompl` · `graspgen` · `graspgenx` · `metaquest` · `pico` · `gello` ·
+`libuipc` · `madrona` · `graspgen` · `graspgenx` · `metaquest` · `pico` · `gello` ·
 `wuji` · `spacemouse` · `viser` · `nyx` · `onnx` · `metamotivo` · `sb3` · `skrl`.
 
 The set is `OPTIONAL_DEPS` in `eden/utils/examples_catalog.py`, which binds each tag to the
@@ -207,7 +207,8 @@ and an undeclared transitive dep is reported as a hard failure rather than a ski
 ### Validate
 
 ```bash
-uv run pytest tests/utils/test_examples_catalog.py   # every runnable example parses + closed vocab
+uv run python -m eden.utils.examples_catalog         # refresh examples/examples_catalog.json after header edits
+uv run pytest tests/utils/test_examples_catalog.py tests/utils/test_examples_catalog_resource.py
 ```
 
 ## Smoke-testing

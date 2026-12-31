@@ -135,6 +135,8 @@ class ResetTermBatch:
 
 
 class EventManager(ManagerBase[EventManagerOptions]):
+    """Schedules and executes startup, reset, and interval event terms in priority order."""
+
     _registry = EVENT_TERM_REGISTRY
 
     def summary(self) -> str:
@@ -148,14 +150,6 @@ class EventManager(ManagerBase[EventManagerOptions]):
                 field_names = ["Index", "Name", "Priority"]
                 rows = ([index, name, term.priority] for index, (name, term) in terms)
             msg += format_table(f"Active Event Terms in Mode: '{mode}'", field_names, rows, align={"Name": "l"})
-            msg += "\n"
-        if self._domain_randomization_fields:
-            msg += format_table(
-                "Domain Randomization Fields",
-                ["Index", "Field Name"],
-                enumerate(self._domain_randomization_fields),
-                align={"Field Name": "l"},
-            )
             msg += "\n"
         return msg
 
@@ -209,10 +203,6 @@ class EventManager(ManagerBase[EventManagerOptions]):
     @property
     def available_modes(self) -> list[EventMode]:
         return list(self._mode_term_names.keys())
-
-    @property
-    def domain_randomization_fields(self) -> list[str]:
-        return self._domain_randomization_fields
 
     def reset(self, envs_idx: (slice | torch.Tensor) | None = None):
         for mode_terms in self._mode_reset_terms.values():
@@ -364,8 +354,6 @@ class EventManager(ManagerBase[EventManagerOptions]):
         # priority used to order it (see _IntervalTermState / _ResetTermState).
         temp_interval_states: list[tuple[int, _IntervalTermState]] = []
         temp_reset_states: list[tuple[int, _ResetTermState, str]] = []
-
-        self._domain_randomization_fields: list[str] = list()
 
         for term_name in self._options.term_keys():
             term_option: EventTermOptions = getattr(self._options, term_name)

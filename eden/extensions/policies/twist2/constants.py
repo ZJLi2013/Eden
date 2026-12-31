@@ -48,7 +48,6 @@ NUM_JOINTS: int = 29
 ANKLE_DOF_INDICES: frozenset[int] = frozenset({4, 5, 10, 11})
 
 BASE_ANG_VEL_SCALE: float = 0.25
-JOINT_POS_SCALE: float = 1.0
 JOINT_VEL_SCALE: float = 0.05
 
 ACTOR_MIMIC_DIM: int = 35  # root vel_xy(2)+z(1)+rp(2)+yaw_w(1)+joint_pos(29)
@@ -57,9 +56,6 @@ ACTOR_CURRENT_DIM: int = ACTOR_MIMIC_DIM + ACTOR_PROPRIO_DIM  # 127
 ACTOR_HISTORY_LENGTH: int = 11
 # Flat actor obs = current ++ history(HISTORY_LENGTH frames, newest last).
 ACTOR_OBS_DIM: int = ACTOR_CURRENT_DIM * (1 + ACTOR_HISTORY_LENGTH)  # 1524
-
-BLEND_DURATION: float = 3.0  # seconds for blend-in / blend-out
-DEFAULT_HEIGHT: float = 0.76  # KNEES_BENT_KEYFRAME pelvis height
 
 # ---------------------------------------------------------------------------
 # Standing pose (mjlab KNEES_BENT_KEYFRAME). The dict feeds the robot's

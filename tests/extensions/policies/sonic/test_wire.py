@@ -394,6 +394,21 @@ def test_pose_unsupported_version():
         _parse(_pose_fields(), 7)
 
 
+def test_g1_debug_publisher_ephemeral_port_zero():
+    pytest.importorskip("zmq")
+    pub_a = wire.G1DebugPublisher(port=0, host="127.0.0.1")
+    pub_b = wire.G1DebugPublisher(port=0, host="127.0.0.1")
+    try:
+        assert isinstance(pub_a.port, int) and pub_a.port > 0
+        assert isinstance(pub_b.port, int) and pub_b.port > 0
+        assert pub_a.port != pub_b.port
+        with pytest.raises(AttributeError):
+            pub_a.port = 12345  # type: ignore[misc]
+    finally:
+        pub_a.close()
+        pub_b.close()
+
+
 def test_g1_debug_publish_poll_loopback():
     publisher, free_port = bind_debug_publisher()
     poller = wire.G1DebugPoller(host="127.0.0.1", port=free_port)

@@ -17,11 +17,11 @@ each message is the PR's, so the PR's checkpoint tests (``tests/test_nedo.py:287
 
 The two optimizers' networks:
 
-- ``NeDODeformable``: input 9, width 96, vector 3, scale 1, depth 1, history window 1, ``"original"`` response.
+- ``NeDODeformable``: input 9 or 22, width 96, vector 3, scale 1, depth 1, history window 1 or 3, ``"original"`` response.
 - ``NeDORigid``: width 192, vector 6, scale 2, depth 1, either response. PR 8's file has history window 3 (input 42),
   start scales 1e-4 m and 1e-4 rad, carry ratio 1e8 and ``"log_reciprocal"``.
 
-PR 8's two weight files are mirrored, byte for byte, on the Hub dataset ``Kashu7100/eden_policies`` under ``nedo/``
+The original PR 8 weight files are mirrored on the Hub dataset ``Kashu7100/eden_policies`` under ``nedo/``
 (:data:`DEFORMABLE_WEIGHTS`, :data:`RIGID_WEIGHTS`). :func:`fetch_nedo_weights` turns that repo path into a local file,
 downloading it into the policies cache on first use.
 
@@ -89,12 +89,12 @@ KNOWN_MODELS = ("NeDODeformable", "NeDORigid")
 #: ``initial_scale`` is checked apart: any positive float.
 SUPPORTED_SETTINGS: dict[str, dict[str, tuple]] = {
     "NeDODeformable": {
-        "input_size": (9,),
+        "input_size": (9, 22),
         "width": (96,),
         "vector_size": (3,),
         "scale_size": (1,),
         "depth": (1,),
-        "history_window": (1,),
+        "history_window": (1, 3),
         "initial_rotational_scale": (None,),
         "scale_carry_ratio": (None,),
         "scale_response": ("original",),
@@ -131,7 +131,7 @@ class NedoCheckpoint:
         """Logarithm of each start step scale, ``scale_size`` values (``NeDONetwork.initial_log_scale``)."""
         rotational = self.settings["initial_rotational_scale"]
         if rotational is None:
-            return [math.log(self.settings["initial_scale"])]
+            return [math.log(self.settings["initial_scale"])] * self.settings["scale_size"]
         return [math.log(self.settings["initial_scale"]), math.log(rotational)]
 
     @property
@@ -173,8 +173,8 @@ def read_checkpoint(path: str | os.PathLike[str]) -> tuple[dict[str, Any], dict[
         )
     manifest = payload["manifest"]
     written = manifest.get("format") if isinstance(manifest, dict) else None
-    if not isinstance(written, int):
-        raise ValueError(  # noqa: TRY004 -- a file that is no checkpoint, ValueError as in the PR
+    if type(written) is not int:
+        raise ValueError(
             f"{path} is not a newton_neural checkpoint: its manifest has no integer 'format' (found {written!r}).\n"
             "Fix: write it with newton_neural's checkpoint.write."
         )
@@ -213,8 +213,13 @@ def check_settings(path: str | os.PathLike[str], settings: dict[str, Any], model
                 "Fix: load a checkpoint trained with a supported value. Do not edit the setting in the file: the "
                 "weights were trained for it, and the network would run with weights of another shape or meaning."
             )
+    if model == "NeDODeformable" and (settings["input_size"], settings["history_window"]) not in ((9, 1), (22, 3)):
+        raise ValueError(
+            f"{path}: network setting history_window = {settings['history_window']} is incompatible with "
+            f"input_size = {settings['input_size']}.\nFix: use 9 inputs with one iteration or 22 with three."
+        )
     initial_scale = settings["initial_scale"]
-    if not (isinstance(initial_scale, float) and initial_scale > 0.0):
+    if not (isinstance(initial_scale, float) and math.isfinite(initial_scale) and initial_scale > 0.0):
         raise ValueError(
             f"{path}: initial_scale = {initial_scale!r}; it must be a positive number (a float, in meters).\n"
             "Fix: write the start step scale the network trained with, such as 1e-4."
@@ -233,7 +238,7 @@ def _check_rigid_settings(path: str | os.PathLike[str], settings: dict[str, Any]
     if type(window) is not int or window < 1:
         raise ValueError(f"{path}: history_window = {window!r}; it must be a positive integer.\n{fix}")
     inputs = settings["input_size"]
-    if inputs != 6 + 12 * window:
+    if type(inputs) is not int or inputs != 6 + 12 * window:
         raise ValueError(
             f"{path}: input_size = {inputs!r}; a rigid network with a history window of {window} has "
             f"{6 + 12 * window} inputs (6 for the gradient, 12 per iteration of the window).\n{fix}"
@@ -356,3 +361,32 @@ def load_nedo_checkpoint(path: str | os.PathLike[str], model: str = "NeDODeforma
         newton=manifest.get("newton"),
         state={name: value.contiguous() for name, value in state.items()},
     )
+
+
+def load_standalone_checkpoint(path: str | os.PathLike[str]) -> NedoCheckpoint:
+    """Read zhojyu/nedo's three-axis inference weights without converting or averaging the scale head."""
+    path = Path(path)
+    payload = torch.load(path, map_location="cpu", weights_only=True)
+    if not isinstance(payload, dict) or not isinstance(payload.get("network"), dict):
+        raise TypeError(f"{path}: expected standalone NeDO network and config. Use a released standalone .pt file.")
+    config = payload.get("config", {})
+    network = config.get("network") if isinstance(config, dict) else None
+    if not isinstance(network, dict) or network.get("width") != 96 or network.get("depth") != 1:
+        raise ValueError(f"{path}: expected a width 96, depth 1 standalone network, got {network!r}.")
+    scale = network.get("initial_scale")
+    if type(scale) not in (int, float) or not math.isfinite(scale) or scale <= 0:
+        raise ValueError(f"{path}: expected finite positive initial_scale, got {scale!r}.")
+    settings = {
+        "width": 96,
+        "depth": 1,
+        "input_size": 9,
+        "vector_size": 3,
+        "scale_size": 3,
+        "initial_scale": scale,
+        "initial_rotational_scale": None,
+        "scale_carry_ratio": None,
+        "history_window": 1,
+        "scale_response": "original",
+    }
+    check_state(path, payload["network"], settings)
+    return NedoCheckpoint(path, "NeDOStandalone", settings, {}, None, None, payload["network"])

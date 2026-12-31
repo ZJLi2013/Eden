@@ -120,7 +120,8 @@ class RateLimitedGripper(BinaryJointController):
         self._restart.zero_()
         step = self.speed * self._env.dt
         self._target = self._target + (self._processed_action - self._target).clamp(-step, step)
-        self._processed_action = self._target
+        # The next binary command writes into _processed_action in place. Keep the ramp state separate.
+        self._processed_action.copy_(self._target)
 
     def reset(self, envs_idx: torch.Tensor | None = None) -> None:
         super().reset(envs_idx)

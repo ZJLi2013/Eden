@@ -1,7 +1,4 @@
-"""RSL RL environment wrapper for Eden.
-
-Auto-detects the installed ``rsl_rl`` version and translates the runner
-config dict accordingly.
+"""RSL RL environment wrapper for Eden (``rsl-rl-lib >= 6.1``).
 
 Usage::
 
@@ -36,7 +33,13 @@ from tensordict import TensorDict
 import eden as en
 from eden.envs.base import MimicRLEnvBase
 from eden.envs.wrappers.core import EnvWrapperMixin, action_space, observation_space, time_outs
-from eden.envs.wrappers.rsl_rl_compat import FINAL_OBS_KEY, episode_buffers, stock_nan_check_reads_nested_groups
+from eden.envs.wrappers.rsl_rl_compat import (
+    FINAL_OBS_KEY,
+    current_iteration,
+    episode_buffers,
+    next_start_iteration,
+    stock_nan_check_reads_nested_groups,
+)
 from eden.options.learning.rsl_rl.translate import translate_runner_dict
 from eden.utils import distributed as eden_dist
 from eden.utils.assets import model_checkpoints
@@ -62,12 +65,7 @@ if TYPE_CHECKING:
 
 
 class RslRlVecEnvWrapper(EnvWrapperMixin, VecEnv, gym.Env):
-    """Wrapper for RSL RL environments.
-
-    Works with rsl_rl v3 / v4 / v5 — the ``VecEnv`` interface is identical
-    across all versions.  The ``runner_dict`` property automatically
-    translates the Eden config to whatever format the installed version
-    expects.
+    """Wrapper for RSL RL environments (``rsl-rl-lib >= 6.1``).
 
     ``step`` returns the env's own buffers, not copies: rsl_rl reads them before
     the next step rewrites them. :meth:`close` destroys the env's scene only
@@ -164,13 +162,10 @@ class RslRlVecEnvWrapper(EnvWrapperMixin, VecEnv, gym.Env):
 
     @property
     def runner_dict(self) -> dict:
-        """Version-translated runner config dict, ready for ``OnPolicyRunner``: a fresh copy on every access.
+        """Prepared runner config dict, ready for ``OnPolicyRunner``: a fresh copy on every access.
 
-        Auto-detects the installed rsl_rl version and translates the runner options accordingly, once. Each access
-        returns its own deep copy, because a runner consumes the dict it is given: rsl-rl-lib 3.x to 5.4 pop
-        ``class_name`` out of its ``algorithm`` / ``actor`` / ``critic`` entries (FlashSAC as well), so handing out the
-        cached dict, or a ``{**runner_dict}`` that shares its nested entries, would leave every later runner a bare
-        ``KeyError: 'class_name'``.
+        Prepared once from :attr:`runner_options` via :func:`translate_runner_dict`. Each access returns its own deep
+        copy, because a runner (such as FlashSAC) may pop ``class_name`` or mutate nested dicts in place.
         """
         if self._runner_dict_cache is None:
             options = self.runner_options
@@ -227,7 +222,7 @@ class RslRlVecEnvWrapper(EnvWrapperMixin, VecEnv, gym.Env):
         return cls.__name__
 
     @property
-    def unwrapped(self) -> RLEnvBase:
+    def unwrapped(self) -> RLEnvBase:  # ty: ignore[incompatible-property-override]
         """Returns the base environment of the wrapper."""
         return self.env.unwrapped
 
@@ -240,7 +235,7 @@ class RslRlVecEnvWrapper(EnvWrapperMixin, VecEnv, gym.Env):
         return self.unwrapped.episode_length_buf
 
     @episode_length_buf.setter
-    def episode_length_buf(self, value: torch.Tensor) -> None:  # type: ignore
+    def episode_length_buf(self, value: torch.Tensor) -> None:
         self.unwrapped.episode_length_buf = value
 
     def seed(self, seed: int) -> int:
@@ -253,11 +248,11 @@ class RslRlVecEnvWrapper(EnvWrapperMixin, VecEnv, gym.Env):
 
     def get_observations(self) -> TensorDict:
         obs_dict = self.unwrapped.observation_manager.compute()
-        return TensorDict(cast(dict[str, Any], obs_dict), batch_size=[self.num_envs])
+        return TensorDict(cast(dict[str, Any], obs_dict), batch_size=[self.num_envs], device=self.device)
 
     def reset(self) -> tuple[TensorDict, dict]:
         obs_dict, extras = self.unwrapped.reset()
-        return TensorDict(cast(dict[str, Any], obs_dict), batch_size=[self.num_envs]), extras
+        return TensorDict(cast(dict[str, Any], obs_dict), batch_size=[self.num_envs], device=self.device), extras
 
     def step(self, actions: torch.Tensor) -> tuple[TensorDict, torch.Tensor, torch.Tensor, dict]:
         obs_dict, rew, terminated, truncated, extras = self.unwrapped.step(self._clamp_actions(actions))
@@ -273,9 +268,11 @@ class RslRlVecEnvWrapper(EnvWrapperMixin, VecEnv, gym.Env):
         # bootstrap), as a TensorDict like the observations; Eden's env publishes it as a dict under
         # "final_observations", which Eden's own algorithms keep reading. No copy: both hold the same tensors.
         if (final_obs := extras.get("final_observations")) is not None:
-            extras[FINAL_OBS_KEY] = TensorDict(cast(dict[str, Any], final_obs), batch_size=[self.num_envs])
+            extras[FINAL_OBS_KEY] = TensorDict(
+                cast(dict[str, Any], final_obs), batch_size=[self.num_envs], device=self.device
+            )
         return (
-            TensorDict(cast(dict[str, Any], obs_dict), batch_size=[self.num_envs]),
+            TensorDict(cast(dict[str, Any], obs_dict), batch_size=[self.num_envs], device=self.device),
             rew,
             dones,
             extras,
@@ -323,7 +320,9 @@ class DDPRunnerMixin:
         # ``OnPolicyRunner.save`` still uses for the periodic-checkpoint
         # path that runs on every rank).
         if self.is_distributed and self.gpu_global_rank != 0:
-            self.logger.process_env_step = lambda *_a, **_k: None
+            logger = getattr(self, "logger", None)
+            if logger is not None:
+                logger.process_env_step = lambda *_a, **_k: None
 
     def _configure_multi_gpu(self) -> None:
         self.gpu_world_size = eden_dist.get_world_size()
@@ -380,7 +379,7 @@ class MotionWeightCurriculumMixin:
         # ``ep_extras[0]``; mimic summaries are populated post-drain, so they're
         # absent from the first iter's ``ep_extras[0]`` and would be silently
         # dropped. Push them to ``wandb.run`` directly here.
-        iter_count = [getattr(self, "current_learning_iteration", 0)]
+        iter_count = [next_start_iteration(self)]
 
         def update_with_curriculum(*update_args, **update_kwargs):
             result = original_update(*update_args, **update_kwargs)
@@ -441,7 +440,7 @@ class ProgressFileMixin:
         # Target iteration count for this call, so a poller can compute % complete. rsl_rl runs
         # `num_learning_iterations` iterations from the current one (nonzero after a resume).
         num_iters = args[0] if args else kwargs.get("num_learning_iterations", 0)
-        total_iterations = int(getattr(self, "current_learning_iteration", 0)) + int(num_iters or 0)
+        total_iterations = next_start_iteration(self) + int(num_iters or 0)
 
         def log_then_write(*log_args, **log_kwargs):
             result = original_log(*log_args, **log_kwargs)
@@ -475,7 +474,7 @@ class ProgressFileMixin:
             best_mean_reward[0] = mean_reward
         progress = {
             "status": status,
-            "iteration": int(self.current_learning_iteration),
+            "iteration": current_iteration(self),
             "total_iterations": total_iterations,
             "total_timesteps": int(logger.tot_timesteps),
             "mean_reward": mean_reward,
@@ -644,8 +643,8 @@ class CheckpointRetentionMixin:
     background (wandb symlinks it into its run directory), so deleting it right after its save could lose the upload.
     The last save comes seconds after the one before it at the end of ``learn``. So while uploading, one checkpoint more
     is kept during training (each is deleted a full save interval after the next one began uploading), and the extra
-    one goes once ``learn`` returns with the uploads done: when wandb's run has finished (rsl_rl's ``learn`` finishes
-    it on rsl-rl-lib >= 4). Otherwise, as under rsl-rl-lib 3 or with neptune, that one extra checkpoint stays.
+    one goes once ``learn`` returns with the uploads done: when wandb's run has finished. With neptune, that one extra
+    checkpoint stays.
     """
 
     _last_saved_checkpoint: str | None = None
@@ -748,7 +747,7 @@ class EnvStateCheckpointMixin:
     """
 
     def load(self, path: str, *args, **kwargs):  # type: ignore[no-untyped-def]
-        iteration_before = getattr(self, "current_learning_iteration", 0)
+        iteration_before = current_iteration(self)
         infos = super().load(path, *args, **kwargs)  # type: ignore[misc]
         source = infos.get(CONVERTED_FROM_INFOS_KEY) if isinstance(infos, dict) else None
         self._restore_env_state(infos, iteration_before, path=source or path)
@@ -757,7 +756,7 @@ class EnvStateCheckpointMixin:
     def save(self, path: str, infos: dict | None = None) -> None:
         record = {
             "task": config_qualname(self.env.unwrapped.config),  # type: ignore[attr-defined]
-            "iteration": int(getattr(self, "current_learning_iteration", 0)),
+            "iteration": current_iteration(self),
             "env": self.env.unwrapped.state_dict(),  # type: ignore[attr-defined]
         }
         super().save(path, {**(infos or {}), ENV_STATE_INFOS_KEY: record})  # type: ignore[misc]
@@ -766,7 +765,7 @@ class EnvStateCheckpointMixin:
         env = self.env.unwrapped  # type: ignore[attr-defined]
         if not env.training:
             return
-        iteration = int(getattr(self, "current_learning_iteration", 0))
+        iteration = current_iteration(self)
         record = infos.get(ENV_STATE_INFOS_KEY) if isinstance(infos, dict) else None
         restarts = (
             "so env.common_step_counter restarts at 0: step-scheduled curricula and events start over from their "
@@ -862,31 +861,14 @@ def _sibling_config_qualname(checkpoint: str) -> tuple[str | None, str | None]:
         return None, f"could not be read ({type(exc).__name__}: {exc})"
 
 
-class SaveBeforeLearnMixin:
-    """Let a runner save a checkpoint before ``learn()`` under rsl-rl-lib 4.x.
-
-    rsl-rl-lib 4.x creates ``Logger.writer`` only in ``init_logging_writer()``, which ``learn()`` calls, while its
-    ``OnPolicyRunner.save()`` reads it to decide on an upload. So a save before ``learn()`` (a script writing out an
-    initial checkpoint) raises ``AttributeError`` there, and under no other release. This sets the attribute to
-    ``None`` once the runner is built, which is what 3.x, 5.x and 6.x start with: no writer yet, so nothing to upload.
-    ``init_logging_writer()`` replaces it as usual. A logger that already has a ``writer`` is left alone.
-    """
-
-    def __init__(self, *args, **kwargs) -> None:
-        super().__init__(*args, **kwargs)
-        logger = getattr(self, "logger", None)
-        if logger is not None and not hasattr(logger, "writer"):
-            logger.writer = None
-
-
 class StockNanCheckGuardMixin:
     """Refuse a run whose ``check_for_nan`` rsl_rl's own training loop cannot make, before its first step.
 
-    rsl-rl-lib 6.0's NaN check fails on an observation group whose terms are not concatenated
+    rsl-rl-lib 6.x's NaN check fails on an observation group whose terms are not concatenated
     (:func:`~eden.envs.wrappers.rsl_rl_compat.stock_nan_check_reads_nested_groups`), and only at the end of the first
     rollout, with an ``AttributeError`` inside rsl_rl that names no group. This names the groups and the two settings
     that avoid it as ``learn()`` starts. Composed only by the runners that run ``OnPolicyRunner.learn``, the loop
-    that makes the check: 6.0's ``DistillationRunner.learn`` makes none, and a runner that owns its loop, such as the
+    that makes the check: ``DistillationRunner.learn`` makes none, and a runner that owns its loop, such as the
     RMA depth student, makes its own (:func:`~eden.envs.wrappers.rsl_rl_compat.record_env_step_nonfinite`), which
     reads such groups.
     """
@@ -902,13 +884,13 @@ class StockNanCheckGuardMixin:
                     "whose terms are not concatenated (ObservationGroupOptions.concatenate_terms=False): it would stop "
                     "training at the end of the first rollout with AttributeError: 'int' object has no attribute 'to'. "
                     "Fix: set concatenate_terms=True on those groups, or runner_options.check_for_nan=False to train "
-                    "without the check. rsl-rl-lib 5.x's check reads such groups."
+                    "without the check."
                 )
         return super().learn(*args, **kwargs)  # type: ignore[misc]
 
 
 #: What Eden adds to every rsl_rl runner it builds, in MRO order: ``progress.json``, the agent log theme, checkpoint
-#: retention, the env state in each checkpoint, and saving before ``learn()`` on rsl-rl-lib 4.x. The runners for other
+#: retention, the env state in each checkpoint, and masked-reset log filtering. The runners for other
 #: rsl_rl-based learners (FlashSAC's ``OffPolicyRunner``, SuperMimic's, the RMA depth student's) compose the same tuple,
 #: so a feature added here reaches every learner.
 #:
@@ -922,12 +904,49 @@ class StockNanCheckGuardMixin:
 #: restore the env state; ``eden deploy`` builds a stock ``OnPolicyRunner``, whose eval env would not restore it either.
 #: :class:`MotionWeightCurriculumMixin` is not in the tuple: it steps the curriculum once per PPO iteration (a rollout
 #: of ``num_steps_per_env`` steps), which is not what an off-policy iteration is.
+class MaskedResetLogFilterMixin:
+    """Drop zero-reset ``ep_extras`` entries once per iteration when ``MaskedSceneResetFastPath`` is active.
+
+    The sync-free masked reset emits ``extras["log"]`` on every step (avoiding a per-step
+    ``reset_buf.any()`` GPU->CPU sync). ``rsl_rl``'s ``Logger.log()`` averages every dict in
+    ``ep_extras``, so without filtering, steps with 0 terminated envs would dilute logged
+    ``Episode_Reward/*`` averages toward zero. Filtering once per iteration against the
+    ``done_mask``s ``Logger.process_env_step`` already collected keeps logging exact at zero
+    per-step sync cost.
+    """
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        logger = getattr(self, "logger", None)
+        env = getattr(self, "env", None)
+        unwrapped = getattr(env, "unwrapped", None)
+        if logger is None or getattr(unwrapped, "_masked_reset", None) is None:
+            return
+        orig_log = logger.log
+
+        def _filtered_log(*log_args, **log_kwargs):
+            pending = getattr(logger, "_pending_sums", None)
+            ep_extras = getattr(logger, "ep_extras", None)
+            if ep_extras and pending is None:
+                warn_once(
+                    "MaskedResetLogFilterMixin: rsl_rl Logger has no '_pending_sums' attribute; "
+                    "zero-reset ep_extras entries cannot be filtered, so logged Episode_Reward/* averages "
+                    "may be diluted. Set CudaGraphOptions(fast_masked_reset=False) to disable fast masked reset."
+                )
+            elif pending and ep_extras and len(pending) == len(ep_extras):
+                has_done = torch.stack([mask.any() for mask, _ in pending]).tolist()
+                logger.ep_extras = [info for info, fired in zip(ep_extras, has_done) if fired]
+            return orig_log(*log_args, **log_kwargs)
+
+        logger.log = _filtered_log
+
+
 EDEN_RUNNER_MIXINS = (
     ProgressFileMixin,
     AgentIterationLogMixin,
     CheckpointRetentionMixin,
     EnvStateCheckpointMixin,
-    SaveBeforeLearnMixin,
+    MaskedResetLogFilterMixin,
 )
 
 
@@ -977,18 +996,11 @@ _STD_TYPE_HEADS = ("actor", "teacher", "student")
 def _detect_std_type(runner_dict: dict) -> str | None:
     """Find the destination Gaussian std parameterisation in a runner dict.
 
-    Returns 'scalar', 'log', or None if unknown. Handles rsl_rl v3 / v4 / v5 and v6
-    layouts produced by :func:`translate_runner_dict`, for PPO and distillation:
-
-    - v5, v6:       ``runner_dict[head]["distribution_cfg"]["std_type"]``
-    - v4:           ``runner_dict[head]["noise_std_type"]`` (the v4 translator
-                    pops ``distribution_cfg`` and writes the flat noise params)
-    - v3:           ``runner_dict["policy"]["noise_std_type"]``
-
-    where ``head`` is ``actor`` (PPO), else ``teacher`` then ``student``
-    (distillation). A teacher usually has no distribution — it is run
-    deterministically — and then drops the converted ``std`` under
-    ``strict=False``, so the student's parameterisation is a safe stand-in.
+    Returns ``'scalar'``, ``'log'``, or ``None`` if unknown. Reads
+    ``runner_dict[head]["distribution_cfg"]["std_type"]`` where ``head`` is ``actor`` (PPO), else
+    ``teacher`` then ``student`` (distillation). A teacher usually has no distribution — it is run
+    deterministically — and then drops the converted ``std`` under ``strict=False``, so the student's
+    parameterisation is a safe stand-in.
     """
     for head in _STD_TYPE_HEADS:
         model = runner_dict.get(head)
@@ -997,11 +1009,6 @@ def _detect_std_type(runner_dict: dict) -> str | None:
         dist = model.get("distribution_cfg")
         if isinstance(dist, dict) and isinstance(dist.get("std_type"), str):
             return dist["std_type"]
-        if isinstance(model.get("noise_std_type"), str):
-            return model["noise_std_type"]
-    policy = runner_dict.get("policy")
-    if isinstance(policy, dict) and isinstance(policy.get("noise_std_type"), str):
-        return policy["noise_std_type"]
     return None
 
 
@@ -1044,11 +1051,10 @@ def _refuse_unconvertible_legacy_keys(index: dict, path: str) -> None:
         raise RuntimeError(
             f"Legacy checkpoint {path} is an rsl-rl-lib 3.x distillation checkpoint (its 'model_state_dict' "
             f"holds {found}), which Eden does not convert: 3.x saved one optimizer over student, teacher and "
-            f"std together, while 4.x to 6.x Distillation.load restores a student-only optimizer from "
+            f"std together, while rsl-rl-lib >= 6.1 Distillation.load restores a student-only optimizer from "
             f"'optimizer_state_dict', so a converted file could not resume. Nothing was converted or loaded. "
-            f"It replays under rsl-rl-lib 3.x, which Eden's 'rsl-rl-lib>=3.0' pin admits; another 4.x to 6.x "
-            f"release will not read it either. Under 4.x to 6.x, re-run the distillation with its teacher "
-            f"bootstrapped from the RL checkpoint that trained it."
+            f"Re-run the distillation under rsl-rl-lib >= 6.1 with its teacher bootstrapped from the RL "
+            f"checkpoint that trained it."
         )
     raise RuntimeError(
         f"Legacy checkpoint {path} has 'model_state_dict' keys the legacy converter does not recognise: "
@@ -1056,8 +1062,7 @@ def _refuse_unconvertible_legacy_keys(index: dict, path: str) -> None:
         f"{', '.join(f'{prefix}.*' for prefix in _LEGACY_KEY_PREFIXES)}, and a bare "
         f"{' / '.join(map(repr, _LEGACY_BARE_KEYS))}). Converting anyway would drop those weights and load "
         f"a partly random policy under strict=False, so nothing was converted or loaded — and deleting the "
-        f"keys to get past this check does exactly that. This is a layout the converter lacks, not an "
-        f"rsl-rl-lib 4.x to 6.x version to install: replay the file under the rsl-rl-lib 3.x that wrote it, "
+        f"keys to get past this check does exactly that. Retrain the policy under rsl-rl-lib >= 6.1, "
         f"or map those keys in eden.envs.wrappers.rsl_rl_env._maybe_convert_legacy_checkpoint."
     )
 
@@ -1099,14 +1104,13 @@ def _refuse_legacy_into_a_non_mlp_model(runner, path: str) -> None:
 
 def _undetectable_std_type_error(runner_dict: dict, checkpoint: str) -> RuntimeError:
     """The error for a legacy checkpoint whose destination std parameterisation the runner dict never states."""
-    present = [head for head in (*_STD_TYPE_HEADS, "policy") if isinstance(runner_dict.get(head), dict)]
+    present = [head for head in _STD_TYPE_HEADS if isinstance(runner_dict.get(head), dict)]
     return RuntimeError(
         f"Checkpoint {checkpoint} is in the pre-split legacy layout (one 'model_state_dict'), and "
         f"converting it needs the std parameterisation of the model its actor weights load into "
         f"('actor' for PPO; 'teacher', else 'student', for distillation), which the runner dict "
-        f"does not state: none of the heads {list(_STD_TYPE_HEADS)} has "
-        f"distribution_cfg.std_type (rsl-rl-lib 5.x and 6.x) or noise_std_type (4.x), and no 'policy' has "
-        f"noise_std_type (3.x). Heads present: {present or 'none'}; runner dict keys: "
+        f"does not state: none of the heads {list(_STD_TYPE_HEADS)} has distribution_cfg.std_type. "
+        f"Heads present: {present or 'none'}; runner dict keys: "
         f"[{', '.join(sorted(map(str, runner_dict)))}]. This is not an rsl-rl-lib version mismatch, "
         f"so installing another version will not help. Either give that head a "
         f"distribution_cfg=RslRlGaussianDistributionOptions(std_type=...), or convert the file "
@@ -1279,7 +1283,7 @@ def _audited_heads(runner, ckpt: dict) -> list[tuple[str, str]]:
     return [("student", "student_state_dict"), teacher]
 
 
-def _audit_rsl_rl_checkpoint_keys(runner, checkpoint_path: str, device) -> list[str] | None:
+def _audit_rsl_rl_checkpoint_keys(runner, checkpoint_path: str) -> list[str] | None:
     """Log a summary of key mismatches between checkpoint and runner models.
 
     rsl_rl's ``runner.load`` uses ``load_state_dict(..., strict=False)``,
@@ -1348,18 +1352,12 @@ def _audit_rsl_rl_checkpoint_keys(runner, checkpoint_path: str, device) -> list[
 
 
 def _runner_uses_split_policy(runner) -> bool:
-    """True when the runner's alg uses the split-module layout (rsl-rl-lib 4.x to 6.x).
+    """True when the runner's alg uses rsl-rl-lib's split-module layout (``alg.actor`` or ``alg.student``).
 
-    Version map (the ``rsl-rl-lib>=3.0`` pin spans both): **3.x** algs hold a
-    single ``alg.policy`` module and save/load a native ``model_state_dict``
-    (``load()`` has no ``strict``); the **4.x to 6.x** releases split the
-    modules — PPO into ``alg.actor``/``alg.critic``, Distillation into
-    ``alg.student``/``alg.teacher`` — save ``actor_state_dict``/... keys, and
-    their ``load()`` accepts ``strict``. The legacy-checkpoint conversion and
-    key audit only make sense on the split layout; "legacy"-converting a
-    native 3.x checkpoint would break it. The probe is structural (instance
-    attributes, not package metadata) because the layout boundary is invisible
-    to a major-version check and varies per algorithm class.
+    Stock PPO / Distillation (and subclasses such as AmpPPO, MuonPPO, RmaPPO) hold separate ``actor``/``critic`` or
+    ``student``/``teacher`` modules and save ``actor_state_dict``/... keys; custom single-module algorithms such as
+    ``HIMPPO`` hold one ``actor_critic`` module and save their own layout. The legacy 3.x MLP checkpoint converter and
+    per-head key audit only apply to split-module algorithms.
     """
     return getattr(runner.alg, "actor", None) is not None or getattr(runner.alg, "student", None) is not None
 
@@ -1369,7 +1367,7 @@ def _runner_uses_split_policy(runner) -> bool:
 # drift apart the first time either is edited.
 RSL_RL_LAYOUT_SPLIT = (
     "rsl-rl-lib 3.x saves a single 'model_state_dict'; "
-    "4.x to 6.x split it into 'actor_state_dict' + 'critic_state_dict'"
+    "rsl-rl-lib >= 4 splits it into 'actor_state_dict' + 'critic_state_dict'"
 )
 
 
@@ -1501,8 +1499,8 @@ def _rsl_rl_checkpoint_format_error(
         f"Checkpoint {source}{via} {provenance} and has top-level keys "
         f"[{', '.join(keys)}], but the installed rsl-rl-lib "
         f"(version {_installed_rsl_rl_version() or 'unknown'}) expects {missing!r}. "
-        f"{RSL_RL_LAYOUT_SPLIT}, and Eden's 'rsl-rl-lib>=3.0' pin admits both — so install "
-        f"a version matching the one that trained this checkpoint to replay it."
+        f"{RSL_RL_LAYOUT_SPLIT}; Eden requires rsl-rl-lib >= 6.1 (migrating legacy 3.x MLP "
+        f"checkpoints automatically). Retrain or convert the checkpoint to the current layout."
     )
 
 
@@ -1510,8 +1508,9 @@ def _load_parameters(runner) -> set[str]:
     """The keyword names ``runner.load`` accepts, read through the overrides that pass theirs on as ``**kwargs``.
 
     A mixin's ``load(self, path, *args, **kwargs)`` (:class:`EnvStateCheckpointMixin`) accepts whatever the ``load``
-    below it in the MRO does, so the first ``load`` without ``**kwargs`` names them: rsl-rl-lib 3.x's has no
-    ``strict``, 4.x to 6.x's do. An instance attribute ``load`` is read as it is.
+    below it in the MRO does, so the first ``load`` without ``**kwargs`` names them: stock ``OnPolicyRunner.load``
+    accepts ``strict``, while custom runners such as ``RmaDepthDistillationRunner`` may not. An instance attribute
+    ``load`` is read as it is.
     """
     if "load" in vars(runner):
         return set(inspect.signature(runner.load).parameters)
@@ -1526,14 +1525,11 @@ def _load_parameters(runner) -> set[str]:
 
 
 def load_runner_checkpoint(runner, checkpoint: str) -> None:
-    """``runner.load`` across rsl-rl-lib versions (the ``>=3.0`` pin spans both layouts).
+    """Load ``checkpoint`` into ``runner``, converting legacy 3.x MLP checkpoints and auditing keys.
 
-    On split-module rsl_rl (4.x to 6.x — see :func:`_runner_uses_split_policy`)
-    the checkpoint is first routed through the legacy converter (``std``/key
-    remapping) and the pre-load key audit; single-module 3.x loads its native
-    ``model_state_dict`` directly. ``strict=False`` is passed only where
-    ``load()`` supports it (the split era); 3.x's ``load`` has no ``strict``
-    and surfaces mismatches itself.
+    On split-module algorithms (:func:`_runner_uses_split_policy`) the checkpoint is first routed through the legacy
+    3.x MLP converter (``std``/key migration) and pre-load key audit; single-module algorithms (such as ``HIMPPO``)
+    load their native checkpoint layout directly. ``strict=False`` is passed only when ``runner.load`` accepts it.
 
     Parameters
     ----------
@@ -1578,7 +1574,7 @@ def load_runner_checkpoint(runner, checkpoint: str) -> None:
         # would otherwise swallow. Purely informational; load proceeds either
         # way so a mismatched key still results in a partially-loaded policy
         # (just one the user knows about).
-        loaded_keys = _audit_rsl_rl_checkpoint_keys(runner, load_path, device)
+        loaded_keys = _audit_rsl_rl_checkpoint_keys(runner, load_path)
     try:
         if "strict" in _load_parameters(runner):
             runner.load(load_path, map_location=device, strict=False)

@@ -20,22 +20,20 @@ import genesis as gs
 import numpy as np
 import torch
 import trimesh
-from genesis.engine.entities.base_entity import Entity
+from genesis.engine.entities.base_entity import Entity, EntityDescription
 from genesis.engine.entities.rigid_entity.description import RigidEntityDescription
-from genesis.options.surfaces import Surface
 from genesis.utils import element as gs_element
 from genesis.utils import mesh as gs_mesh
 
 from eden.engine.solvers.nedo import morphs as nedo_morphs
-from eden.engine.solvers.nedo import rigid_model
 from eden.engine.solvers.nedo.model import ClothMesh, SolidMesh
-from eden.engine.solvers.nedo.specs import NedoClothGrid, NedoSoftGrid
+from eden.engine.solvers.nedo.rigid import model as rigid_model
+from eden.engine.solvers.nedo.specs import NedoClothGrid, NedoMesh, NedoSoftGrid
 
 if TYPE_CHECKING:
     from genesis.engine.scene import Scene
 
     from eden.engine.solvers.nedo.solver import NedoSolver
-    from eden.engine.solvers.nedo.specs import NedoClothSpec, NedoRigidSpec, NedoSolidSpec
 
 
 class NedoEntity(Entity):
@@ -47,24 +45,33 @@ class NedoEntity(Entity):
     :class:`NedoSolidEntity` from the spec.
     """
 
+    _description_cls = EntityDescription
+
     def __init__(
         self,
         idx: int,
         scene: "Scene",
         solver: "NedoSolver",
-        surface: Surface,
-        spec: "NedoClothSpec | NedoSolidSpec",
+        desc: EntityDescription,
         idx_in_solver: int,
         particle_start: int,
     ):
-        super().__init__(idx, scene, solver, surface, spec)
+        super().__init__(idx, scene, solver, desc)
         self._idx_in_solver = idx_in_solver
         self._particle_start = particle_start
         try:
-            mesh = self._make_mesh()
-        except ValueError as error:
+            if isinstance(self._morph, NedoMesh):
+                mesh = self._morph.mesh
+                expected = ClothMesh if isinstance(self, NedoClothEntity) else SolidMesh
+                if not isinstance(mesh, expected):
+                    raise TypeError(
+                        f"{type(self.material).__name__} requires {expected.__name__}, got {type(mesh).__name__}."
+                    )
+            else:
+                mesh = self._make_mesh()
+        except (TypeError, ValueError) as error:
             gs.raise_exception_from(f"NeDO entity '{self.name}' cannot be simulated: {error}", error)
-        self._mesh = self._fix_particles(mesh, spec.fixed_particles)
+        self._mesh = self._fix_particles(mesh, self._spec.fixed_particles)
 
     def _get_morph_identifier(self) -> str:
         return f"nedo_{type(self._morph).__name__.lower()}"
@@ -136,17 +143,20 @@ class NedoEntity(Entity):
         """Set the external forces on the particles in N, held until they are set again."""
         self._solver.set_particles_external_force(force, self._particles_idx, envs_idx)
 
-    def _solver_particles_idx(self, particle_idx) -> "torch.Tensor | np.ndarray":
+    def _solver_particles_idx(self, particle_idx, *, check_device: bool = False) -> "torch.Tensor | np.ndarray":
         """Indices among the solver's particles of some of this entity's, all of them if None.
 
         Indices on the host are checked and stay there: Genesis' setters index with them reading nothing back from the
-        device. A torch tensor on the device is offset there, unchecked, so that this reads nothing back either
-        (Genesis' setters still read back a device index of one element).
+        device. A torch tensor on the device is offset there, unchecked unless ``check_device`` is True, so that this
+        reads nothing back either (Genesis' setters still read back a device index of one element).
         """
         if particle_idx is None:
             return self._particles_idx
         if isinstance(particle_idx, torch.Tensor) and particle_idx.device.type != "cpu":
-            return particle_idx.to(gs.tc_int) + self.particle_start
+            if particle_idx.dtype == torch.bool:
+                gs.raise_exception(f"`particle_idx` takes integer indices, got boolean tensor {particle_idx!r}.")
+            if not check_device:
+                return particle_idx.to(gs.tc_int) + self.particle_start
         idx = np.asarray(particle_idx.cpu() if isinstance(particle_idx, torch.Tensor) else particle_idx)
         if not np.issubdtype(idx.dtype, np.integer):
             gs.raise_exception(f"`particle_idx` takes integer indices, got {particle_idx!r}.")
@@ -155,7 +165,7 @@ class NedoEntity(Entity):
                 f"`particle_idx` {idx.flatten().tolist()[:10]} is out of the {self.n_particles} particles of NeDO "
                 f"entity '{self.name}' [0, {self.n_particles}): it indexes the entity's own particles."
             )
-        return idx + self.particle_start
+        return idx.astype(np.int64, copy=False) + self.particle_start
 
     @gs.assert_built
     def get_pin_targets(self, particle_idx=None, envs_idx=None) -> torch.Tensor:
@@ -190,7 +200,7 @@ class NedoEntity(Entity):
         particle_idx : None | int | array_like, shape (N,), optional
             Indices among this entity's particles, all of them if None. Defaults to None.
         """
-        self._solver.set_particles_pinned(pinned, self._solver_particles_idx(particle_idx))
+        self._solver.set_particles_pinned(pinned, self._solver_particles_idx(particle_idx, check_device=True))
 
     # ------------------------------------------------------------------------------------
     # ----------------------------------- properties -------------------------------------
@@ -204,6 +214,8 @@ class NedoEntity(Entity):
     @property
     def init_pos(self) -> np.ndarray:
         """(n_particles, 3) initial positions in m, where a reset puts the particles back."""
+        if isinstance(self._morph, NedoMesh) and self._morph.initial_positions is not None:
+            return np.asarray(self._morph.initial_positions, dtype=np.float32)
         return self._mesh.positions
 
     @property
@@ -326,7 +338,7 @@ class NedoRigidEntity(Entity):
 
     Genesis resolves the spec into a rigid description as the entity is added
     (``RigidEntityDescription.resolve``), and the links in the frames the morph authored
-    (:func:`~eden.engine.solvers.nedo.rigid_model.authored_links`), so a body NeDO cannot hold fails at
+    (:func:`~eden.engine.solvers.nedo.rigid.model.authored_links`), so a body NeDO cannot hold fails at
     ``scene.add_entity``. The solver builds the scene's bodies from :attr:`source` at ``scene.build``.
 
     Poses read and write the link frames (the authored origin of each link, not its centre of mass), positions in m and
@@ -335,36 +347,35 @@ class NedoRigidEntity(Entity):
     environments and ``(n_envs, n_links, k)`` otherwise, ``n_links`` counting the bodies of the entity.
     """
 
+    _description_cls = RigidEntityDescription
+
     def __init__(
         self,
         idx: int,
         scene: "Scene",
         solver: "NedoSolver",
-        surface: Surface,
-        spec: "NedoRigidSpec",
+        desc: RigidEntityDescription,
         idx_in_solver: int,
         body_start: int,
-        rigid_options,
     ):
-        super().__init__(idx, scene, solver, surface, spec)
+        super().__init__(idx, scene, solver, desc)
         self._idx_in_solver = idx_in_solver
         self._body_start = body_start
         # Coordinates of the entity's revolute and prismatic joints among the solver's, set by the solver's build
         self._target_coords: torch.Tensor | None = None
-        self._description = RigidEntityDescription.resolve(self._spec, surface, rigid_options, False)
-        if self._description.equalities:
+        if self.desc.equalities:
             gs.raise_exception(
                 f"NeDO rigid entity '{self.name}' has equality constraints "
-                f"{[eq.name for eq in self._description.equalities]}, which NeDO bodies do not hold (Newton's joints "
+                f"{[eq.name for eq in self.desc.equalities]}, which NeDO bodies do not hold (Newton's joints "
                 "only). Remove them from the asset, or simulate the entity with the RigidSolver."
             )
-        links = rigid_model.authored_links(self._description)
+        links = rigid_model.rigid_links(self.desc)
         material = self.material
         self._source = rigid_model.RigidEntitySource(
             name=self.name,
             entity_idx=idx_in_solver,
             links=links,
-            kinematic=spec.kinematic,
+            kinematic=self._spec.kinematic,
             ke=material.contact_ke,
             kd=material.contact_kd,
             margin=material.contact_margin,
@@ -484,11 +495,11 @@ class NedoRigidEntity(Entity):
     @property
     def description(self) -> "RigidEntityDescription":
         """The rigid description Genesis resolved from the spec."""
-        return self._description
+        return self.desc
 
     @property
     def source(self) -> "rigid_model.RigidEntitySource":
-        """What the solver's build hands to :func:`~eden.engine.solvers.nedo.rigid_model.build_rigid_model`."""
+        """What the solver's build hands to :func:`~eden.engine.solvers.nedo.rigid.model.build_rigid_model`."""
         return self._source
 
     @property

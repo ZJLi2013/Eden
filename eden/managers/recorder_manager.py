@@ -23,6 +23,8 @@ if TYPE_CHECKING:
 
 
 class RecorderTerm(ConfigurableTermBase[RecorderTermOptions]):
+    """Base class for recorder terms capturing episode data via ``record_*`` lifecycle hooks."""
+
     def compute(self, *args, **kwargs):
         """RecorderTerm does not use compute(); recording is driven by record_* hooks."""
         raise NotImplementedError("RecorderTerm uses record_* methods instead of compute().")

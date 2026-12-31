@@ -560,10 +560,8 @@ def _solve_swing_foot_ik(
 
 def _align_stance_foot(
     robot: "RigidEntity",
-    profile: BipedalIKProfile,
     q_start: np.ndarray,
     q_end: np.ndarray,
-    swing_side: str,
     stance_link_idx: int,
     stance_local_offset: np.ndarray,
 ) -> np.ndarray:
@@ -724,7 +722,7 @@ def generate_start_transition(
             swing_link, swing_off, swing_idx = left_link, left_off, left_idx
             stance_link, stance_off, stance_idx = right_link, right_off, right_idx
 
-        q_end_aligned = _align_stance_foot(robot, profile, q_step_start, q_first, swing_side, stance_idx, stance_off)
+        q_end_aligned = _align_stance_foot(robot, q_step_start, q_first, stance_idx, stance_off)
 
         # Foot start/end world poses at the step boundaries.
         _set_qpos(robot, q_step_start)

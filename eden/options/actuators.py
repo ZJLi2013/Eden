@@ -183,7 +183,11 @@ class Unitree5020_16_DOUBLE(Unitree5020_16):
     EFFORT_LIMIT: ClassVar[float] = Unitree5020_16.EFFORT_LIMIT * 2
     STATIC_FRICTION: ClassVar[float] = Unitree5020_16.STATIC_FRICTION * 2
     DYNAMIC_FRICTION: ClassVar[float] = Unitree5020_16.DYNAMIC_FRICTION * 2
-    ROTOR_INERTIA: ClassVar[tuple[float, float, float]] = tuple(2.0 * r for r in Unitree5020_16.ROTOR_INERTIA)
+    ROTOR_INERTIA: ClassVar[tuple[float, float, float]] = (
+        Unitree5020_16.ROTOR_INERTIA[0] * 2.0,
+        Unitree5020_16.ROTOR_INERTIA[1] * 2.0,
+        Unitree5020_16.ROTOR_INERTIA[2] * 2.0,
+    )
 
 
 class Unitree4010_25(ActuatorSpecOptions):

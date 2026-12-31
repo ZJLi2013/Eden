@@ -55,7 +55,7 @@ from eden.extensions.policies.homie.policy import homie_g1_robot
 from eden.learning.wrappers.rsl_rl.him import HIMPPOAlgorithmOptions
 from eden.managers.modifiers.actions import ActionDelay, Compose
 from eden.managers.modifiers.observations import UniformNoise
-from eden.options import ObservationGroupOptions
+from eden.options import CudaGraphOptions, ObservationGroupOptions
 from eden.options.learning.rsl_rl import (
     RslRlActorOptions,
     RslRlCriticOptions,
@@ -162,6 +162,7 @@ class HomieLocomotionConfig(EdenRLConfig):
         # The HIM estimator's target is the true *next* critic observation, which at an episode
         # boundary is the pre-reset one HIMPPO reads from extras["final_observations"].
         record_final_observations=True,
+        cuda_graph_options=CudaGraphOptions(require_cuda=False),
     )
 
     # Low-friction ground so the robot's randomized coefficient always wins Genesis' max-combine

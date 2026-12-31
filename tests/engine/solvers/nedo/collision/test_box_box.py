@@ -20,12 +20,11 @@ import pytest
 import torch
 
 from eden.engine.solvers.nedo.collision.rigid_pairs import NEWTON_BOX
-from tests.engine.solvers.nedo.collision.test_rigid_pairs import (  # noqa: F401
-    PROGRESS,
-    RECORD_KEYS,
-    Model,
-    genesis_on_cpu,
-)
+from eden.utils.geom import axis_angle_to_quat, quat_to_R
+from tests.engine.solvers.nedo.collision.test_rigid_pairs import PROGRESS, RECORD_KEYS, Model
+from tests.engine.solvers.nedo.rigid.examples import xyzw_to_wxyz_pose
+
+pytestmark = pytest.mark.usefixtures("genesis_on_cpu_debug")
 
 CASES = PROGRESS / "recordings" / "box_box_cases" / "cpu-fp32.pt"
 #: The case kinds of ``tools/record_box_box_cases.py``, in its order.
@@ -48,7 +47,7 @@ def cases() -> dict:
     arrays = {
         "shape_type": get("model/shape_type"),
         "shape_body": get("model/shape_body"),
-        "shape_transform": get("model/shape_transform"),
+        "shape_transform": xyzw_to_wxyz_pose(get("model/shape_transform")),
         "shape_scale": get("model/shape_scale"),
         "shape_margin": get("model/shape_margin"),
         "shape_gap": get("model/shape_gap"),
@@ -60,12 +59,13 @@ def cases() -> dict:
     }
     order = get("rigidc/canonical_order")
     reference = {key: get(f"rigidc/{key}")[order] for key in ("shape0", "shape1", *RECORD_KEYS)}
+    body_q = xyzw_to_wxyz_pose(get("body_q"))
     model = Model(arrays)
-    model.detect(get("body_q"))
+    model.detect(body_q)
     return {
         "arrays": arrays,
         "model": model,
-        "body_q": get("body_q"),
+        "body_q": body_q,
         "port": model.records(),
         "reference": reference,
         "case_of_body": get("case_of_body"),
@@ -116,7 +116,7 @@ def _two_boxes(half_a, half_b, margin: float = 0.0025, gap: float = 0.1) -> dict
     return {
         "shape_type": np.array([NEWTON_BOX, NEWTON_BOX]),
         "shape_body": np.array([0, 1]),
-        "shape_transform": np.tile([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0], (2, 1)),
+        "shape_transform": np.tile([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0], (2, 1)),
         "shape_scale": np.array([half_a, half_b], dtype=np.float64),
         "shape_margin": np.full(2, margin),
         "shape_gap": np.full(2, gap),
@@ -136,7 +136,7 @@ def test_flush_boxes_touch_at_the_corners_of_the_smaller_face(face_gap):
     half_a, half_b = (0.1, 0.1, 0.05), (0.04, 0.03, 0.02)
     model = Model(_two_boxes(half_a, half_b))
     height = half_a[2] + half_b[2] + face_gap
-    body_q = np.array([[0.2, -0.1, 0.3, 0.0, 0.0, 0.0, 1.0], [0.2, -0.1, 0.3 + height, 0.0, 0.0, 0.0, 1.0]])
+    body_q = np.array([[0.2, -0.1, 0.3, 1.0, 0.0, 0.0, 0.0], [0.2, -0.1, 0.3 + height, 1.0, 0.0, 0.0, 0.0]])
     model.detect(body_q)
     records = model.records()
     assert len(records["normal"]) == 4
@@ -150,14 +150,7 @@ def test_flush_boxes_touch_at_the_corners_of_the_smaller_face(face_gap):
 
 
 def _rotation(q: np.ndarray) -> np.ndarray:
-    x, y, z, w = q
-    return np.array(
-        [
-            [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
-            [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
-            [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
-        ]
-    )
+    return quat_to_R(np.asarray(q, dtype=np.float64))
 
 
 def _separating_axis_depth(half_a, half_b, pose_a, pose_b) -> tuple[float, np.ndarray]:
@@ -184,9 +177,9 @@ def test_deep_overlap_reports_the_separating_axis_depth():
     deepest record's skeleton points are that depth apart against the normal.
     """
     half_a, half_b = np.array([0.1, 0.07, 0.05]), np.array([0.06, 0.05, 0.04])
-    turn_a = np.array([0.0, 0.0, np.sin(0.2), np.cos(0.2)])
+    turn_a = axis_angle_to_quat(np.asarray(0.4, dtype=np.float64), np.array([0.0, 0.0, 1.0]))
     axis = np.array([1.0, 2.0, 0.5]) / np.linalg.norm([1.0, 2.0, 0.5])
-    turn_b = np.concatenate([axis * np.sin(0.35), [np.cos(0.35)]])
+    turn_b = axis_angle_to_quat(np.asarray(0.7, dtype=np.float64), axis)
     pose_a = np.concatenate([[0.1, 0.2, 0.3], turn_a])
     pose_b = np.concatenate([[0.1, 0.2, 0.3 + 0.09], turn_b])
     depth, axis_ab = _separating_axis_depth(half_a, half_b, pose_a, pose_b)
@@ -236,3 +229,26 @@ def test_box_box_detection_is_repeatable_and_batch_independent(cases):
         alone = records(single, poses[:, b])
         for key in ("shape0", "shape1", *RECORD_KEYS):
             np.testing.assert_array_equal(first[f"{key} {b}"], alone[f"{key} 0"], err_msg=f"{key} env {b}")
+
+
+def test_barely_touching_tilted_boxes_never_emit_zero_normal():
+    """Touching boxes with a tiny tilt (< 1e-6 rad, where MPR center-ties misses and GJK finds overlap) must never
+    produce a valid contact record with a zero normal.
+    """
+    half = 0.5
+    margin = 0.0025
+    tilt = 5.0e-7
+    arrays = _two_boxes((half, half, half), (half, half, half), margin=margin)
+    model = Model(arrays)
+    body_q = np.array(
+        [
+            [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, np.cos(tilt / 2), np.sin(tilt / 2), 0.0, 0.0],
+        ],
+        dtype=np.float32,
+    )
+    model.detect(body_q)
+    records = model.records()
+    assert len(records["normal"]) >= 1
+    norms = np.linalg.norm(records["normal"], axis=-1)
+    assert np.all(norms > 0.99), f"expected unit normals, got {records['normal']}"

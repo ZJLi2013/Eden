@@ -2,11 +2,35 @@
 
 from __future__ import annotations
 import torch
+import torch.nn as nn
 from hashlib import md5
 import os
 from genesis.utils.geom import quat_to_xyz
 
 from eden.managers import OBSERVATION_TERM_REGISTRY
+from eden.utils.torch import load_torchscript_archive_state_dict
+
+
+class _AMOAdapterNet(nn.Module):
+    """Pure-PyTorch reconstruction of ``amo_adapter_jit.pt``."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.model = nn.Sequential(
+            nn.Linear(12, 512),
+            nn.BatchNorm1d(512),
+            nn.LeakyReLU(0.01),
+            nn.Linear(512, 512),
+            nn.BatchNorm1d(512),
+            nn.LeakyReLU(0.01),
+            nn.Linear(512, 256),
+            nn.BatchNorm1d(256),
+            nn.LeakyReLU(0.01),
+            nn.Linear(256, 15),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.model(x)
 
 
 class AdapterWrapper:
@@ -34,8 +58,9 @@ class AdapterWrapper:
             # Return zeros if files missing (e.g. during dev/testing without weights)
             return
 
-        self.adapter = torch.jit.load(jit_path, map_location=self.device)
-        self.adapter.eval()
+        adapter = _AMOAdapterNet()
+        adapter.load_state_dict(load_torchscript_archive_state_dict(jit_path, map_location=self.device), strict=True)
+        self.adapter = adapter.to(self.device).eval()
         for param in self.adapter.parameters():
             param.requires_grad = False
 

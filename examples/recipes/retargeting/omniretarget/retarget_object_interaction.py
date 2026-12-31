@@ -242,7 +242,7 @@ def main(
         en.logger.info(f"Truncated to {num_frames} frames")
 
     smpl_scale = calculate_scale_factor(
-        task_name, dataset.metadata["human_height"], en.robots.G1Dofs29.metadata["robot_height"]
+        task_name, dataset.metadata["human_height"], en.robots.G1Dofs29.metadata.robot_height
     )
     en.logger.info(f"Scale factor: {smpl_scale:.4f}")
 

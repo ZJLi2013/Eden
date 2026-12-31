@@ -180,7 +180,7 @@ the home pose (a gripper welded onto its flange) and ignore pairs with the targe
 
 ## See also
 
-- [Planning and system identification](planning-and-sysid.md) — collision-free paths to a grasp (cuRobo, OMPL).
+- [Planning and system identification](planning-and-sysid.md) — collision-free paths to a grasp (`GenesisPlanner`).
 - [Scripted demonstrations](scripted-demos.md) — routines that execute grasps.
 - [Entities](entities.md) — `inverse_kinematics`, `detect_collision`, pose frames.
 - [Sensors and rendering](sensors-and-rendering.md) — cameras, segmentation and the batch renderer.

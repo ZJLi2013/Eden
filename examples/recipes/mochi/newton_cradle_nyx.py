@@ -54,9 +54,9 @@ PLINTH_SIZE = (0.92, 0.38, 0.04)
 # Polished steel. A metalness of 1 renders a near-black ball against anything but a bright environment, so
 # this keeps some diffuse lobe for the lights to land on. The reflections of the softboxes still read as
 # chrome.
-STEEL = {"metal_type": "aluminium", "color": (0.88, 0.89, 0.91), "roughness": 0.10, "metallic": 0.75}
+STEEL = {"color": (0.88, 0.89, 0.91), "roughness": 0.10, "metallic": 0.75}
 WIRE = gs.surfaces.Plastic(color=(0.82, 0.80, 0.76), roughness=0.5)
-FRAME = gs.surfaces.Metal(metal_type="aluminium", roughness=0.28, metallic=0.6, color=(0.62, 0.63, 0.65))
+FRAME = gs.surfaces.BSDF(roughness=0.28, metallic=0.6, color=(0.62, 0.63, 0.65))
 PLINTH = gs.surfaces.Plastic(color=(0.02, 0.02, 0.022), roughness=0.12)
 FLOOR = gs.surfaces.Plastic(color=(0.16, 0.16, 0.17), roughness=0.7)
 
@@ -216,7 +216,7 @@ def main():
     import _nyx
 
     _nyx.install()  # teach the plugin about the Mochi solver, before the scene is built
-    shade_pendulums(gs.surfaces.Metal(**STEEL), WIRE)
+    shade_pendulums(gs.surfaces.BSDF(**STEEL), WIRE)
 
     env_map = _nyx.studio_env_map()
     env = build(

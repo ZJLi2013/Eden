@@ -4,12 +4,14 @@ Upstream Genesis declares a solver's options as a field of its ``SceneOptions``;
 its options class lives here and :func:`eden.engine.solvers.mochi.hosting.install_mochi_solver` hands it to the solver.
 """
 
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 import genesis as gs
 from genesis.options.solvers import GravityMixin, KinematicVisOptions, TimeBasedMixin
-from genesis.typing import NonNegativeFloat, NonNegativeInt, PositiveFloat, PositiveInt, UnitInterval
+from genesis.typing import NonNegativeFloat, NonNegativeInt, PositiveFloat, PositiveInt
 from pydantic import Field, StrictBool
+
+from eden.engine.solvers.aero.options import AeroOptions
 
 
 class MochiOptions(GravityMixin, TimeBasedMixin):
@@ -44,8 +46,8 @@ class MochiOptions(GravityMixin, TimeBasedMixin):
         Absolute tolerance on the mass-weighted residual norm (unit acceleration under gravity gives a norm of order
         one). Defaults to 1e-3.
     newton_rel_tol : float, optional
-        Relative tolerance on the mass-weighted residual norm with respect to its value at the first iteration.
-        Defaults to 1e-6.
+        Relative tolerance on the mass-weighted residual norm with respect to its value at the first iteration. Set to
+        0 to disable the relative check. Defaults to 1e-6.
     explosion_control : bool, optional
         Whether a substep whose residual grows beyond `explosion_rel_tol` times its initial value or beyond
         `explosion_abs_tol` is flagged as diverged: the affected environment is reset to its previous pose with zero
@@ -57,15 +59,18 @@ class MochiOptions(GravityMixin, TimeBasedMixin):
         Residual growth factor above which the solve is considered diverged. Defaults to 1e4.
     linesearch_type : str, optional
         Step acceptance rule: "residual_norm" accepts the first trial whose residual norm does not exceed the current
-        one, "armijo" requires a sufficient decrease of the incremental potential (costs an extra energy assembly per
-        trial), "none" always takes the full Newton step. Defaults to "residual_norm".
+        one, "armijo" requires a sufficient decrease of the merit (incremental potential with non-potential work for
+        friction, contact damping and Newton-Euler inertia), "wolfe_weak" and "wolfe_strong" additionally enforce the
+        weak or strong Wolfe curvature condition (capped at the full Newton step, falling back to the longest Armijo
+        bracket if exhausted), "none" always takes the full Newton step. Defaults to "residual_norm".
     n_linesearch_iterations : int, optional
-        Maximum number of step reductions (by `linesearch_alpha`) per Newton iteration. The last trial is kept even
-        if it did not improve. Defaults to 4.
+        Maximum number of step trials per Newton iteration. The last trial is kept even if it did not improve (for
+        Wolfe searches, the longest lower-bounded Armijo trial is taken if one was found). Explosion control still
+        applies to the final trial. Defaults to 4.
     linesearch_alpha : float, optional
         Step size reduction factor between two line search trials. Defaults to 0.5.
     linesearch_wolfe1 : float, optional
-        Sufficient decrease parameter of the Armijo rule. Defaults to 1e-4.
+        Sufficient decrease parameter c1 of the Armijo and Wolfe rules, in (0, 1). Defaults to 1e-4.
     linear_solver : str, optional
         Linear solver for the Newton system: "ldlt" (dense Cholesky of every simulation island, exact, cubic in the
         number of degrees of freedom of the island), "pcg" (block-Jacobi preconditioned conjugate gradient, linear per
@@ -84,10 +89,10 @@ class MochiOptions(GravityMixin, TimeBasedMixin):
         Relative tolerance of the conjugate gradient solve. Ignored under the "adaptive" tolerance strategy.
         Defaults to 1e-5.
     pcg_abs_tol : float, optional
-        Absolute floor of the conjugate gradient stopping test, on the norm of the preconditioned residual (the
-        residual scaled by the inverse of the Hessian diagonal, i.e. a displacement). A solve stops as soon as that
-        norm drops below the floor, whatever the relative tolerance asks for; mochi's default. Set to 0 to disable.
-        Defaults to 1e-9.
+        Absolute stopping tolerance for conjugate gradients. With "preconditioned_residual" it bounds the norm
+        of the preconditioned residual. With "residual_per_actor_weighted" it bounds each actor's weighted residual
+        before normalization, so the solver divides this tolerance by the largest actor scale. The relative test
+        can stop the solve independently. Set to 0 to disable the absolute test. Defaults to 1e-9.
     linear_tolerance_strategy : str, optional
         How tightly each Newton step solves its linear system: "constant" always solves to `pcg_rel_tol`, so the
         accuracy of a substep is set by `pcg_rel_tol` and `n_newton_iterations` alone; "adaptive" starts each substep
@@ -116,8 +121,9 @@ class MochiOptions(GravityMixin, TimeBasedMixin):
         through normal damping; the explicit form is cheaper and smoother. Defaults to False.
     boundary_element_type : str, optional
         Quadrature rule placing contact sample points on the collision triangles: "P1Q1" (centroid), "P1Q3" (3 points
-        per triangle, degree 2), "P1Q6" (6 points, degree 4). More points resolve contact patches better at a
-        proportional cost. Defaults to "P1Q3".
+        per triangle, degree 2), "P1Q6" (6 points, degree 4), or "vertex" (the three corners, degree 1).
+        Use the vertex rule for thin sheets contacting planes. It can miss contacts in triangle interiors.
+        More points improve patch resolution at a proportional cost. Defaults to "P1Q3".
     equality_stiffness : float, optional
         Stiffness of the penalty enforcing the equality constraints of the articulations (connect, weld and joint
         couplings; loop closures): the constraint violation is penalized by `0.5 * k * |c|^2`. Defaults to 1e6.
@@ -148,24 +154,23 @@ class MochiOptions(GravityMixin, TimeBasedMixin):
         Whether individual contact points can be read back through `entity.get_contacts()`; their buffers are
         allocated at the first readback. Defaults to True.
     use_sleeping : bool, optional
-        Whether bodies at rest are put to sleep: a sleeping body keeps its pose exactly and costs neither contact nor
-        element work until an awake body comes near it or a setter changes its state, its controls, the gravity or the
-        contact settings. Its velocity reads zero from the step after it falls asleep. It pays off for scenes with many
-        settled objects. The cost is physical: slow motion stops for good, such as creep on a slope or the slow settling
-        of a soft body, and the trajectory differs from a run without sleeping. Bodies under an active controller and
-        rods never sleep. Defaults to False.
-    sleep_threshold : float, optional
-        A step counts as at rest for a body when the solve reduced its residual by less than this factor from the
-        warm start, which an unforced body at equilibrium does not improve on. Higher values sleep sooner. Only steps
-        whose solve meets the Newton tolerances count: in single precision, a soft body at rest can stall just above
-        the default `newton_abs_tol` and then never sleeps. A looser tolerance such as 5e-3 lets it sleep, at the cost
-        of accuracy. Defaults to 0.5.
+        Whether bodies at rest are put to sleep: a sleeping body keeps its pose exactly, clears its multistep
+        integration history, and costs neither contact nor element work until an awake body comes near it or a setter
+        changes its state, its controls, the gravity or the contact settings. Its velocity reads zero immediately upon
+        falling asleep. Uses the steady-state rest window heuristic (velocity + net displacement with rounding-noise
+        tolerance): slow creep stays awake instead of being frozen, and articulated robots (including shapeless mass
+        links) and rods can sleep once settled. Defaults to False.
     sleep_min_steps : int, optional
-        Consecutive steps at rest after which every body of an island at rest goes to sleep. Fewer steps sleep sooner
-        but can freeze a body at the turning point of a slow swing. Defaults to 20.
+        Minimum consecutive rest steps (>= 2) in a rest window before an island can sleep. The first rest step
+        records the rest pose; subsequent steps accumulate duration and check net displacement against it.
+        Defaults to 20.
+    sleep_min_time : float, optional
+        Minimum simulated duration in seconds accumulated after the first rest step of a rest window before an island
+        can sleep. Both `sleep_min_steps` and `sleep_min_time` must be satisfied. Defaults to 0.2.
     sleep_max_speed : float, optional
-        Speed in m/s above which a body never counts as at rest, whatever its residual: it keeps a body coasting
-        without forces (whose motion the BDF2 warm start predicts exactly) awake. Defaults to 1e-2.
+        Speed in m/s at or below which an actor's geometry (or mass for shapeless dynamic links, plus twist speed for
+        rods) counts as at rest at the end of a step. Each velocity component within
+        `sleep_rounding_noise_steps * eps * abs(coordinate) / dt` is ignored before measuring speed. Defaults to 2e-5.
     step_kernel : str, optional
         How a step is executed: "monolith" runs the whole step of every environment in one kernel (one thread per
         environment, one launch per step, no host round trips), "pipeline" runs each stage as its own kernel with the
@@ -198,35 +203,54 @@ class MochiOptions(GravityMixin, TimeBasedMixin):
         in it and allocated at the first solve). Defaults to 6.
     """
 
+    aero: AeroOptions | None = None
+    """Couple shells to incompressible air. Requires backward Euler and disabled sleeping."""
+
     IK_max_targets: PositiveInt = 6
     integrator: Literal["backward_euler", "bdf2"] = "backward_euler"
     use_newton_euler_inertia: StrictBool = False
     n_newton_iterations: PositiveInt = 4
     newton_abs_tol: PositiveFloat = 1e-3
-    newton_rel_tol: PositiveFloat = 1e-6
+    newton_rel_tol: NonNegativeFloat = 1e-6
     explosion_control: StrictBool = True
     explosion_abs_tol: PositiveFloat = 1e9
     explosion_rel_tol: PositiveFloat = 1e4
-    linesearch_type: Literal["none", "residual_norm", "armijo"] = "residual_norm"
+    linesearch_type: Literal["none", "residual_norm", "armijo", "wolfe_weak", "wolfe_strong"] = "residual_norm"
     n_linesearch_iterations: NonNegativeInt = 4
     linesearch_alpha: PositiveFloat = 0.5
     linesearch_wolfe1: PositiveFloat = 1e-4
+    linesearch_wolfe2: PositiveFloat = 0.9
+    """Curvature parameter c2 for weak and strong Wolfe searches. Must be greater than `linesearch_wolfe1`
+    and less than 1. Defaults to 0.9.
+    """
+
     linear_solver: Literal["auto", "ldlt", "pcg"] = "auto"
     dense_solver_max_dofs: PositiveInt = 50
     dense_matrix_max_dofs: PositiveInt = 256
     n_pcg_iterations: PositiveInt | None = None
     pcg_rel_tol: PositiveFloat = 1e-5
     pcg_abs_tol: NonNegativeFloat = 1e-9
+    pcg_stopping_norm: Literal["preconditioned_residual", "residual_per_actor_weighted"] = "preconditioned_residual"
+    """Norm used to stop conjugate gradients. The default, `"preconditioned_residual"`, uses the L2 norm of
+    `M^-1 r`. With `"residual_per_actor_weighted"`, the solver divides each actor's weighted residual by the
+    larger of its nonlinear weighted residual norm and `newton_abs_tol` before combining the actors' norms.
+    """
+
     linear_tolerance_strategy: Literal["constant", "adaptive"] = "adaptive"
     friction_model: Literal["c1", "cinf"] = "c1"
     use_fitted_friction_hessian: StrictBool = True
     friction_with_collider_normal: StrictBool = True
     fade_friction: StrictBool = True
     implicit_normal_force_for_dissipation: StrictBool = False
-    boundary_element_type: Literal["P1Q1", "P1Q3", "P1Q6"] = "P1Q3"
+    boundary_element_type: Literal["P1Q1", "P1Q3", "P1Q6", "vertex"] = "P1Q3"
     equality_stiffness: PositiveFloat = 1e6
     equality_damping: NonNegativeFloat = 0.0
     max_contact_pairs_per_env: PositiveInt | None = None
+    max_friction_anchors_per_sample: PositiveInt = 4
+    """Maximum number of simultaneous rigid collider geoms for which a single contact sample retains an elasto-plastic
+    friction anchor. Exceeding it halts the simulation with an error naming this option. Defaults to 4.
+    """
+
     spatial_hash_bins_per_item: PositiveInt = 2
     max_soft_hits_per_sample: PositiveInt = 2
     max_deformable_collider_hits_per_query: PositiveInt = 2
@@ -234,13 +258,31 @@ class MochiOptions(GravityMixin, TimeBasedMixin):
     broadphase_margin: NonNegativeFloat = 0.01
     record_contacts: StrictBool = True
     use_sleeping: StrictBool = False
-    sleep_threshold: UnitInterval = 0.5
-    sleep_min_steps: PositiveInt = 20
-    sleep_max_speed: NonNegativeFloat = 1e-2
+    sleep_min_steps: Annotated[int, Field(ge=2)] = 20
+    sleep_min_time: NonNegativeFloat = 0.2
+    sleep_max_speed: NonNegativeFloat = 2e-5
+    sleep_max_displacement: NonNegativeFloat = 1e-6
+    """Maximum net displacement in meters from the recorded rest pose before the rest window restarts.
+    Each displacement component within `sleep_rounding_noise_steps * eps * abs(coordinate)` is ignored
+    before measuring distance. Defaults to 1e-6.
+    """
+
+    sleep_rounding_noise_steps: NonNegativeFloat = 8.0
+    """Number of machine-epsilon rounding steps tolerated per world coordinate per step (speed)
+    or per rest window (displacement). Defaults to 8.0.
+    """
+
     step_kernel: Literal["auto", "monolith", "pipeline", "graph"] = "auto"
     graph_pcg_unroll: PositiveInt = 1
     joint_limit_stiffness: PositiveFloat = 1e4
     joint_limit_damping: NonNegativeFloat = 0.0
+    joint_friction_presliding_displacement: PositiveFloat = 1e-4
+    """Presliding displacement in meters (prismatic) or radians (revolute, spherical) of elasto-plastic dry joint
+    friction (`frictionloss`): below it dry friction ramps smoothly and elastically from zero to `frictionloss`
+    so a held joint carries loads below `frictionloss` without creep; beyond it the joint slides and its anchor
+    follows by radial return. Defaults to 1e-4.
+    """
+
     batch_links_info: StrictBool = False
     batch_joints_info: StrictBool = False
     batch_dofs_info: StrictBool = False
@@ -250,5 +292,18 @@ class MochiOptions(GravityMixin, TimeBasedMixin):
     so griffe flags every entry there (``docs/hooks/griffe_warnings.py``)."""
 
     def model_post_init(self, context: Any) -> None:
+        if self.aero is not None and (self.integrator != "backward_euler" or self.use_sleeping):
+            gs.raise_exception("AERO requires backward_euler and use_sleeping=False.")
+        if self.aero is not None and self.aero.coupling == "strong" and self.step_kernel not in ("auto", "pipeline"):
+            gs.raise_exception(
+                f"Strong AERO requires `step_kernel` to be 'auto' or 'pipeline', got {self.step_kernel!r}."
+            )
         if not (0.0 < self.linesearch_alpha < 1.0):
             gs.raise_exception("`linesearch_alpha` must be strictly between 0 and 1.")
+        if not (0.0 < self.linesearch_wolfe1 < 1.0):
+            gs.raise_exception(f"`linesearch_wolfe1` must be strictly between 0 and 1 (got {self.linesearch_wolfe1}).")
+        if not (self.linesearch_wolfe1 < self.linesearch_wolfe2 < 1.0):
+            gs.raise_exception(
+                f"`linesearch_wolfe2` ({self.linesearch_wolfe2}) must satisfy "
+                f"`linesearch_wolfe1` ({self.linesearch_wolfe1}) < `linesearch_wolfe2` < 1."
+            )

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 from typing import TYPE_CHECKING, Any, ClassVar
+from typing_extensions import TypeVar
 from collections.abc import Mapping
 from types import MappingProxyType
 from abc import abstractmethod
@@ -32,7 +33,10 @@ POLICY_REGISTRY = Registry("POLICY")
 __all__ = ["POLICY_REGISTRY", "PolicyBase"]
 
 
-class PolicyBase(ConfigurableMixin[PolicyOptions]):
+TPolicyOptions = TypeVar("TPolicyOptions", bound=PolicyOptions, default=PolicyOptions)
+
+
+class PolicyBase(ConfigurableMixin[TPolicyOptions]):
     """
     Base class for policies.
 

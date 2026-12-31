@@ -61,6 +61,16 @@ Quaternion fields (`default_root_quat`, ...) are **wxyz**.
       show_bases: true
       inherited_members: false
 
+::: eden.options.entities.CapsuleOptions
+    options:
+      show_bases: true
+      inherited_members: false
+
+::: eden.options.entities.EllipsoidOptions
+    options:
+      show_bases: true
+      inherited_members: false
+
 ::: eden.options.entities.RodOptions
     options:
       show_bases: true

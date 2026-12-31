@@ -36,7 +36,7 @@ otherwise.
 | `RANK` | The global rank. Default 0. |
 | `CUDA_VISIBLE_DEVICES` | Read and **rewritten** by `import eden` in a multi-GPU run: each rank keeps only its own GPU. A list shorter than the number of ranks on the node raises. |
 
-In a multi-GPU run `import eden` also sets `QD_VISIBLE_DEVICE` and `TI_VISIBLE_DEVICE` to the rank's GPU. All of
+In a multi-GPU run `import eden` also sets `QD_VISIBLE_DEVICE` to the rank's GPU. All of
 this happens when `eden` is imported, which is why `eden` must be imported before `genesis` and `torch`.
 
 ## Console output

@@ -1,11 +1,17 @@
 """Torch helpers: backend configuration, model compilation, checkpoint inspection, config values, numpy<->torch."""
 
 # Adapted from: https://github.com/mujocolab/mjlab/blob/main/src/mjlab/utils/torch.py
-import torch
+import collections
 import functools
+import io
+import os
+import pickle
 import threading
 import warnings
+import zipfile
 from typing import Annotated, Any, Callable, TypeVar
+
+import torch
 from packaging.version import parse
 
 import numpy as np
@@ -90,7 +96,7 @@ def _configure_29(allow_tf32: bool):
     precision = "tf32" if allow_tf32 else "ieee"
     torch.set_float32_matmul_precision("high" if allow_tf32 else "highest")
     torch.backends.cudnn.allow_tf32 = allow_tf32
-    torch.backends.cudnn.fp32_precision = precision  # type: ignore
+    torch.backends.cudnn.fp32_precision = precision
 
 
 def _configure_pre29(allow_tf32: bool):
@@ -316,3 +322,116 @@ def read_checkpoint_index(path: str) -> dict[str, Any] | None:
         # such checkpoints predate the weights that make a full read expensive.
         state = torch.load(path, map_location="cpu", weights_only=False)
     return state if isinstance(state, dict) else None
+
+
+_TORCHSCRIPT_STORAGE_DTYPES: dict[str, torch.dtype] = {
+    "FloatStorage": torch.float32,
+    "DoubleStorage": torch.float64,
+    "HalfStorage": torch.float16,
+    "BFloat16Storage": torch.bfloat16,
+    "LongStorage": torch.int64,
+    "IntStorage": torch.int32,
+    "ShortStorage": torch.int16,
+    "CharStorage": torch.int8,
+    "ByteStorage": torch.uint8,
+    "BoolStorage": torch.bool,
+}
+
+
+def load_torchscript_archive_state_dict(
+    path: str | os.PathLike[str],
+    map_location: str | torch.device = "cpu",
+) -> dict[str, torch.Tensor]:
+    """Read parameter and buffer tensors from a legacy TorchScript ``.pt`` archive without ``torch.jit``.
+
+    PyTorch 2.16 removed ``torch.jit.load``; legacy frozen checkpoints shipped as TorchScript zip
+    archives (such as ``amo_jit.pt``, ``amo_adapter_jit.pt``, and ``gmt_g1_23dofs.pt``) still store
+    their weights in standard zip members (``<root>/data.pkl`` + ``<root>/data/<key>``). Reading them
+    through a strict allowlisted unpickler lets pure PyTorch ``nn.Module`` ports load the original
+    archive weights directly without ``torch.jit`` or arbitrary pickle execution.
+    """
+
+    def _rebuild_tensor(
+        storage: torch.Tensor,
+        storage_offset: int,
+        size: tuple[int, ...],
+        stride: tuple[int, ...],
+        *_args: Any,
+    ) -> torch.Tensor:
+        return storage.as_strided(size, stride, storage_offset)
+
+    class _ModuleStub:
+        def __init__(self) -> None:
+            self._state: Any = None
+
+        def __setstate__(self, state: Any) -> None:
+            self._state = state
+
+    with zipfile.ZipFile(path, "r") as zf:
+        members = zf.namelist()
+        if not members:
+            raise ValueError(f"TorchScript archive {os.fspath(path)!r} is empty.")
+        root = members[0].split("/", 1)[0]
+        member_set = set(members)
+
+        byteorder_member = f"{root}/byteorder"
+        if byteorder_member in member_set:
+            byteorder = zf.read(byteorder_member).decode("ascii").strip()
+            if byteorder != "little":
+                raise ValueError(
+                    f"TorchScript archive {os.fspath(path)!r} uses unsupported byteorder {byteorder!r}; "
+                    "expected 'little'."
+                )
+
+        data_pkl_member = f"{root}/data.pkl"
+        if data_pkl_member not in member_set:
+            raise ValueError(f"{os.fspath(path)!r} is not a TorchScript zip archive (missing {data_pkl_member!r}).")
+        data_pkl = zf.read(data_pkl_member)
+
+        class _RestrictedUnpickler(pickle.Unpickler):
+            def find_class(self, module: str, name: str) -> Any:
+                if module == "torch._utils" and name == "_rebuild_tensor_v2":
+                    return _rebuild_tensor
+                if module == "collections" and name == "OrderedDict":
+                    return collections.OrderedDict
+                if module == "torch" and name in _TORCHSCRIPT_STORAGE_DTYPES:
+                    return _TORCHSCRIPT_STORAGE_DTYPES[name]
+                if module == "__torch__" or module.startswith("__torch__."):
+                    return _ModuleStub
+                raise pickle.UnpicklingError(
+                    f"Disallowed global {module}.{name} in TorchScript archive {os.fspath(path)!r}."
+                )
+
+            def persistent_load(self, pid: Any) -> torch.Tensor:
+                if not isinstance(pid, tuple) or len(pid) != 5 or pid[0] != "storage":
+                    raise pickle.UnpicklingError(
+                        f"Unexpected persistent_id {pid!r} in TorchScript archive {os.fspath(path)!r}."
+                    )
+                _, dtype, key, _location, _numel = pid
+                member = f"{root}/data/{key}"
+                if member not in member_set:
+                    raise KeyError(f"Missing tensor storage {member!r} in TorchScript archive {os.fspath(path)!r}.")
+                raw = zf.read(member)
+                return torch.frombuffer(bytearray(raw), dtype=dtype)
+
+        root_obj = _RestrictedUnpickler(io.BytesIO(data_pkl)).load()
+
+    tensors: dict[str, torch.Tensor] = {}
+
+    def _collect(obj: Any, prefix: str = "") -> None:
+        if isinstance(obj, _ModuleStub):
+            state = obj._state
+            dicts = (
+                [item for item in state if isinstance(item, dict)]
+                if isinstance(state, tuple)
+                else ([state] if isinstance(state, dict) else [])
+            )
+            for mapping in dicts:
+                for key, value in mapping.items():
+                    full = f"{prefix}.{key}" if prefix else str(key)
+                    _collect(value, full)
+        elif isinstance(obj, torch.Tensor):
+            tensors[prefix] = obj.clone().to(map_location)
+
+    _collect(root_obj)
+    return tensors

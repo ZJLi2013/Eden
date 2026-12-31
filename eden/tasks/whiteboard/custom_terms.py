@@ -20,7 +20,7 @@ onto its frames (the camera the tasks give ``eden inference --rec`` has one).
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import TYPE_CHECKING, Literal, cast
 
 import torch
 
@@ -38,6 +38,9 @@ from eden.utils.buffers.circular_buffer import latest_ring_slots
 from eden.utils.geom import transform_by_quat
 from eden.utils.misc import sanitize_envs_idx
 from eden.utils.string import term_subject
+
+if TYPE_CHECKING:
+    from eden.entities.rigid import RigidEntity
 
 DrawingName = Literal["hello", "welcome", "table"]
 
@@ -104,7 +107,7 @@ class WhiteboardDrawing(MetricTerm):
                 f"otherwise, so success_threshold={self.success_threshold} would count an unfinished table as "
                 "drawn. Configure success_threshold=1.0 (0.85 is the text drawings' F1 threshold)."
             )
-        marker = self.resolve_entity(self.marker_name)
+        marker = cast("RigidEntity", self.resolve_entity(self.marker_name))
         self.resolve_entity(self.board_name)
         geoms = [geom for geom in marker.geoms if geom.metadata.get("name") == self.nib_geom]
         if len(geoms) != 1:
@@ -178,7 +181,7 @@ class WhiteboardDrawing(MetricTerm):
 
     def nib_pose(self) -> tuple[torch.Tensor, torch.Tensor]:
         """The nib tip's world position ``(B, 3)`` and the nib frame's rotation ``(B, 4)`` (wxyz), read now."""
-        marker = self.resolve_entity(self.marker_name)
+        marker = cast("RigidEntity", self.resolve_entity(self.marker_name))
         pos = marker.get_links_pos(ls_idx_local=self._nib_link)[:, 0]
         quat = marker.get_links_quat(ls_idx_local=self._nib_link)[:, 0]
         return pos + transform_by_quat(self._nib_tip.expand_as(pos), quat), quat
@@ -283,7 +286,7 @@ class PlaceMarkerInGrasp(EventTerm):
 
     def build(self) -> None:
         gripper = self.resolve_entity(self.gripper_name)
-        marker = self.resolve_entity(self.marker_name)
+        marker = cast("RigidEntity", self.resolve_entity(self.marker_name))
         self._hand = resolve_link_idx(
             gripper, [self.hand_link], self.device, term=term_subject(self, self.gripper_name), field="hand_link"
         )
@@ -300,7 +303,7 @@ class PlaceMarkerInGrasp(EventTerm):
     def compute(self, envs_idx) -> None:
         envs_idx, n = sanitize_envs_idx(envs_idx, self.num_envs, prefer_slice=False, return_n_envs=True)
         gripper = self.resolve_entity(self.gripper_name)
-        marker = self.resolve_entity(self.marker_name)
+        marker = cast("RigidEntity", self.resolve_entity(self.marker_name))
         open_pos = torch.full((n, len(self._fingers)), self.barrel_radius, device=self.device)
         gripper.set_dofs_pos(open_pos, dofs_idx_local=self._fingers.dofs_idx_local, envs_idx=envs_idx)
         gripper.control_dofs_pos(
@@ -333,7 +336,7 @@ class MarkerDropped(TerminationTerm):
         self._grip_point = _vector((0.0, 0.0, self.grip_z), self.device)
 
     def compute(self) -> torch.Tensor:
-        marker = self.resolve_entity(self.marker_name)
+        marker = cast("RigidEntity", self.resolve_entity(self.marker_name))
         pads = self.resolve_entity(self.gripper_name).get_links_pos(ls_idx_local=self._pads).mean(dim=1)
         pos, quat = marker.get_pos(relative=True), marker.get_quat(relative=True)
         grip = pos + transform_by_quat(self._grip_point.expand_as(pos), quat)

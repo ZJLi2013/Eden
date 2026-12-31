@@ -35,7 +35,6 @@ from eden.extensions.policies.base import PolicyBase
 from eden.extensions.policies.beyondmimic_moves.policy import BeyondMimicMovesPolicy
 from eden.extensions.policies.holosoma.policy import HolosomaLocomotionPolicy, holosoma_g1_robot
 from eden.extensions.policies.sonic.policy import SonicPolicy
-from eden.learning.wrappers.rsl_rl import MIN_RSL_RL_VERSION
 from eden.managers import COMMAND_TERM_REGISTRY
 from eden.managers.terms.commands.velocity import UniformVelocityCommand
 from eden.managers.terms.events import domain_rand
@@ -47,7 +46,6 @@ from eden.options import (
     ObservationManagerOptions,
     SceneOptions,
 )
-from eden.options.learning.rsl_rl.translate import detect_rsl_rl_version
 from eden.options.robots.composite.oli_wuji import OliWuji
 from eden.options.robots.unitree_g1 import G1Dofs23, G1Dofs29
 from eden.options.robots.unitree_go1 import Go1
@@ -451,32 +449,36 @@ def test_resume_and_checkpoint_are_mutually_exclusive():
 
 
 def test_export_writes_the_graph_and_its_spec_beside_the_checkpoint(trained_reacher, monkeypatch, restore_run_globals):
+    pytest.importorskip("onnx", exc_type=ImportError)
+    pytest.importorskip("onnxruntime", exc_type=ImportError)
     cwd, log_dir, _, _ = trained_reacher
     monkeypatch.chdir(cwd)
     checkpoint = sorted(log_dir.glob("model_*.pt"))[-1]
 
-    tasks.export_task(["--task", "reacher", "--cpu", "--checkpoint", str(checkpoint), "--format", "jit"])
+    tasks.export_task(["--task", "reacher", "--cpu", "--checkpoint", str(checkpoint)])
 
     out = log_dir / "exported" / checkpoint.stem
-    assert sorted(path.name for path in out.iterdir()) == ["policy.pt", "policy_spec.json"]
+    assert sorted(path.name for path in out.iterdir()) == ["policy.onnx", "policy_spec.json"]
     spec = json.loads((out / "policy_spec.json").read_text())
-    assert (spec["provenance"]["task"], list(spec["model"])) == ("reacher", ["jit"])
+    assert (spec["provenance"]["task"], list(spec["model"])) == ("reacher", ["onnx"])
     assert spec["actions"]["terms"][0]["dofs_name"] == [f"joint{i}" for i in range(1, 7)]
 
 
-def test_export_refuses_an_unknown_format_before_building_anything(tmp_path, capsys):
+@pytest.mark.parametrize("fmt", ["jit", "tflite"])
+def test_export_refuses_an_unknown_format_before_building_anything(tmp_path, capsys, fmt):
     checkpoint = tmp_path / "model_0.pt"
     checkpoint.touch()
 
     with pytest.raises(SystemExit):
-        tasks.export_task(["--task", "reacher", "--cpu", "--checkpoint", str(checkpoint), "--format", "onnx,tflite"])
+        tasks.export_task(["--task", "reacher", "--cpu", "--checkpoint", str(checkpoint), "--format", f"onnx,{fmt}"])
 
-    assert "--format 'onnx,tflite' names ['tflite']; choose from onnx, jit" in capsys.readouterr().err
+    assert f"--format 'onnx,{fmt}' names ['{fmt}']; choose from onnx" in capsys.readouterr().err
 
 
 def test_export_names_a_missing_onnxruntime_before_building_anything(tmp_path, capsys, monkeypatch):
     checkpoint = tmp_path / "model_0.pt"
     checkpoint.touch()  # never loaded: the check comes first
+    monkeypatch.setitem(sys.modules, "onnx", object())
     monkeypatch.setitem(sys.modules, "onnxruntime", None)
 
     with pytest.raises(SystemExit):
@@ -2291,10 +2293,6 @@ def test_clone_obs_decouples_the_buffers_it_is_handed():
 # `eden train`'s pre-build runner check and `eden deploy`'s custom-runner refusal
 # ---------------------------------------------------------------------------
 
-_needs_rsl_rl_5 = pytest.mark.skipif(
-    detect_rsl_rl_version() < MIN_RSL_RL_VERSION, reason="the custom runners and algorithms need rsl-rl-lib >= 5.5.1"
-)
-
 
 @pytest.fixture
 def distributed_launch(monkeypatch):
@@ -2303,7 +2301,6 @@ def distributed_launch(monkeypatch):
     monkeypatch.setattr(distributed, "is_distributed", lambda: True)
 
 
-@_needs_rsl_rl_5
 def test_the_depth_student_exits_without_a_checkpoint_and_starts_with_one():
     config = TASK_REGISTRY.build("extreme_parkour_student")
     with pytest.raises(SystemExit, match=r"Depth distillation needs a teacher: pass --checkpoint"):
@@ -2311,20 +2308,17 @@ def test_the_depth_student_exits_without_a_checkpoint_and_starts_with_one():
     _check_rsl_rl_runner(config, checkpoint="teacher/model_100.pt")
 
 
-@_needs_rsl_rl_5
 def test_a_single_gpu_algorithm_exits_under_torchrun_before_the_build(distributed_launch):
     with pytest.raises(SystemExit, match=r"RmaPPO trains on one GPU.*without torchrun"):
         _check_rsl_rl_runner(TASK_REGISTRY.build("extreme_parkour_teacher"), checkpoint=None)
 
 
-@_needs_rsl_rl_5
 def test_a_runner_without_the_ddp_mixin_is_refused_under_torchrun(distributed_launch):
     pytest.importorskip("rsl_rl_contrack")
     with pytest.raises(ValueError, match=r"ContrackOnPolicyRunner does not compose .*DDPRunnerMixin"):
         _check_rsl_rl_runner(TASK_REGISTRY.build("contrack"), checkpoint=None)
 
 
-@_needs_rsl_rl_5
 def test_changing_class_name_alone_is_refused_naming_the_fields_and_the_options_class():
     husky = TASK_REGISTRY.build("husky")
     husky.runner_options.algorithm.class_name = "PPO"
@@ -2337,7 +2331,6 @@ def test_changing_class_name_alone_is_refused_naming_the_fields_and_the_options_
         _check_rsl_rl_runner(reacher, checkpoint=None)
 
 
-@_needs_rsl_rl_5
 def test_a_model_import_path_that_names_nothing_is_refused_before_the_build():
     config = TASK_REGISTRY.build("reacher")
     config.runner_options.actor.class_name = "eden.learning.wrappers.rsl_rl.rma.model:NoSuchModel"
@@ -2349,7 +2342,6 @@ def test_a_model_import_path_that_names_nothing_is_refused_before_the_build():
 _RUNNER_BACKENDS = {"contrack": "rsl_rl_contrack"}
 
 
-@_needs_rsl_rl_5
 @pytest.mark.parametrize("task", TASK_REGISTRY.list_tasks())
 def test_every_registered_task_passes_the_pre_build_runner_check(task):
     """The check `eden train` runs before the build accepts every shipped task's own runner and algorithm.

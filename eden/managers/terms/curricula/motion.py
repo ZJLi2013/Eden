@@ -42,23 +42,23 @@ class MotionBasePoseThresholdCurriculum(CurriculumTerm):
 
     Parameters
     ----------
-    termination_term_name: str
+    termination_term_name : str
         Name of the ``MotionBasePoseTrackingBreak`` term to drive, as declared in
         ``termination_options``.
-    entity_name: str
+    entity_name : str
         Entity whose motion-reference ``validity`` defines episode success. Must match
         the termination term's own ``entity_name``.
-    pos_threshold_max / pos_threshold_min: float
+    pos_threshold_max, pos_threshold_min : float
         Position tolerance (m) at ``success_rate_low`` / ``success_rate_high``.
-    rot_threshold_max / rot_threshold_min: float
+    rot_threshold_max, rot_threshold_min : float
         Orientation tolerance (rad) at ``success_rate_low`` / ``success_rate_high``.
-    success_ema_alpha: float
+    success_ema_alpha : float
         Per-**episode** EMA rate. The update is applied once per reset batch with an
         effective rate of ``1 - (1 - alpha) ** n`` for a batch of ``n`` episodes, which is
         exactly ``n`` successive per-episode updates. Without that correction the EMA's
         time constant would scale with ``num_envs`` (at 4096 envs some env resets almost
         every step, so a per-batch alpha converges within a fraction of one episode).
-    success_rate_low / success_rate_high: float
+    success_rate_low, success_rate_high : float
         EMA values at which the thresholds sit at ``*_max`` and ``*_min`` respectively.
     """
 

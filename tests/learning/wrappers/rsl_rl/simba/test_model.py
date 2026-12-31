@@ -7,14 +7,11 @@ import copy
 import pytest
 import torch
 
-from eden.options.learning.rsl_rl.translate import detect_rsl_rl_major_version
 from tests.support.simba import GROUP_DIMS, NUM_ACTIONS, OBS_GROUPS, group_obs, runner_dict, simba_models
-
-pytestmark = pytest.mark.skipif(detect_rsl_rl_major_version() < 5, reason="SimBaModel needs rsl-rl-lib >= 5")
 
 
 def test_the_option_class_name_resolves_to_the_model():
-    from tests.support.rsl_rl import resolve_class
+    from rsl_rl.utils import resolve_class
 
     from eden.learning.wrappers.rsl_rl.simba.model import SIMBA_MODEL_CLASS_NAME, SimBaModel
 
@@ -64,13 +61,14 @@ def test_update_normalization_moves_the_running_mean():
     assert not torch.allclose(actor.obs_normalizer.mean, before)
 
 
-def test_jit_export_matches_the_eager_actor():
+def test_onnx_export_module_matches_the_eager_actor():
     obs = group_obs()
     actor, _ = simba_models(obs)
     actor.eval()
-    scripted = torch.jit.script(actor.as_jit())
+    exported = actor.as_onnx().eval()
     flat = torch.cat([obs[g] for g in OBS_GROUPS["actor"]], dim=-1)
-    torch.testing.assert_close(scripted(flat), actor(obs))
+    with torch.no_grad():
+        torch.testing.assert_close(exported(flat), actor(obs))
 
 
 @pytest.mark.slow

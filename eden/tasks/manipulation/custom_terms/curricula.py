@@ -108,22 +108,21 @@ class GoalRangeCurriculum(CurriculumTerm):
         done = env.episode_length_buf == 0
         # On the device throughout, every step, as `torch.where` over "did any episode end": gating on
         # `done.any()`, gathering the ended envs through the mask or reading the EMA back would each be a
-        # GPU->CPU sync. The float64 casts reproduce the rounding of the same update computed with
-        # Python floats (float32 where it touches the tensors).
+        # GPU->CPU sync. Keep everything in float32 (exact for counts up to 2**24 and supported on MPS).
         n_done = done.sum()
         has_done = n_done > 0
-        succ_mean = (self._reached & done).sum().to(torch.float32) / n_done.clamp(min=1).to(torch.float32)
-        w = (n_done.double() / self._win).clamp(max=1.0).float()
+        n_done_f = n_done.to(torch.float32)
+        succ_mean = (self._reached & done).sum().to(torch.float32) / n_done_f.clamp(min=1.0)
+        w = (n_done_f / self._win).clamp(max=1.0)
         self._goal_ema = torch.where(has_done, torch.lerp(self._goal_ema, succ_mean, w), self._goal_ema)
         self._primed = self._primed | has_done
-        frac = n_done.double() / float(env.num_envs)
-        ema = self._goal_ema.double()
-        up = (self._level + (self.step_up * frac).float()).clamp(max=1.0)
-        down = (self._level - (self.step_down * frac).float()).clamp(min=0.0)
+        frac = n_done_f / float(env.num_envs)
+        up = (self._level + self.step_up * frac).clamp(max=1.0)
+        down = (self._level - self.step_down * frac).clamp(min=0.0)
         self._level = torch.where(
-            has_done & (ema > self.advance_thresh),
+            has_done & (self._goal_ema > self.advance_thresh),
             up,
-            torch.where(has_done & (ema < self.retreat_thresh), down, self._level),
+            torch.where(has_done & (self._goal_ema < self.retreat_thresh), down, self._level),
         )
         # The one sync left: the command samples from Python-float ranges.
         self._apply_level(float(self._level))

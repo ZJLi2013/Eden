@@ -247,6 +247,19 @@ def test_a_sibling_reader_without_a_proprio_built_before_it_fails_at_build(small
 # ---------------------------------------------------------------------------
 
 
+def test_resumed_clock_drives_yaw_and_scan_on_the_next_due_step(parkour_env):
+    env = parkour_env
+    _reset_on_due_step(env)
+    env.load_state_dict({"common_step_counter": 24})
+    obs, _ = env.reset()
+    assert _scan(obs).eq(0).all()
+    _yaw_robot(env, [0], offset=0.7)
+    obs, _ = _step(env)
+    assert _probe(obs).abs().max() > 0
+    torch.testing.assert_close(_scan(obs), _probe(obs), atol=0, rtol=0)
+    assert obs["policy"][0, 6].abs() > 0.1
+
+
 def test_scan_is_taken_at_the_reset_and_refreshed_at_every_due_tick(parkour_env):
     env = parkour_env
     obs = _reset_on_due_step(env)

@@ -5,15 +5,15 @@ from __future__ import annotations
 import torch
 
 
-def _stack_recursive(data: dict, in_place: bool = True) -> dict:
-    """Recursively stack lists into tensors."""
-    target = data if in_place else {}
+def _stack_recursive(data: dict) -> dict:
+    """Recursively copy ``data`` while stacking lists into tensors."""
+    target = {}
     for key, value in data.items():
         if isinstance(value, list):
             target[key] = torch.stack(value)
         elif isinstance(value, dict):
-            target[key] = _stack_recursive(value, in_place)
-        elif not in_place:
+            target[key] = _stack_recursive(value)
+        else:
             target[key] = value
     return target
 
@@ -160,15 +160,11 @@ class EpisodeData:
         if clear_data:
             self.data = {}
 
-    def pre_export(self):
-        """Stack lists into tensors in-place. Destructive — do not call add() after this."""
-        _stack_recursive(self.data, in_place=True)
-
     def pre_export_copy(self):
         """Return a new EpisodeData with lists stacked into tensors."""
         exported = EpisodeData()
         exported.seed = self.seed
         exported.env_id = self.env_id
         exported.success = self.success
-        exported.data = _stack_recursive(self.data, in_place=False)
+        exported.data = _stack_recursive(self.data)
         return exported

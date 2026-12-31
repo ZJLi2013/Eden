@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import genesis as gs
 import torch
 from genesis.utils.geom import quat_to_R
 
@@ -76,6 +77,7 @@ class RelCartesianOSC(ActionTerm):
         entity = self.entity
         self._ee_link = int(resolve_link_idx(entity, [self.ee_link_name], self.device)[0])
         self._base_link = int(resolve_link_idx(entity, [self.base_link_name], self.device)[0])
+        self._links_idx = torch.tensor([self._base_link, self._ee_link], dtype=gs.tc_int, device=self.device)
         # Jacobian columns come in the entity's dofs_name order; keep this term's DOFs.
         self._jacobian_columns = torch.tensor(
             [entity.dofs_name.index(name) for name in self.dofs_name], dtype=torch.long, device=self.device
@@ -85,26 +87,29 @@ class RelCartesianOSC(ActionTerm):
         self._kp = torch.tensor(self.kp, **as_row)
         self._kd = 2.0 * torch.tensor(self.damping_ratio, **as_row) * torch.sqrt(self._kp)
         self._torque_limit = torch.tensor(self.torque_limit, **as_row)
-        self._goal_pos, self._goal_quat = self._ee_pose_in_base()
+        self._goal_pos, self._goal_quat, _ = self._ee_pose_in_base()
+        self._goal_pos = self._goal_pos.clone()
+        self._goal_quat = self._goal_quat.clone()
 
-    def _ee_pose_in_base(self) -> tuple[torch.Tensor, torch.Tensor]:
+    def _ee_pose_in_base(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         entity = self.resolve_entity(self.entity_name)
-        links = [self._base_link, self._ee_link]
-        pos, quat = entity.get_links_pos(ls_idx_local=links), entity.get_links_quat(ls_idx_local=links)
-        return subtract_frame_transforms(pos[:, 0], quat[:, 0], pos[:, 1], quat[:, 1])
+        pos = entity.get_links_pos(ls_idx_local=self._links_idx)
+        quat = entity.get_links_quat(ls_idx_local=self._links_idx)
+        base_quat = quat[:, 0]
+        ee_pos, ee_quat = subtract_frame_transforms(pos[:, 0], base_quat, pos[:, 1], quat[:, 1])
+        return ee_pos, ee_quat, base_quat
 
     def compute(self, actions: torch.Tensor) -> None:
         self._prev_action[:] = self._raw_action
         self._raw_action[:] = actions
         scaled = actions * self._scale
-        ee_pos, ee_quat = self._ee_pose_in_base()
-        self._goal_pos = ee_pos + scaled[:, :3]
-        self._goal_quat = quat_mul(quat_from_axis_angle(scaled[:, 3:]), ee_quat)
+        ee_pos, ee_quat, _ = self._ee_pose_in_base()
+        self._goal_pos.copy_(ee_pos + scaled[:, :3])
+        self._goal_quat.copy_(quat_mul(quat_from_axis_angle(scaled[:, 3:]), ee_quat))
 
     def apply_actions(self) -> None:
         entity = self.resolve_entity(self.entity_name)
-        ee_pos, ee_quat = self._ee_pose_in_base()
-        base_quat = entity.get_links_quat(ls_idx_local=[self._base_link])[:, 0]
+        ee_pos, ee_quat, base_quat = self._ee_pose_in_base()
         jacobian_w = entity.get_jacobian(link=entity.links[self._ee_link]).index_select(-1, self._jacobian_columns)
         # World -> base frame: rotate the linear and the angular rows alike.
         base_rot_t = quat_to_R(base_quat).transpose(-1, -2)
@@ -114,7 +119,7 @@ class RelCartesianOSC(ActionTerm):
         error = torch.cat([self._goal_pos - ee_pos, quat_box_minus(self._goal_quat, ee_quat)], dim=-1)
         wrench = self._kp * error - self._kd * ee_vel
         torque = torch.bmm(jacobian.transpose(1, 2), wrench.unsqueeze(-1)).squeeze(-1)
-        self._processed_action = torch.clamp(torque, -self._torque_limit, self._torque_limit)
+        self._processed_action.copy_(torch.clamp(torque, -self._torque_limit, self._torque_limit))
         self.verify_command_shape(self._processed_action)
         entity.control_dofs_force(self._processed_action, dofs_idx_local=self.genesis_dofs_idx)
 
@@ -123,6 +128,6 @@ class RelCartesianOSC(ActionTerm):
             envs_idx = slice(None)
         self._raw_action[envs_idx] = 0.0
         self._prev_action[envs_idx] = 0.0
-        ee_pos, ee_quat = self._ee_pose_in_base()
+        ee_pos, ee_quat, _ = self._ee_pose_in_base()
         self._goal_pos[envs_idx] = ee_pos[envs_idx]
         self._goal_quat[envs_idx] = ee_quat[envs_idx]

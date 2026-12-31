@@ -4,8 +4,10 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 import torch
+import torch.nn as nn
 
 from eden.extensions.policies.base import PolicyBase, PolicyOptions, POLICY_REGISTRY
+from eden.utils.torch import load_torchscript_archive_state_dict
 from eden.options.managers.observations import ObservationGroupOptions
 from eden.options.robots.unitree_g1 import G1_UCSD_NO_WRIST_DOFS_NAME, G1Dofs29NoWristDof
 from eden.terms import ObsTerm
@@ -104,6 +106,79 @@ def gmt_g1_robot(**overrides: Any) -> G1Dofs29NoWristDof:
     )
 
 
+class _GMTConvEncoder(nn.Module):
+    """20-frame temporal 1D-CNN encoder used by GMT's ``history_encoder`` and ``motion_encoder``."""
+
+    def __init__(self, in_dim: int, hid_dim: int, conv1_ch: int, conv2_ch: int, out_dim: int) -> None:
+        super().__init__()
+        self.encoder = nn.Sequential(nn.Linear(in_dim, hid_dim), nn.SiLU())
+        self.conv_layers = nn.Sequential(
+            nn.Conv1d(hid_dim, conv1_ch, kernel_size=6, stride=2),
+            nn.SiLU(),
+            nn.Conv1d(conv1_ch, conv2_ch, kernel_size=4, stride=2),
+            nn.SiLU(),
+            nn.Flatten(1),
+        )
+        self.linear_output = nn.Linear(conv2_ch * 3, out_dim)
+
+    def forward(self, obs: torch.Tensor) -> torch.Tensor:
+        batch = obs.shape[0]
+        h = self.encoder(obs.reshape(batch * 20, -1)).reshape(batch, 20, -1).permute(0, 2, 1)
+        return self.linear_output(self.conv_layers(h))
+
+
+class _GMTNormalizer(nn.Module):
+    """Frozen observation normalizer matching ``gmt_g1_23dofs.pt``'s ``normalizer``."""
+
+    _count: torch.Tensor
+    _mean: torch.Tensor
+    _std: torch.Tensor
+
+    def __init__(self, dim: int = 2154) -> None:
+        super().__init__()
+        self.register_buffer("_count", torch.zeros(1, dtype=torch.int64))
+        self.register_buffer("_mean", torch.zeros(dim))
+        self.register_buffer("_std", torch.ones(dim))
+
+
+class _GMTPolicyNet(nn.Module):
+    """Pure-PyTorch reconstruction of ``gmt_g1_23dofs.pt`` (``HardwareRefNN``)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.history_encoder = _GMTConvEncoder(74, 30, 20, 10, 64)
+        self.motion_encoder = _GMTConvEncoder(30, 60, 40, 20, 128)
+        self.actor_backbone = nn.Sequential(
+            nn.Linear(296, 1024),
+            nn.SiLU(),
+            nn.Linear(1024, 1024),
+            nn.SiLU(),
+            nn.Linear(1024, 512),
+            nn.SiLU(),
+            nn.Linear(512, 256),
+            nn.LayerNorm(256),
+            nn.SiLU(),
+            nn.Linear(256, 23),
+        )
+        self.normalizer = _GMTNormalizer(2154)
+
+    def forward(self, obs: torch.Tensor) -> torch.Tensor:
+        obs = ((obs - self.normalizer._mean) / (self.normalizer._std + 1e-4)).to(torch.float32)
+        obs_mimic = obs[:, :600]
+        obs_mimic_single = obs_mimic[:, :30]
+        obs_prop = obs[:, 600:674]
+        obs_hist = obs[:, 674:]
+        hist_latent = self.history_encoder(obs_hist)
+        motion_latent = self.motion_encoder(obs_mimic)
+        return self.actor_backbone(torch.cat([obs_prop, obs_mimic_single, motion_latent, hist_latent], dim=1))
+
+
+def _load_gmt_policy(checkpoint_path: str, device: torch.device | str) -> _GMTPolicyNet:
+    model = _GMTPolicyNet()
+    model.load_state_dict(load_torchscript_archive_state_dict(checkpoint_path, map_location=device), strict=True)
+    return model.to(device).eval()
+
+
 @POLICY_REGISTRY.register()
 class GMTPolicy(PolicyBase):
     """
@@ -125,8 +200,7 @@ class GMTPolicy(PolicyBase):
     def __init__(self, env: EnvBase, options: PolicyOptions):
         super().__init__(env, options)
 
-        self._policy = torch.jit.load(self.checkpoint_path).to(env.device)
-        self._policy.eval()
+        self._policy = _load_gmt_policy(self.checkpoint_path, env.device)
 
     @classmethod
     def robot_options(cls) -> G1Dofs29NoWristDof:

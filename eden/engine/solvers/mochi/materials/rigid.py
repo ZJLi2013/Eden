@@ -8,7 +8,7 @@ from pydantic import StrictBool
 from eden.engine.solvers.mochi.materials.base import Base
 
 if TYPE_CHECKING:
-    pass
+    from genesis.engine.entities.rigid_entity import RigidEntity  # noqa: F401
 
 ColliderType = Literal["auto", "plane", "sphere", "box", "sdf", "none"]
 
@@ -18,7 +18,7 @@ ColliderType = Literal["auto", "plane", "sphere", "box", "sdf", "none"]
 # `gs.materials.Rigid` and break export/load of every rigid scene in a process that imported this module. The Genesis
 # fork the solver was ported from fixes the serializer instead (https://github.com/Kashu7100/Genesis/pull/31); `Rigid`
 # below keeps the fork's spelling.
-class MochiRigid(Base["MochiEntity"], RigidMaterial):
+class MochiRigid(Base["RigidEntity"], RigidMaterial):
     """
     Rigid body material simulated by the MochiSolver.
 
@@ -51,6 +51,10 @@ class MochiRigid(Base["MochiEntity"], RigidMaterial):
     collider_type: ColliderType = "auto"
     needs_coup: StrictBool = False
     sdf_cell_size: PositiveFloat = 2.5e-3
+    self_contact: StrictBool = True
+    """Whether links of this articulated entity collide with each other by default. Adjacent links, links joined only
+    through fixed joints or shapeless links, loop-closure pairs and MJCF contact exclusions stay disabled by
+    default and can be overridden with `enable_link_contact`. Default is True."""
 
     def model_post_init(self, context: Any) -> None:
         super().model_post_init(context)

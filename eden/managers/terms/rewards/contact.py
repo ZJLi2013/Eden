@@ -237,8 +237,8 @@ class MotionContactChamferReward(RewardTerm):
         if self.lookahead_index < 0:
             raise ValueError(f"MotionContactChamferReward.lookahead_index must be >= 0, got {self.lookahead_index}.")
 
-        self._hand_links_idx = self._resolve_links(hand, self.hand_links_name, "hand_links_name")
-        self._object_links_idx = self._resolve_links(obj, self.object_links_name, "object_links_name")
+        self._hand_links_idx = self._resolve_links(hand, self.hand_links_name)
+        self._object_links_idx = self._resolve_links(obj, self.object_links_name)
 
         if self.frame == "wrist":
             if self.wrist_link_name is None:
@@ -339,7 +339,7 @@ class MotionContactChamferReward(RewardTerm):
         )
 
     @staticmethod
-    def _resolve_links(entity: "RigidEntity", patterns: list[str], kwarg: str) -> torch.Tensor | None:
+    def _resolve_links(entity: "RigidEntity", patterns: list[str]) -> torch.Tensor | None:
         """Resolve link-name patterns to a 1-D long tensor of local indices.
 
         Returns ``None`` for empty patterns (consumed by
@@ -387,7 +387,7 @@ class _MotionContactTermBase(RewardTerm):
         hand: RigidEntity = env.get_entity(self.hand_entity_name)
         if not self.hand_links_name:
             raise ValueError(f"{type(self).__name__}: hand_links_name is required (defines the link pairing).")
-        self._robot_links_idx = MotionContactChamferReward._resolve_links(hand, self.hand_links_name, "hand_links_name")
+        self._robot_links_idx = MotionContactChamferReward._resolve_links(hand, self.hand_links_name)
         self._motion_links_idx = get_motion_link_idx(env, self.hand_entity_name, self.hand_links_name)
         assert_motion_field_present(env, self.hand_entity_name, "contact_points_valid")
 
@@ -402,9 +402,7 @@ class _MotionContactTermBase(RewardTerm):
         obj: RigidEntity = env.get_entity(self.object_entity_name)
         num_demo_partners = env.motion_manager.data[self.hand_entity_name].contact_points_valid.shape[-1]
         if self.object_links_name:
-            self._object_links_idx = MotionContactChamferReward._resolve_links(
-                obj, self.object_links_name, "object_links_name"
-            )
+            self._object_links_idx = MotionContactChamferReward._resolve_links(obj, self.object_links_name)
             num_object_partners = len(self.object_links_name)
             partner_source = f"object_links_name ({num_object_partners})"
         else:

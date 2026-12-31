@@ -20,7 +20,7 @@ the run is an ordinary single-GPU run; an algorithm that cannot train distribute
 `torchrun` sets `WORLD_SIZE`, `RANK` and `LOCAL_RANK` for every process. When `WORLD_SIZE > 1`, Eden:
 
 1. **Isolates one GPU per rank, at `import eden`.** Before anything initializes CUDA, it sets `CUDA_VISIBLE_DEVICES`
-   (and Quadrants' `QD_VISIBLE_DEVICE` / `TI_VISIBLE_DEVICE`) to the rank's GPU: entry `LOCAL_RANK` of an existing
+   and Quadrants' `QD_VISIBLE_DEVICE` to the rank's GPU: entry `LOCAL_RANK` of an existing
    `CUDA_VISIBLE_DEVICES`, or GPU `LOCAL_RANK` when none is set. Every rank then sees its GPU as `cuda:0`, and the
    runner's `device="auto"` resolves to it.
 2. **Gives each rank its own kernel cache.** Each rank compiles into `<cache>/rank_<LOCAL_RANK>` (under

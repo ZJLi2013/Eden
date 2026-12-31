@@ -1,0 +1,2547 @@
+[
+  {
+    "key": "policies/amo/main",
+    "path": "examples/policies/amo/main.py",
+    "tier": "policy",
+    "purpose": "Drive the AMO whole-body G1 control policy in Genesis with live keyboard commands.",
+    "capabilities": [
+      "task.locomotion",
+      "robot.g1",
+      "teleop.keyboard"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/policies/amo/main.py --vis",
+    "optional_deps": []
+  },
+  {
+    "key": "policies/beyondmimic_moves/main",
+    "path": "examples/policies/beyondmimic_moves/main.py",
+    "tier": "policy",
+    "purpose": "Run any of the 60 BeyondMimic G1-Moves motion-tracking policies.",
+    "capabilities": [
+      "task.mimic",
+      "robot.g1"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/policies/beyondmimic_moves/main.py --clip B_DadDance --vis",
+    "optional_deps": []
+  },
+  {
+    "key": "policies/gmt/main",
+    "path": "examples/policies/gmt/main.py",
+    "tier": "policy",
+    "purpose": "Run the GMT general motion-tracking policy on a Unitree G1 in Genesis.",
+    "capabilities": [
+      "task.mimic",
+      "robot.g1"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/policies/gmt/main.py --vis",
+    "optional_deps": []
+  },
+  {
+    "key": "policies/holosoma/main",
+    "path": "examples/policies/holosoma/main.py",
+    "tier": "policy",
+    "purpose": "Drive the Holosoma velocity-command loco policy on a Unitree G1 in Genesis.",
+    "capabilities": [
+      "task.locomotion",
+      "robot.g1",
+      "deploy.real_robot"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/policies/holosoma/main.py --vis --vx 0.4",
+    "optional_deps": [
+      "onnx"
+    ]
+  },
+  {
+    "key": "policies/homie/keyboard_teleop",
+    "path": "examples/policies/homie/keyboard_teleop.py",
+    "tier": "policy",
+    "purpose": "Keyboard teleoperation for the HOMIE walk/stand tracker (sim/viser + real G1).",
+    "capabilities": [
+      "task.locomotion",
+      "robot.g1",
+      "teleop.keyboard",
+      "deploy.real_robot"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/policies/homie/keyboard_teleop.py --dummy --steps 50",
+    "optional_deps": []
+  },
+  {
+    "key": "policies/homie/main",
+    "path": "examples/policies/homie/main.py",
+    "tier": "policy",
+    "purpose": "Drive the HOMIE frozen walk/stand tracker on a Unitree G1 in Genesis.",
+    "capabilities": [
+      "task.locomotion",
+      "robot.g1"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/policies/homie/main.py --dummy --steps 50",
+    "optional_deps": []
+  },
+  {
+    "key": "policies/humanoid_gpt/analyze_record",
+    "path": "examples/policies/humanoid_gpt/analyze_record.py",
+    "tier": "policy",
+    "purpose": "Analyze an `eden deploy --debug_record` .npz: per-joint tracking RMS, torque",
+    "capabilities": [
+      "deploy.real_robot",
+      "robot.g1"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/policies/humanoid_gpt/analyze_record.py rec.npz",
+    "optional_deps": []
+  },
+  {
+    "key": "policies/humanoid_gpt/main",
+    "path": "examples/policies/humanoid_gpt/main.py",
+    "tier": "policy",
+    "purpose": "Run the Humanoid-GPT motion-tracker (MLP or Transformer) on a kinematic reference.",
+    "capabilities": [
+      "task.mimic",
+      "robot.g1",
+      "deploy.real_robot"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/policies/humanoid_gpt/main.py --vis",
+    "optional_deps": [
+      "onnx"
+    ]
+  },
+  {
+    "key": "policies/husky/main",
+    "path": "examples/policies/husky/main.py",
+    "tier": "policy",
+    "purpose": "Drive the HUSKY skateboarding policy on a Unitree G1 + skateboard in Genesis.",
+    "capabilities": [
+      "task.locomotion",
+      "robot.g1"
+    ],
+    "hardware": "gpu",
+    "run": "uv run python examples/policies/husky/main.py",
+    "optional_deps": [
+      "onnx"
+    ]
+  },
+  {
+    "key": "policies/metamotivo/main",
+    "path": "examples/policies/metamotivo/main.py",
+    "tier": "policy",
+    "purpose": "Run a pretrained MetaMotivo (FBcpr) policy on Eden's SMPL humanoid.",
+    "capabilities": [
+      "task.mimic",
+      "robot.smpl_humanoid"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/policies/metamotivo/main.py --vis",
+    "optional_deps": [
+      "metamotivo"
+    ]
+  },
+  {
+    "key": "policies/omnireset/main",
+    "path": "examples/policies/omnireset/main.py",
+    "tier": "policy",
+    "purpose": "Run UWLab's pretrained OmniReset peg-insertion expert in Eden and measure its success rate.",
+    "capabilities": [
+      "task.manipulation",
+      "robot.ur5e",
+      "robot.robotiq_2f85"
+    ],
+    "hardware": "gpu",
+    "run": "uv run python examples/policies/omnireset/main.py -b 128",
+    "optional_deps": []
+  },
+  {
+    "key": "policies/omnixtreme/main",
+    "path": "examples/policies/omnixtreme/main.py",
+    "tier": "policy",
+    "purpose": "Run the OmniXtreme motion-tracking policy on a Unitree G1 in Genesis.",
+    "capabilities": [
+      "task.mimic",
+      "robot.g1"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/policies/omnixtreme/main.py --motion-file examples/projects/mimic/beyondmimic/sample/G1_gangnam_style_V01_bvh_60hz.npz --vis",
+    "optional_deps": [
+      "onnx"
+    ]
+  },
+  {
+    "key": "policies/policy_switch/main",
+    "path": "examples/policies/policy_switch/main.py",
+    "tier": "policy",
+    "purpose": "Hot-swap between the Holosoma loco policy and the SONIC tracking policy on one G1.",
+    "capabilities": [
+      "task.locomotion",
+      "task.mimic",
+      "robot.g1",
+      "deploy.real_robot"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/policies/policy_switch/main.py --vis",
+    "optional_deps": [
+      "onnx"
+    ]
+  },
+  {
+    "key": "policies/protomotionv3/main",
+    "path": "examples/policies/protomotionv3/main.py",
+    "tier": "policy",
+    "purpose": "Run the ProtoMotions v3 motion-tracker (g1-bones-deploy) on a kinematic reference.",
+    "capabilities": [
+      "task.mimic",
+      "robot.g1",
+      "deploy.real_robot"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/policies/protomotionv3/main.py --vis",
+    "optional_deps": []
+  },
+  {
+    "key": "policies/simtoolreal/main",
+    "path": "examples/policies/simtoolreal/main.py",
+    "tier": "policy",
+    "purpose": "Sim2sim smoke-test for the SimToolReal policy port.",
+    "capabilities": [
+      "task.manipulation",
+      "task.dexterous",
+      "robot.iiwa14",
+      "robot.sharpa_wave"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/policies/simtoolreal/main.py --object mallet_hammer --render",
+    "optional_deps": []
+  },
+  {
+    "key": "policies/sonic/main",
+    "path": "examples/policies/sonic/main.py",
+    "tier": "policy",
+    "purpose": "Drive the GEAR-SONIC universal-token policy (g1 mode) on a kinematic reference.",
+    "capabilities": [
+      "task.mimic",
+      "robot.g1",
+      "deploy.real_robot"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/policies/sonic/main.py --vis",
+    "optional_deps": [
+      "onnx"
+    ]
+  },
+  {
+    "key": "policies/twist2/main",
+    "path": "examples/policies/twist2/main.py",
+    "tier": "policy",
+    "purpose": "Drive the TWIST2 motion-tracking policy (Unitree G1) on an Eden npz motion.",
+    "capabilities": [
+      "task.mimic",
+      "robot.g1"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/policies/twist2/main.py --vis",
+    "optional_deps": [
+      "onnx"
+    ]
+  },
+  {
+    "key": "policies/twist2/scripts/pkl_to_npz",
+    "path": "examples/policies/twist2/scripts/pkl_to_npz.py",
+    "tier": "policy",
+    "purpose": "Convert a TWIST2 enriched PKL motion into an Eden ``.npz`` motion file.",
+    "capabilities": [
+      "task.mimic",
+      "robot.g1"
+    ],
+    "hardware": "gpu",
+    "run": "uv run python examples/policies/twist2/scripts/pkl_to_npz.py --input-file examples/policies/twist2/resources/eyes_japan_greeting_01_hello_aita.pkl -o examples/policies/twist2/resources/greeting.npz",
+    "optional_deps": []
+  },
+  {
+    "key": "projects/locomotion/extreme_parkour/main",
+    "path": "examples/projects/locomotion/extreme_parkour/main.py",
+    "tier": "project",
+    "purpose": "Extreme-parkour playback (teacher or distilled depth student) for Unitree Go2, with the viewer.",
+    "capabilities": [
+      "task.locomotion",
+      "robot.go2",
+      "terrain.procedural",
+      "sensor.camera"
+    ],
+    "hardware": "gpu",
+    "run": "uv run python examples/projects/locomotion/extreme_parkour/main.py play",
+    "optional_deps": []
+  },
+  {
+    "key": "projects/locomotion/husky_skate/main",
+    "path": "examples/projects/locomotion/husky_skate/main.py",
+    "tier": "project",
+    "purpose": "HUSKY humanoid skateboarding: play a trained policy (Unitree G1 23-DOF + skateboard).",
+    "capabilities": [
+      "task.locomotion",
+      "robot.g1",
+      "terrain.procedural"
+    ],
+    "hardware": "gpu",
+    "run": "uv run python examples/projects/locomotion/husky_skate/main.py play --steps 50",
+    "optional_deps": []
+  },
+  {
+    "key": "projects/locomotion/move_forward",
+    "path": "examples/projects/locomotion/move_forward.py",
+    "tier": "project",
+    "purpose": "Train/eval the move_forward task with robot + controller + runner picked via CLI.",
+    "capabilities": [
+      "task.locomotion",
+      "robot.go1",
+      "robot.go2"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/projects/locomotion/move_forward.py --task move_forward",
+    "optional_deps": []
+  },
+  {
+    "key": "projects/locomotion/mujoco_playground/getup/main",
+    "path": "examples/projects/locomotion/mujoco_playground/getup/main.py",
+    "tier": "project",
+    "purpose": "Train and evaluate a Go1 getup (fall recovery) policy using RSL-RL.",
+    "capabilities": [
+      "task.locomotion",
+      "robot.go1"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/projects/locomotion/mujoco_playground/getup/main.py train",
+    "optional_deps": []
+  },
+  {
+    "key": "projects/locomotion/mujoco_playground/handstand/main",
+    "path": "examples/projects/locomotion/mujoco_playground/handstand/main.py",
+    "tier": "project",
+    "purpose": "Train and evaluate a Go1 handstand policy using RSL-RL.",
+    "capabilities": [
+      "task.locomotion",
+      "robot.go1"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/projects/locomotion/mujoco_playground/handstand/main.py train",
+    "optional_deps": []
+  },
+  {
+    "key": "projects/locomotion/velocity_tracking/main",
+    "path": "examples/projects/locomotion/velocity_tracking/main.py",
+    "tier": "project",
+    "purpose": "Velocity tracking training and interactive play for bipedal humanoids (G1 29DOF, LimX Oli).",
+    "capabilities": [
+      "task.locomotion",
+      "robot.g1",
+      "robot.oli",
+      "terrain.procedural",
+      "teleop.keyboard"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/projects/locomotion/velocity_tracking/main.py train",
+    "optional_deps": []
+  },
+  {
+    "key": "projects/manipulation/main",
+    "path": "examples/projects/manipulation/main.py",
+    "tier": "project",
+    "purpose": "Train / inference entry point for the manipulation tasks.",
+    "capabilities": [
+      "task.manipulation",
+      "robot.franka"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/projects/manipulation/main.py train --task manipulation_reach_droid",
+    "optional_deps": []
+  },
+  {
+    "key": "projects/manipulation/piano/main",
+    "path": "examples/projects/manipulation/piano/main.py",
+    "tier": "project",
+    "purpose": "Train two Wuji Hand2 hands to play the piano, then watch and hear what they learned.",
+    "capabilities": [
+      "task.piano",
+      "robot.wuji_hand2_2",
+      "sensor.piano_audio"
+    ],
+    "hardware": "gpu",
+    "run": "uv run python examples/projects/manipulation/piano/main.py train --song twinkle_twinkle",
+    "optional_deps": []
+  },
+  {
+    "key": "projects/manipulation/polaris/main",
+    "path": "examples/projects/manipulation/polaris/main.py",
+    "tier": "project",
+    "purpose": "Keyboard-teleop a Droid arm across the Polaris Gaussian-splat manipulation scenes.",
+    "capabilities": [
+      "task.manipulation",
+      "dataset.droid",
+      "render.splat",
+      "sensor.camera",
+      "teleop.keyboard"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/projects/manipulation/polaris/main.py --task polaris_block_stack_kitchen",
+    "optional_deps": []
+  },
+  {
+    "key": "projects/manipulation/simpler/main",
+    "path": "examples/projects/manipulation/simpler/main.py",
+    "tier": "project",
+    "purpose": "Keyboard-teleop a WidowX-250 across the SIMPLER Bridge manipulation tasks.",
+    "capabilities": [
+      "task.manipulation",
+      "dataset.bridge",
+      "robot.wx250s",
+      "sensor.camera",
+      "teleop.keyboard"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/projects/manipulation/simpler/main.py --vis",
+    "optional_deps": []
+  },
+  {
+    "key": "projects/mimic/assistmimic/main",
+    "path": "examples/projects/mimic/assistmimic/main.py",
+    "tier": "project",
+    "purpose": "AssistMimic in Eden: a PHC-initialized caregiver helps a weakened recipient up (SMPL humanoids).",
+    "capabilities": [
+      "task.mimic",
+      "dataset.inter_x",
+      "dataset.hhi_assist"
+    ],
+    "hardware": "gpu",
+    "run": "uv run python examples/projects/mimic/assistmimic/main.py train",
+    "optional_deps": []
+  },
+  {
+    "key": "projects/mimic/assistmimic/scripts/convert_pair_motion",
+    "path": "examples/projects/mimic/assistmimic/scripts/convert_pair_motion.py",
+    "tier": "project",
+    "purpose": "Convert an AssistMimic paired ``.pkl`` (SMPL-X, 52 joints) into the SMPL (24-body) reference ``.npz``.",
+    "capabilities": [
+      "task.mimic",
+      "dataset.inter_x",
+      "dataset.hhi_assist",
+      "retarget.human"
+    ],
+    "hardware": "cpu",
+    "run": "python examples/projects/mimic/assistmimic/scripts/convert_pair_motion.py --dataset inter-x --pkl <interx.pkl> --smpl-dir <data/smpl> -o data/interx.npz",
+    "optional_deps": []
+  },
+  {
+    "key": "projects/mimic/assistmimic/scripts/generate_smpl_xml",
+    "path": "examples/projects/mimic/assistmimic/scripts/generate_smpl_xml.py",
+    "tier": "project",
+    "purpose": "Generate the PHC SMPL humanoid MJCF (neutral, zero betas) used by the ``phc_3`` checkpoint.",
+    "capabilities": [
+      "task.mimic",
+      "robot.smpl"
+    ],
+    "hardware": "cpu",
+    "run": "python examples/projects/mimic/assistmimic/scripts/generate_smpl_xml.py --smpl-dir <data/smpl> -o smpl_humanoid_phc.xml",
+    "optional_deps": []
+  },
+  {
+    "key": "projects/mimic/beyondmimic/main",
+    "path": "examples/projects/mimic/beyondmimic/main.py",
+    "tier": "project",
+    "purpose": "BeyondMimic \u2014 motion imitation task.",
+    "capabilities": [
+      "task.mimic",
+      "robot.g1",
+      "deploy.real_robot"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/projects/mimic/beyondmimic/main.py train",
+    "optional_deps": []
+  },
+  {
+    "key": "projects/mimic/beyondmimic/scripts/csv_to_npz",
+    "path": "examples/projects/mimic/beyondmimic/scripts/csv_to_npz.py",
+    "tier": "project",
+    "purpose": "Replay a motion from a CSV file and export it to an Eden .npz motion clip (BeyondMimic data prep).",
+    "capabilities": [
+      "task.mimic",
+      "robot.g1"
+    ],
+    "hardware": "gpu",
+    "run": "uv run python examples/projects/mimic/beyondmimic/scripts/csv_to_npz.py --input-file path_to_input.csv --input-fps 60",
+    "optional_deps": []
+  },
+  {
+    "key": "projects/mimic/beyondmimic/scripts/replay_npz",
+    "path": "examples/projects/mimic/beyondmimic/scripts/replay_npz.py",
+    "tier": "project",
+    "purpose": "Replay a converted .npz motion clip on a G1 in an interactive scene (BeyondMimic data prep).",
+    "capabilities": [
+      "task.mimic",
+      "robot.g1"
+    ],
+    "hardware": "gpu",
+    "run": "uv run python examples/projects/mimic/beyondmimic/scripts/replay_npz.py --file path_to_motion.npz",
+    "optional_deps": []
+  },
+  {
+    "key": "projects/mimic/contrack/render",
+    "path": "examples/projects/mimic/contrack/render.py",
+    "tier": "project",
+    "purpose": "ConTrack \u2014 render a trained checkpoint to an inference video.",
+    "capabilities": [
+      "task.mimic",
+      "robot.xarm7_xhand"
+    ],
+    "hardware": "gpu",
+    "run": "uv run python examples/projects/mimic/contrack/render.py --data examples/projects/mimic/contrack/sample/dexterhand-Cylinder_00-fps_20-xarm7_xhand-3600_3700.h5 --auto-start",
+    "optional_deps": []
+  },
+  {
+    "key": "projects/mimic/general_mimic/main",
+    "path": "examples/projects/mimic/general_mimic/main.py",
+    "tier": "project",
+    "purpose": "General-mimic \u2014 inference helper with ghost overlay + sequential motion exhaustion.",
+    "capabilities": [
+      "task.mimic",
+      "robot.g1",
+      "dataset.lafan1"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/projects/mimic/general_mimic/main.py inference --model /path/to/general_mimic.pt",
+    "optional_deps": []
+  },
+  {
+    "key": "projects/mimic/mimic_beyondmimic/main",
+    "path": "examples/projects/mimic/mimic_beyondmimic/main.py",
+    "tier": "project",
+    "purpose": "MimicRLEnvBase BeyondMimic \u2014 motion imitation task.",
+    "capabilities": [
+      "task.mimic",
+      "robot.g1"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/projects/mimic/mimic_beyondmimic/main.py train",
+    "optional_deps": []
+  },
+  {
+    "key": "projects/mimic/supermimic/bones_seed_clip_list",
+    "path": "examples/projects/mimic/supermimic/bones_seed_clip_list.py",
+    "tier": "project",
+    "purpose": "Write the BONES-SEED G1 clip list SuperMimic trains on: a name filter, then a feasibility filter.",
+    "capabilities": [
+      "task.mimic",
+      "robot.g1",
+      "dataset.seed"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/projects/mimic/supermimic/bones_seed_clip_list.py --raw-data-path /data/bones_seed/g1/csv -o bones_seed_clips.json",
+    "optional_deps": []
+  },
+  {
+    "key": "projects/mimic/supermimic/evaluate",
+    "path": "examples/projects/mimic/supermimic/evaluate.py",
+    "tier": "project",
+    "purpose": "Benchmark a SuperMimic checkpoint: play every clip once from its first frame and count the falls.",
+    "capabilities": [
+      "task.mimic",
+      "robot.g1",
+      "dataset.lafan1"
+    ],
+    "hardware": "gpu",
+    "run": "uv run python examples/projects/mimic/supermimic/evaluate.py --checkpoint logs/supermimic/<run>/model_20000.pt",
+    "optional_deps": []
+  },
+  {
+    "key": "projects/reaching/reacher",
+    "path": "examples/projects/reaching/reacher.py",
+    "tier": "project",
+    "purpose": "Train / infer the Reacher benchmark task on a YAM arm with RSL-RL.",
+    "capabilities": [
+      "task.reaching",
+      "robot.yam"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/projects/reaching/reacher.py train",
+    "optional_deps": []
+  },
+  {
+    "key": "projects/sysid/xhand1/collect_data",
+    "path": "examples/projects/sysid/xhand1/collect_data.py",
+    "tier": "project",
+    "purpose": "Collect real-XHand1 sysid trajectories via the deployment interface.",
+    "capabilities": [
+      "task.sysid",
+      "robot.xhand",
+      "deploy.real_robot"
+    ],
+    "hardware": "real-robot",
+    "run": "uv run python examples/projects/sysid/xhand1/collect_data.py --side right --excitation chirp --seconds 30 --output data/xhand_chirp.npz",
+    "optional_deps": []
+  },
+  {
+    "key": "projects/sysid/xhand1/identify",
+    "path": "examples/projects/sysid/xhand1/identify.py",
+    "tier": "project",
+    "purpose": "Identify XHand1 DOF parameters from recorded real-hand trajectories.",
+    "capabilities": [
+      "task.sysid",
+      "robot.xhand"
+    ],
+    "hardware": "gpu",
+    "run": "uv run python examples/projects/sysid/xhand1/identify.py --trajectory data/xhand_chirp.npz --output results/xhand_sysid/",
+    "optional_deps": []
+  },
+  {
+    "key": "projects/sysid/xhand1/verify",
+    "path": "examples/projects/sysid/xhand1/verify.py",
+    "tier": "project",
+    "purpose": "Verify identified XHand1 parameters against a held-out trajectory.",
+    "capabilities": [
+      "task.sysid",
+      "robot.xhand"
+    ],
+    "hardware": "gpu",
+    "run": "uv run python examples/projects/sysid/xhand1/verify.py --trajectory data/xhand_prbs_verify.npz --params results/xhand_sysid/params_identified.yaml --output results/xhand_sysid/verify/",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/collision/drop_test",
+    "path": "examples/recipes/collision/drop_test.py",
+    "tier": "recipe",
+    "purpose": "Behavioral test of the collision mask: drop a cube onto the gripper.",
+    "capabilities": [
+      "collision.mask"
+    ],
+    "hardware": "gpu",
+    "run": "uv run python examples/recipes/collision/drop_test.py",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/collision/robotiq_2f85_grasp",
+    "path": "examples/recipes/collision/robotiq_2f85_grasp.py",
+    "tier": "recipe",
+    "purpose": "Teleop-grasp the closed-loop Robotiq 2F85 on a bare plane \u2014 the pad-only mask in action.",
+    "capabilities": [
+      "collision.mask",
+      "robot.robotiq_2f85",
+      "robot.franka",
+      "teleop.keyboard"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/collision/robotiq_2f85_grasp.py --cpu -s 150",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/collision/visualize_mask",
+    "path": "examples/recipes/collision/visualize_mask.py",
+    "tier": "recipe",
+    "purpose": "Visualize the per-geom collision mask (``collision_link_patterns``).",
+    "capabilities": [
+      "collision.mask"
+    ],
+    "hardware": "gpu",
+    "run": "uv run python examples/recipes/collision/visualize_mask.py",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/datasets/amass",
+    "path": "examples/recipes/datasets/amass.py",
+    "tier": "recipe",
+    "purpose": "Visualize the AMASS-retargeted G1 dataset by replaying clips on a G1.",
+    "capabilities": [
+      "dataset.amass",
+      "robot.g1"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/datasets/amass.py",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/datasets/amass_ground_first_frame",
+    "path": "examples/recipes/datasets/amass_ground_first_frame.py",
+    "tier": "recipe",
+    "purpose": "Visual demo: AMASS-soma-G1 clips with the GroundFirstFrame modifier.",
+    "capabilities": [
+      "dataset.amass",
+      "robot.g1"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/datasets/amass_ground_first_frame.py --raw-data-path /path/to/AMASS/retargeted_g1_soma",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/datasets/arctic",
+    "path": "examples/recipes/datasets/arctic.py",
+    "tier": "recipe",
+    "purpose": "Visualize the ARCTIC bimanual hand-object interaction dataset.",
+    "capabilities": [
+      "dataset.arctic"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/datasets/arctic.py",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/datasets/dex_ycb",
+    "path": "examples/recipes/datasets/dex_ycb.py",
+    "tier": "recipe",
+    "purpose": "Visualize the DexYCB hand-object grasping dataset (MANO keypoints + YCB objects).",
+    "capabilities": [
+      "dataset.dex_ycb"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/datasets/dex_ycb.py --data-path /path/to/dexycb",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/datasets/hhi_assist",
+    "path": "examples/recipes/datasets/hhi_assist.py",
+    "tier": "recipe",
+    "purpose": "Visualize the HHI-Assist human-human interaction dataset skeletons.",
+    "capabilities": [
+      "dataset.hhi_assist"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/datasets/hhi_assist.py",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/datasets/lafan1",
+    "path": "examples/recipes/datasets/lafan1.py",
+    "tier": "recipe",
+    "purpose": "Visualize the LAFAN1-retargeted G1 dataset by replaying a clip on a G1.",
+    "capabilities": [
+      "dataset.lafan1",
+      "robot.g1"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/datasets/lafan1.py",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/datasets/lafan1_smooth_start",
+    "path": "examples/recipes/datasets/lafan1_smooth_start.py",
+    "tier": "recipe",
+    "purpose": "Visual side-by-side: LAFAN1 clips before and after the smooth-start modifier.",
+    "capabilities": [
+      "dataset.lafan1",
+      "robot.g1"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/datasets/lafan1_smooth_start.py --lafan1-dir /path/to/LAFAN1_Retargeting_Dataset/g1",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/datasets/omomo",
+    "path": "examples/recipes/datasets/omomo.py",
+    "tier": "recipe",
+    "purpose": "Visualize the OMOMO human-object manipulation dataset (SMPL-H skeleton + object).",
+    "capabilities": [
+      "dataset.omomo"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/datasets/omomo.py --data-path /path/to/omomo",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/datasets/phuma",
+    "path": "examples/recipes/datasets/phuma.py",
+    "tier": "recipe",
+    "purpose": "Visualize the PHUMA-retargeted G1 dataset with the offline Translate modifier.",
+    "capabilities": [
+      "dataset.phuma",
+      "robot.g1"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/datasets/phuma.py",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/datasets/seed",
+    "path": "examples/recipes/datasets/seed.py",
+    "tier": "recipe",
+    "purpose": "Visualize the SEED-retargeted G1 dataset by replaying clips on a G1.",
+    "capabilities": [
+      "dataset.seed",
+      "robot.g1"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/datasets/seed.py",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/deployment/real_franka_states",
+    "path": "examples/recipes/deployment/real_franka_states.py",
+    "tier": "recipe",
+    "purpose": "Compare sim vs real sensor readings on a Franka Emika Panda to verify convention consistency.",
+    "capabilities": [
+      "robot.franka",
+      "deploy.real_robot"
+    ],
+    "hardware": "real-robot",
+    "run": "LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libstdc++.so.6 uv run python examples/recipes/deployment/real_franka_states.py",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/deployment/real_franka_teleoperation_keyboard",
+    "path": "examples/recipes/deployment/real_franka_teleoperation_keyboard.py",
+    "tier": "recipe",
+    "purpose": "Keyboard teleoperation of the real Franka Emika Panda via panda-py.",
+    "capabilities": [
+      "teleop.keyboard",
+      "robot.franka",
+      "deploy.real_robot"
+    ],
+    "hardware": "real-robot",
+    "run": "LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libstdc++.so.6 uv run python examples/recipes/deployment/real_franka_teleoperation_keyboard.py",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/deployment/real_g1_states",
+    "path": "examples/recipes/deployment/real_g1_states.py",
+    "tier": "recipe",
+    "purpose": "Compare sim vs real sensor readings on a Unitree G1 to verify convention consistency.",
+    "capabilities": [
+      "robot.g1",
+      "deploy.real_robot"
+    ],
+    "hardware": "real-robot",
+    "run": "LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libstdc++.so.6 uv run python examples/recipes/deployment/real_g1_states.py",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/deployment/real_oli_states",
+    "path": "examples/recipes/deployment/real_oli_states.py",
+    "tier": "recipe",
+    "purpose": "Compare sim vs real sensor readings on a LimX Oli to verify convention consistency.",
+    "capabilities": [
+      "robot.oli",
+      "deploy.real_robot"
+    ],
+    "hardware": "real-robot",
+    "run": "uv run python examples/recipes/deployment/real_oli_states.py",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/deployment/real_oli_teleoperation_slider",
+    "path": "examples/recipes/deployment/real_oli_teleoperation_slider.py",
+    "tier": "recipe",
+    "purpose": "Teleoperate a real LimX Oli with GUI joint sliders in the interactive viewer.",
+    "capabilities": [
+      "teleop.gui",
+      "robot.oli",
+      "deploy.real_robot"
+    ],
+    "hardware": "real-robot",
+    "run": "uv run python examples/recipes/deployment/real_oli_teleoperation_slider.py",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/deployment/real_wuji_hand2",
+    "path": "examples/recipes/deployment/real_wuji_hand2.py",
+    "tier": "recipe",
+    "purpose": "Open and close a real Wuji Hand 2 through the ``WujiHandDeployment`` backend.",
+    "capabilities": [
+      "robot.wuji_hand2_2",
+      "deploy.real_robot"
+    ],
+    "hardware": "real-robot",
+    "run": "WUJI_TELEMETRY_DISABLE=1 uv run python examples/recipes/deployment/real_wuji_hand2.py",
+    "optional_deps": [
+      "wuji"
+    ]
+  },
+  {
+    "key": "recipes/deployment/real_xhand",
+    "path": "examples/recipes/deployment/real_xhand.py",
+    "tier": "recipe",
+    "purpose": "Send the same sinusoidal actions to sim and real XHand left hand side-by-side.",
+    "capabilities": [
+      "robot.xhand",
+      "deploy.real_robot"
+    ],
+    "hardware": "real-robot",
+    "run": "uv run python examples/recipes/deployment/real_xhand.py",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/heterogeneous/heterogeneous_articulated",
+    "path": "examples/recipes/heterogeneous/heterogeneous_articulated.py",
+    "tier": "recipe",
+    "purpose": "Heterogeneous articulated Arctic object variants dropped across parallel environments.",
+    "capabilities": [
+      "scene.heterogeneous"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/heterogeneous/heterogeneous_articulated.py -v",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/heterogeneous/heterogeneous_sim",
+    "path": "examples/recipes/heterogeneous/heterogeneous_sim.py",
+    "tier": "recipe",
+    "purpose": "Simulate heterogeneous YCB object variants across parallel environments.",
+    "capabilities": [
+      "scene.heterogeneous"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/heterogeneous/heterogeneous_sim.py -v",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/mochi/articulated_arm",
+    "path": "examples/recipes/mochi/articulated_arm.py",
+    "tier": "recipe",
+    "purpose": "Mochi articulated arm: a Franka Panda grasps and lifts a small soft box under PD joint control.",
+    "capabilities": [
+      "solver.mochi",
+      "robot.franka"
+    ],
+    "hardware": "gpu-fp64",
+    "run": "uv run python examples/recipes/mochi/articulated_arm.py -v",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/mochi/articulated_finray_grasp",
+    "path": "examples/recipes/mochi/articulated_finray_grasp.py",
+    "tier": "recipe",
+    "purpose": "Mochi arm + soft fingers: a Franka wearing the FinRay gripper picks a box off the ground and lifts it.",
+    "capabilities": [
+      "solver.mochi",
+      "robot.franka"
+    ],
+    "hardware": "gpu-fp64",
+    "run": "uv run python examples/recipes/mochi/articulated_finray_grasp.py -v",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/mochi/articulated_finray_grasp_nyx",
+    "path": "examples/recipes/mochi/articulated_finray_grasp_nyx.py",
+    "tier": "recipe",
+    "purpose": "A Franka with soft FinRay fingers lifting a YCB object, path traced by Nyx from two camera shots.",
+    "capabilities": [
+      "solver.mochi",
+      "render.nyx",
+      "robot.franka"
+    ],
+    "hardware": "gpu-fp64",
+    "run": "uv run python examples/recipes/mochi/articulated_finray_grasp_nyx.py",
+    "optional_deps": [
+      "nyx"
+    ]
+  },
+  {
+    "key": "recipes/mochi/bolt_nut_self_screw",
+    "path": "examples/recipes/mochi/bolt_nut_self_screw.py",
+    "tier": "recipe",
+    "purpose": "Mochi thread contact: a nut screws itself down a fixed bolt at plain 60 Hz steps.",
+    "capabilities": [
+      "solver.mochi"
+    ],
+    "hardware": "gpu-fp64",
+    "run": "uv run python examples/recipes/mochi/bolt_nut_self_screw.py -v",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/mochi/cloth",
+    "path": "examples/recipes/mochi/cloth.py",
+    "tier": "recipe",
+    "purpose": "Mochi thin shells: a sheet draped over a rigid box, and a ball caught by a sheet whose held corners sway.",
+    "capabilities": [
+      "solver.mochi"
+    ],
+    "hardware": "gpu-fp64",
+    "run": "uv run python examples/recipes/mochi/cloth.py -v",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/mochi/cloth_arm",
+    "path": "examples/recipes/mochi/cloth_arm.py",
+    "tier": "recipe",
+    "purpose": "Mochi benchmark scene: a Franka arm pressing a 31x31 self-colliding cloth against the ground.",
+    "capabilities": [
+      "solver.mochi",
+      "robot.franka"
+    ],
+    "hardware": "gpu-fp64",
+    "run": "uv run python examples/recipes/mochi/cloth_arm.py -v",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/mochi/cloth_p1q6",
+    "path": "examples/recipes/mochi/cloth_p1q6.py",
+    "tier": "recipe",
+    "purpose": "Mochi contact quadrature A/B: how far a box edge shows through a coarse drape at three vs six samples per triangle.",
+    "capabilities": [
+      "solver.mochi"
+    ],
+    "hardware": "gpu-fp64",
+    "run": "uv run python examples/recipes/mochi/cloth_p1q6.py -v",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/mochi/cloth_teleop",
+    "path": "examples/recipes/mochi/cloth_teleop.py",
+    "tier": "recipe",
+    "purpose": "Keyboard or SpaceMouse teleoperation of a Franka grabbing two stacked Mochi cloths draped over cubes.",
+    "capabilities": [
+      "solver.mochi",
+      "robot.franka",
+      "teleop.keyboard",
+      "teleop.spacemouse"
+    ],
+    "hardware": "gpu-fp64",
+    "run": "uv run python examples/recipes/mochi/cloth_teleop.py",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/mochi/cloth_tshirt",
+    "path": "examples/recipes/mochi/cloth_tshirt.py",
+    "tier": "recipe",
+    "purpose": "Mochi benchmark scene: the mochi t-shirt (3593 nodes) falling onto the ground with self-contact.",
+    "capabilities": [
+      "solver.mochi"
+    ],
+    "hardware": "gpu-fp64",
+    "run": "uv run python examples/recipes/mochi/cloth_tshirt.py -v",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/mochi/contacts_rj45_plug",
+    "path": "examples/recipes/mochi/contacts_rj45_plug.py",
+    "tier": "recipe",
+    "purpose": "Mochi RJ45 insertion: a plug driven into a socket past a sprung latch, trailing a deformable cable.",
+    "capabilities": [
+      "solver.mochi"
+    ],
+    "hardware": "gpu-fp64",
+    "run": "uv run python examples/recipes/mochi/contacts_rj45_plug.py -v",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/mochi/contacts_rj45_plug_nyx",
+    "path": "examples/recipes/mochi/contacts_rj45_plug_nyx.py",
+    "tier": "recipe",
+    "purpose": "The RJ45 insertion of ``contacts_rj45_plug.py``, path traced by Nyx from a close or a wide shot.",
+    "capabilities": [
+      "solver.mochi",
+      "render.nyx"
+    ],
+    "hardware": "gpu-fp64",
+    "run": "uv run python examples/recipes/mochi/contacts_rj45_plug_nyx.py",
+    "optional_deps": [
+      "nyx"
+    ]
+  },
+  {
+    "key": "recipes/mochi/finray_gripper",
+    "path": "examples/recipes/mochi/finray_gripper.py",
+    "tier": "recipe",
+    "purpose": "Mochi soft fingers on a rigid gripper: a Schunk WSG-50 with deformable FinRay fingers closing on a box.",
+    "capabilities": [
+      "solver.mochi"
+    ],
+    "hardware": "gpu-fp64",
+    "run": "uv run python examples/recipes/mochi/finray_gripper.py -v",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/mochi/loop_closure",
+    "path": "examples/recipes/mochi/loop_closure.py",
+    "tier": "recipe",
+    "purpose": "Mochi loop closure: a four-bar linkage closed by a connect equality, next to two welded boxes.",
+    "capabilities": [
+      "solver.mochi"
+    ],
+    "hardware": "gpu-fp64",
+    "run": "uv run python examples/recipes/mochi/loop_closure.py -v",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/mochi/newton_cradle",
+    "path": "examples/recipes/mochi/newton_cradle.py",
+    "tier": "recipe",
+    "purpose": "Mochi Newton's cradle: a five-ball elastic impact chain under implicit integration (BDF2 vs backward Euler).",
+    "capabilities": [
+      "solver.mochi"
+    ],
+    "hardware": "gpu-fp64",
+    "run": "uv run python examples/recipes/mochi/newton_cradle.py -v",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/mochi/newton_cradle_nyx",
+    "path": "examples/recipes/mochi/newton_cradle_nyx.py",
+    "tier": "recipe",
+    "purpose": "The Newton's cradle of ``newton_cradle.py``, path traced by Nyx: polished steel balls in a studio light.",
+    "capabilities": [
+      "solver.mochi",
+      "render.nyx"
+    ],
+    "hardware": "gpu-fp64",
+    "run": "uv run python examples/recipes/mochi/newton_cradle_nyx.py",
+    "optional_deps": [
+      "nyx"
+    ]
+  },
+  {
+    "key": "recipes/mochi/rigid_bodies",
+    "path": "examples/recipes/mochi/rigid_bodies.py",
+    "tier": "recipe",
+    "purpose": "Mochi rigid bodies: a sphere and a cube dropped onto a table standing on the ground.",
+    "capabilities": [
+      "solver.mochi"
+    ],
+    "hardware": "gpu-fp64",
+    "run": "uv run python examples/recipes/mochi/rigid_bodies.py -v",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/mochi/rod_helix",
+    "path": "examples/recipes/mochi/rod_helix.py",
+    "tier": "recipe",
+    "purpose": "Mochi benchmark scene: a helical spring (129 nodes) hanging from its first node, ringing under gravity.",
+    "capabilities": [
+      "solver.mochi"
+    ],
+    "hardware": "gpu-fp64",
+    "run": "uv run python examples/recipes/mochi/rod_helix.py -v",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/mochi/rods",
+    "path": "examples/recipes/mochi/rods.py",
+    "tier": "recipe",
+    "purpose": "Mochi rods: a rope clamped at both ends, a stiff cantilever, and a loose rope dropped onto the ground.",
+    "capabilities": [
+      "solver.mochi"
+    ],
+    "hardware": "gpu-fp64",
+    "run": "uv run python examples/recipes/mochi/rods.py -v",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/mochi/rope_arm",
+    "path": "examples/recipes/mochi/rope_arm.py",
+    "tier": "recipe",
+    "purpose": "Mochi benchmark scene: a Franka arm pressing the middle of a 64-node rope lying on the ground.",
+    "capabilities": [
+      "solver.mochi",
+      "robot.franka"
+    ],
+    "hardware": "gpu-fp64",
+    "run": "uv run python examples/recipes/mochi/rope_arm.py -v",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/mochi/rss_demo_routines",
+    "path": "examples/recipes/mochi/rss_demo_routines.py",
+    "tier": "recipe",
+    "purpose": "RoboSimStudio's three demo routines, played through ``env.step`` on Eden's Mochi versions of their tasks.",
+    "capabilities": [
+      "solver.mochi",
+      "robot.yam",
+      "task.manipulation"
+    ],
+    "hardware": "gpu",
+    "run": "uv run python examples/recipes/mochi/rss_demo_routines.py --task mochi_wipe_the_bar",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/mochi/soft_bodies",
+    "path": "examples/recipes/mochi/soft_bodies.py",
+    "tier": "recipe",
+    "purpose": "Mochi deformable bodies: soft spheres and a soft cube dropped on the ground, a rigid box landing on a soft slab.",
+    "capabilities": [
+      "solver.mochi"
+    ],
+    "hardware": "gpu-fp64",
+    "run": "uv run python examples/recipes/mochi/soft_bodies.py -v",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/mochi/soft_duck",
+    "path": "examples/recipes/mochi/soft_duck.py",
+    "tier": "recipe",
+    "purpose": "Mochi benchmark scene: the mochi duck (1899 nodes, 8608 tetrahedra) dropped onto the ground.",
+    "capabilities": [
+      "solver.mochi"
+    ],
+    "hardware": "gpu-fp64",
+    "run": "uv run python examples/recipes/mochi/soft_duck.py -v",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/mochi/teleop/meta_cloth_folding",
+    "path": "examples/recipes/mochi/teleop/meta_cloth_folding.py",
+    "tier": "recipe",
+    "purpose": "Bimanual YAM t-shirt folding in Mochi, teleoperated with Meta Quest controllers.",
+    "capabilities": [
+      "solver.mochi",
+      "robot.yam",
+      "teleop.metaquest"
+    ],
+    "hardware": "gpu-fp64",
+    "run": "uv run python examples/recipes/mochi/teleop/meta_cloth_folding.py",
+    "optional_deps": [
+      "metaquest"
+    ]
+  },
+  {
+    "key": "recipes/mochi/wuji_hand_soft_glove",
+    "path": "examples/recipes/mochi/wuji_hand_soft_glove.py",
+    "tier": "recipe",
+    "purpose": "Mochi nested soft pads + blended outer glove: realistic Wuji Hand 2.2 soft-glove cylinder power grasp.",
+    "capabilities": [
+      "solver.mochi"
+    ],
+    "hardware": "gpu-fp64",
+    "run": "uv run python examples/recipes/mochi/wuji_hand_soft_glove.py -v",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/motion_optimization/tcrs/adapt_clip",
+    "path": "examples/recipes/motion_optimization/tcrs/adapt_clip.py",
+    "tier": "recipe",
+    "purpose": "Adapt a flat-ground G1 motion clip to a terrain with the TCRS optimizer.",
+    "capabilities": [
+      "retarget.tcrs",
+      "robot.g1",
+      "terrain.procedural"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/motion_optimization/tcrs/adapt_clip.py --demo",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/motion_optimization/tcrs/adapt_dataset",
+    "path": "examples/recipes/motion_optimization/tcrs/adapt_dataset.py",
+    "tier": "recipe",
+    "purpose": "Wire the TCRSTerrainAdapt dataset modifier: adapt a motion dataset to stairs.",
+    "capabilities": [
+      "retarget.tcrs",
+      "robot.g1",
+      "terrain.procedural"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/motion_optimization/tcrs/adapt_dataset.py",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/motion_optimization/tcrs/render_on_terrain",
+    "path": "examples/recipes/motion_optimization/tcrs/render_on_terrain.py",
+    "tier": "recipe",
+    "purpose": "Replay a (TCRS-adapted) motion clip on its terrain and record an mp4.",
+    "capabilities": [
+      "retarget.tcrs",
+      "robot.g1",
+      "terrain.procedural",
+      "render.offscreen"
+    ],
+    "hardware": "gpu",
+    "run": "uv run python examples/recipes/motion_optimization/tcrs/render_on_terrain.py --demo",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/nedo/standalone",
+    "path": "examples/recipes/nedo/standalone.py",
+    "tier": "recipe",
+    "purpose": "Run a NeDO simulation from a standalone YAML plan and export its trajectory.",
+    "capabilities": [
+      "solver.nedo"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/nedo/standalone.py --config ../nedo/examples/configs/beam-stiffness-ratio.yaml --weights ../nedo/checkpoints/2026-12-05.pt -o outputs/beam -s 1",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/physics/aero_benchmarks",
+    "path": "examples/recipes/physics/aero_benchmarks.py",
+    "tier": "recipe",
+    "purpose": "Measure a paper airplane launch, card drop, flutter and A4 landing in still air.",
+    "capabilities": [
+      "solver.aero",
+      "solver.mochi"
+    ],
+    "hardware": "gpu-fp64",
+    "run": "uv run python examples/recipes/physics/aero_benchmarks.py",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/physics/aero_open_flow",
+    "path": "examples/recipes/physics/aero_open_flow.py",
+    "tier": "recipe",
+    "purpose": "Visualize an open tunnel, a fan, a sweeping jet and suction with passive smoke.",
+    "capabilities": [
+      "solver.aero"
+    ],
+    "hardware": "gpu-fp64",
+    "run": "uv run python examples/recipes/physics/aero_open_flow.py",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/physics/aero_rigid",
+    "path": "examples/recipes/physics/aero_rigid.py",
+    "tier": "recipe",
+    "purpose": "Couple a free plate, tumbling card, wind turbine or driven piston to a 3D air grid.",
+    "capabilities": [
+      "solver.aero",
+      "solver.rigid"
+    ],
+    "hardware": "gpu-fp64",
+    "run": "uv run python examples/recipes/physics/aero_rigid.py --case plate",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/physics/aero_shared",
+    "path": "examples/recipes/physics/aero_shared.py",
+    "tier": "recipe",
+    "purpose": "Couple Mochi shells, free plates and articulated arms on one air grid.",
+    "capabilities": [
+      "solver.aero",
+      "solver.rigid",
+      "solver.mochi"
+    ],
+    "hardware": "gpu-fp64",
+    "run": "uv run python examples/recipes/physics/aero_shared.py --case arms",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/physics/aero_sheet",
+    "path": "examples/recipes/physics/aero_sheet.py",
+    "tier": "recipe",
+    "purpose": "Drop a sheet in still air or lift a pinned sheet in a gust using Mochi and a 3D MAC grid.",
+    "capabilities": [
+      "solver.aero",
+      "solver.mochi"
+    ],
+    "hardware": "gpu-fp64",
+    "run": "uv run python examples/recipes/physics/aero_sheet.py --record",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/physics/aero_strong",
+    "path": "examples/recipes/physics/aero_strong.py",
+    "tier": "recipe",
+    "purpose": "Compare split and strong air coupling on a moving Mochi shell.",
+    "capabilities": [
+      "solver.aero",
+      "solver.mochi"
+    ],
+    "hardware": "gpu-fp64",
+    "run": "uv run python examples/recipes/physics/aero_strong.py",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/physics/aero_wind_tunnel",
+    "path": "examples/recipes/physics/aero_wind_tunnel.py",
+    "tier": "recipe",
+    "purpose": "Measure lift and drag on plates and 3D models in a virtual wind tunnel.",
+    "capabilities": [
+      "solver.aero"
+    ],
+    "hardware": "gpu-fp64",
+    "run": "uv run python examples/recipes/physics/aero_wind_tunnel.py --video",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/physics/coupler_cloth_on_rigid",
+    "path": "examples/recipes/physics/coupler_cloth_on_rigid.py",
+    "tier": "recipe",
+    "purpose": "A PBD cloth sheet drapes over a fixed rigid sphere via two-way PBD-rigid coupling.",
+    "capabilities": [
+      "solver.pbd",
+      "solver.rigid"
+    ],
+    "hardware": "gpu",
+    "run": "uv run python examples/recipes/physics/coupler_cloth_on_rigid.py -v",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/physics/coupler_cut_dragon",
+    "path": "examples/recipes/physics/coupler_cut_dragon.py",
+    "tier": "recipe",
+    "purpose": "An MPM-elastic dragon is sliced by a rigid cross-cutter via two-way MPM-rigid coupling.",
+    "capabilities": [
+      "solver.mpm",
+      "solver.rigid"
+    ],
+    "hardware": "gpu",
+    "run": "uv run python examples/recipes/physics/coupler_cut_dragon.py -v",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/physics/coupler_cut_dragon_teleop",
+    "path": "examples/recipes/physics/coupler_cut_dragon_teleop.py",
+    "tier": "recipe",
+    "purpose": "Keyboard-teleoperate a Franka to slice an MPM-elastic dragon via two-way MPM-rigid coupling.",
+    "capabilities": [
+      "solver.mpm",
+      "solver.rigid",
+      "robot.franka",
+      "teleop.keyboard"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/physics/coupler_cut_dragon_teleop.py -v",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/physics/coupler_flush_cubes",
+    "path": "examples/recipes/physics/coupler_flush_cubes.py",
+    "tier": "recipe",
+    "purpose": "Two MPM-liquid jets flush three MPM-elastic solids across the floor in one all-MPM scene.",
+    "capabilities": [
+      "solver.mpm"
+    ],
+    "hardware": "gpu",
+    "run": "uv run python examples/recipes/physics/coupler_flush_cubes.py -v",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/physics/coupler_rigid_mpm",
+    "path": "examples/recipes/physics/coupler_rigid_mpm.py",
+    "tier": "recipe",
+    "purpose": "An MPM-elastic cube welded to a kinematically-driven rigid box via particle constraints.",
+    "capabilities": [
+      "solver.mpm",
+      "solver.rigid"
+    ],
+    "hardware": "gpu",
+    "run": "uv run python examples/recipes/physics/coupler_rigid_mpm.py -v",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/physics/coupler_water_wheel",
+    "path": "examples/recipes/physics/coupler_water_wheel.py",
+    "tier": "recipe",
+    "purpose": "A liquid jet (SPH or MPM) pours onto a rigid water wheel and spins it via two-way coupling.",
+    "capabilities": [
+      "solver.sph",
+      "solver.mpm",
+      "solver.rigid"
+    ],
+    "hardware": "gpu",
+    "run": "uv run python examples/recipes/physics/coupler_water_wheel.py -v",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/physics/fem_hard_soft_constraint",
+    "path": "examples/recipes/physics/fem_hard_soft_constraint.py",
+    "tier": "recipe",
+    "purpose": "FEM soft bodies pinned by vertex constraints, contrasting soft-spring and hard-kinematic modes.",
+    "capabilities": [
+      "solver.fem"
+    ],
+    "hardware": "gpu",
+    "run": "uv run python examples/recipes/physics/fem_hard_soft_constraint.py -v",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/physics/ipc_objects_falling",
+    "path": "examples/recipes/physics/ipc_objects_falling.py",
+    "tier": "recipe",
+    "purpose": "IPC cloth + soft ball falling onto a rigid cube.",
+    "capabilities": [
+      "solver.ipc",
+      "solver.fem",
+      "solver.rigid"
+    ],
+    "hardware": "gpu",
+    "run": "uv run python examples/recipes/physics/ipc_objects_falling.py -v",
+    "optional_deps": [
+      "libuipc"
+    ]
+  },
+  {
+    "key": "recipes/physics/ipc_robot_cloth_teleop",
+    "path": "examples/recipes/physics/ipc_robot_cloth_teleop.py",
+    "tier": "recipe",
+    "purpose": "Interactive Franka teleoperation with two FEM cloths and a grid of rigid cubes.",
+    "capabilities": [
+      "solver.ipc",
+      "solver.fem",
+      "solver.rigid",
+      "robot.franka",
+      "teleop.spacemouse"
+    ],
+    "hardware": "gpu",
+    "run": "uv run python examples/recipes/physics/ipc_robot_cloth_teleop.py -v",
+    "optional_deps": [
+      "libuipc",
+      "spacemouse"
+    ]
+  },
+  {
+    "key": "recipes/physics/ipc_robot_grasp_cube",
+    "path": "examples/recipes/physics/ipc_robot_grasp_cube.py",
+    "tier": "recipe",
+    "purpose": "Franka robot grasping a deformable FEM cube through IPC coupling.",
+    "capabilities": [
+      "solver.ipc",
+      "solver.fem",
+      "solver.rigid",
+      "robot.franka"
+    ],
+    "hardware": "gpu",
+    "run": "uv run python examples/recipes/physics/ipc_robot_grasp_cube.py -v",
+    "optional_deps": [
+      "libuipc"
+    ]
+  },
+  {
+    "key": "recipes/physics/mpm_sand_wheel",
+    "path": "examples/recipes/physics/mpm_sand_wheel.py",
+    "tier": "recipe",
+    "purpose": "A stream of MPM sand pours over a cascade of rigid wheels via two-way MPM-rigid coupling.",
+    "capabilities": [
+      "solver.mpm",
+      "solver.rigid"
+    ],
+    "hardware": "gpu",
+    "run": "uv run python examples/recipes/physics/mpm_sand_wheel.py -v",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/physics/mpm_tutorial",
+    "path": "examples/recipes/physics/mpm_tutorial.py",
+    "tier": "recipe",
+    "purpose": "An elastic box, a liquid box, and an elastoplastic sphere fall onto the ground under the MPM solver.",
+    "capabilities": [
+      "solver.mpm"
+    ],
+    "hardware": "gpu",
+    "run": "uv run python examples/recipes/physics/mpm_tutorial.py -v",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/physics/pbd_cloth",
+    "path": "examples/recipes/physics/pbd_cloth.py",
+    "tier": "recipe",
+    "purpose": "Two PBD cloths drop over a plane, pinned at four corners and at a single corner respectively.",
+    "capabilities": [
+      "solver.pbd"
+    ],
+    "hardware": "gpu",
+    "run": "uv run python examples/recipes/physics/pbd_cloth.py -v",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/physics/pbd_liquid",
+    "path": "examples/recipes/physics/pbd_liquid.py",
+    "tier": "recipe",
+    "purpose": "A block of PBD liquid drops and settles under gravity inside the PBD solver domain.",
+    "capabilities": [
+      "solver.pbd"
+    ],
+    "hardware": "gpu",
+    "run": "uv run python examples/recipes/physics/pbd_liquid.py -v",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/physics/rigid_collision_tower",
+    "path": "examples/recipes/physics/rigid_collision_tower.py",
+    "tier": "recipe",
+    "purpose": "A 100-box Jenga tower is crushed by a dropped object -- a rigid broad-phase collision stress test.",
+    "capabilities": [
+      "solver.rigid"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/physics/rigid_collision_tower.py -v",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/physics/rigid_contype",
+    "path": "examples/recipes/physics/rigid_contype.py",
+    "tier": "recipe",
+    "purpose": "MuJoCo-style contype/conaffinity bitmask collision filtering across falling cubes and a dragon.",
+    "capabilities": [
+      "solver.rigid",
+      "collision.contype"
+    ],
+    "hardware": "gpu",
+    "run": "uv run python examples/recipes/physics/rigid_contype.py -v",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/physics/rigid_franka_cube",
+    "path": "examples/recipes/physics/rigid_franka_cube.py",
+    "tier": "recipe",
+    "purpose": "A fixed-base Franka pick-and-places a cube using inverse kinematics and PD control (rigid only).",
+    "capabilities": [
+      "solver.rigid",
+      "robot.franka"
+    ],
+    "hardware": "gpu",
+    "run": "uv run python examples/recipes/physics/rigid_franka_cube.py -v",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/physics/sap_franka_grasp_cube",
+    "path": "examples/recipes/physics/sap_franka_grasp_cube.py",
+    "tier": "recipe",
+    "purpose": "A Franka grasps and lifts a rigid cube using the SAP convex frictional-contact coupler.",
+    "capabilities": [
+      "solver.sap",
+      "solver.rigid",
+      "robot.franka"
+    ],
+    "hardware": "gpu-fp64",
+    "run": "uv run python examples/recipes/physics/sap_franka_grasp_cube.py -v",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/physics/sph_mpm",
+    "path": "examples/recipes/physics/sph_mpm.py",
+    "tier": "recipe",
+    "purpose": "An MPM-elastic rubber duck drops into a pool of SPH water -- coupled SPH fluid and MPM solid.",
+    "capabilities": [
+      "solver.sph",
+      "solver.mpm"
+    ],
+    "hardware": "gpu",
+    "run": "uv run python examples/recipes/physics/sph_mpm.py -v",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/physics/sph_rigid",
+    "path": "examples/recipes/physics/sph_rigid.py",
+    "tier": "recipe",
+    "purpose": "A tilted rigid cube drops into a column of SPH water via two-way SPH-rigid coupling.",
+    "capabilities": [
+      "solver.sph",
+      "solver.rigid"
+    ],
+    "hardware": "gpu",
+    "run": "uv run python examples/recipes/physics/sph_rigid.py -v",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/planning/grasp_sampling_graspgen",
+    "path": "examples/recipes/planning/grasp_sampling_graspgen.py",
+    "tier": "recipe",
+    "purpose": "Sample 6-DoF grasps with GraspGen and execute them on a Franka arm.",
+    "capabilities": [
+      "planning.graspgen",
+      "robot.franka"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/planning/grasp_sampling_graspgen.py -v",
+    "optional_deps": [
+      "graspgen"
+    ]
+  },
+  {
+    "key": "recipes/planning/grasp_sampling_graspgenx",
+    "path": "examples/recipes/planning/grasp_sampling_graspgenx.py",
+    "tier": "recipe",
+    "purpose": "Sample 6-DoF grasps with GraspGenX for the gripper a robot carries, and keep those the robot can execute.",
+    "capabilities": [
+      "planning.graspgenx",
+      "robot.franka",
+      "robot.ur5e"
+    ],
+    "hardware": "gpu",
+    "run": "uv run python examples/recipes/planning/grasp_sampling_graspgenx.py -v",
+    "optional_deps": [
+      "graspgenx"
+    ]
+  },
+  {
+    "key": "recipes/planning/grasp_sampling_graspgenx_hands",
+    "path": "examples/recipes/planning/grasp_sampling_graspgenx_hands.py",
+    "tier": "recipe",
+    "purpose": "GraspGenX grasps on YCB objects for every Eden gripper and hand it describes, each checked in simulation.",
+    "capabilities": [
+      "planning.graspgenx",
+      "robot.franka",
+      "robot.robotiq",
+      "robot.sharpa",
+      "robot.inspire",
+      "robot.wuji"
+    ],
+    "hardware": "gpu",
+    "run": "uv run python examples/recipes/planning/grasp_sampling_graspgenx_hands.py",
+    "optional_deps": [
+      "graspgenx"
+    ]
+  },
+  {
+    "key": "recipes/planning/path_planning_genesis",
+    "path": "examples/recipes/planning/path_planning_genesis.py",
+    "tier": "recipe",
+    "purpose": "Batched collision-free arm motion planning with Genesis's GPU-first planner on a Franka.",
+    "capabilities": [
+      "planning.genesis",
+      "robot.franka"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/planning/path_planning_genesis.py -v",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/pose_estimation/gvhmr/video_to_motion",
+    "path": "examples/recipes/pose_estimation/gvhmr/video_to_motion.py",
+    "tier": "recipe",
+    "purpose": "Recover a world-grounded SMPL-X motion from a monocular video with GVHMR.",
+    "capabilities": [
+      "pose.gvhmr"
+    ],
+    "hardware": "gpu",
+    "run": "uv run python examples/recipes/pose_estimation/gvhmr/video_to_motion.py --video clip.mp4 --output motions/clip.npz",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/rendering/camera_green_screen",
+    "path": "examples/recipes/rendering/camera_green_screen.py",
+    "tier": "recipe",
+    "purpose": "Green-screen (chroma-key) batch camera rendering over randomized object placement.",
+    "capabilities": [
+      "render.green_screen",
+      "sensor.camera"
+    ],
+    "hardware": "gpu",
+    "run": "uv run python examples/recipes/rendering/camera_green_screen.py -v",
+    "optional_deps": [
+      "madrona"
+    ]
+  },
+  {
+    "key": "recipes/rendering/follow_entity",
+    "path": "examples/recipes/rendering/follow_entity.py",
+    "tier": "recipe",
+    "purpose": "A camera declaratively follows a free-flying cube, keeping it centred each frame.",
+    "capabilities": [
+      "render.camera"
+    ],
+    "hardware": "gpu",
+    "run": "uv run python examples/recipes/rendering/follow_entity.py",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/rendering/minimal_nyx",
+    "path": "examples/recipes/rendering/minimal_nyx.py",
+    "tier": "recipe",
+    "purpose": "Minimal Nyx camera sensor example (using primitives, no Eden RL stack).",
+    "capabilities": [
+      "render.nyx",
+      "sensor.camera"
+    ],
+    "hardware": "gpu",
+    "run": "uv run python examples/recipes/rendering/minimal_nyx.py",
+    "optional_deps": [
+      "nyx"
+    ]
+  },
+  {
+    "key": "recipes/rendering/moving_camera",
+    "path": "examples/recipes/rendering/moving_camera.py",
+    "tier": "recipe",
+    "purpose": "Sweep a camera through the scene each step and render RGB from the moving viewpoint.",
+    "capabilities": [
+      "render.camera",
+      "robot.franka"
+    ],
+    "hardware": "gpu",
+    "run": "uv run python examples/recipes/rendering/moving_camera.py",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/rendering/nyx_light_types",
+    "path": "examples/recipes/rendering/nyx_light_types.py",
+    "tier": "recipe",
+    "purpose": "Point / directional / spot lights on primitive balls, shaded by Nyx.",
+    "capabilities": [
+      "render.nyx"
+    ],
+    "hardware": "gpu",
+    "run": "uv run python examples/recipes/rendering/nyx_light_types.py",
+    "optional_deps": [
+      "nyx"
+    ]
+  },
+  {
+    "key": "recipes/rendering/nyx_materials",
+    "path": "examples/recipes/rendering/nyx_materials.py",
+    "tier": "recipe",
+    "purpose": "Row of spheres, each a different Eden surface option, shaded by Nyx.",
+    "capabilities": [
+      "render.nyx"
+    ],
+    "hardware": "gpu",
+    "run": "uv run python examples/recipes/rendering/nyx_materials.py",
+    "optional_deps": [
+      "nyx"
+    ]
+  },
+  {
+    "key": "recipes/rendering/nyx_multi_camera_multi_env",
+    "path": "examples/recipes/rendering/nyx_multi_camera_multi_env.py",
+    "tier": "recipe",
+    "purpose": "Two Nyx cameras over four parallel envs, one batched read, tiled into a grid PNG.",
+    "capabilities": [
+      "render.nyx",
+      "sensor.camera"
+    ],
+    "hardware": "gpu",
+    "run": "uv run python examples/recipes/rendering/nyx_multi_camera_multi_env.py",
+    "optional_deps": [
+      "nyx"
+    ]
+  },
+  {
+    "key": "recipes/rendering/nyx_object_picking",
+    "path": "examples/recipes/rendering/nyx_object_picking.py",
+    "tier": "recipe",
+    "purpose": "Ray-pick primitive spheres through a Nyx camera and recover per-object world hits.",
+    "capabilities": [
+      "render.nyx",
+      "sensor.camera"
+    ],
+    "hardware": "gpu",
+    "run": "uv run python examples/recipes/rendering/nyx_object_picking.py",
+    "optional_deps": [
+      "nyx"
+    ]
+  },
+  {
+    "key": "recipes/rendering/pickup",
+    "path": "examples/recipes/rendering/pickup.py",
+    "tier": "recipe",
+    "purpose": "Render the full collision-mesh setup of a manipulation pick scene.",
+    "capabilities": [
+      "sensor.camera",
+      "robot.franka"
+    ],
+    "hardware": "gpu",
+    "run": "uv run python examples/recipes/rendering/pickup.py",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/rendering/render_wrist",
+    "path": "examples/recipes/rendering/render_wrist.py",
+    "tier": "recipe",
+    "purpose": "Render the wrist-camera view (the policy's actual RGB input) for a vision manipulation task.",
+    "capabilities": [
+      "sensor.camera",
+      "robot.franka"
+    ],
+    "hardware": "gpu",
+    "run": "uv run python examples/recipes/rendering/render_wrist.py --task manipulation_lift_box_rgb --model logs/manipulation_lift_box_rgb/model.pt",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/rendering/speed_test",
+    "path": "examples/recipes/rendering/speed_test.py",
+    "tier": "recipe",
+    "purpose": "Benchmark camera rendering throughput (RGB + depth) and print frames per second.",
+    "capabilities": [
+      "render.camera"
+    ],
+    "hardware": "gpu",
+    "run": "uv run python examples/recipes/rendering/speed_test.py",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/rendering/viser_recording",
+    "path": "examples/recipes/rendering/viser_recording.py",
+    "tier": "recipe",
+    "purpose": "Export a Go1 trajectory as an interactive, standalone HTML replay.",
+    "capabilities": [
+      "render.viser",
+      "robot.go1"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/rendering/viser_recording.py -c",
+    "optional_deps": [
+      "viser"
+    ]
+  },
+  {
+    "key": "recipes/rendering/viser_visualization",
+    "path": "examples/recipes/rendering/viser_visualization.py",
+    "tier": "recipe",
+    "purpose": "Visualize a live Eden scene in the browser with the Viser viewer.",
+    "capabilities": [
+      "render.viser",
+      "robot.go1"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/rendering/viser_visualization.py",
+    "optional_deps": [
+      "viser"
+    ]
+  },
+  {
+    "key": "recipes/retargeting/dex_retargeter/detect_from_video",
+    "path": "examples/recipes/retargeting/dex_retargeter/detect_from_video.py",
+    "tier": "recipe",
+    "purpose": "Offline vector retargeting: MP4 -> robot qpos trajectory.",
+    "capabilities": [
+      "retarget.hand",
+      "robot.xhand"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/retargeting/dex_retargeter/detect_from_video.py --video-path /path/to/clip.mp4 --output-path data/qpos.pkl --hand-type right",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/retargeting/dex_retargeter/dex_ycb_position_retargeting",
+    "path": "examples/recipes/retargeting/dex_retargeter/dex_ycb_position_retargeting.py",
+    "tier": "recipe",
+    "purpose": "Offline position retargeting from the DexYCB hand-object dataset.",
+    "capabilities": [
+      "retarget.hand",
+      "robot.xhand",
+      "dataset.dex_ycb"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/retargeting/dex_retargeter/dex_ycb_position_retargeting.py --data-path /path/to/dex-ycb/extracted/root --calibration-dir /path/to/dex-ycb/calibration",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/retargeting/dex_retargeter/position_retargeting",
+    "path": "examples/recipes/retargeting/dex_retargeter/position_retargeting.py",
+    "tier": "recipe",
+    "purpose": "Offline position retargeting from a saved MANO keypoint trajectory.",
+    "capabilities": [
+      "retarget.hand",
+      "robot.xhand"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/retargeting/dex_retargeter/position_retargeting.py --keypoints-npz data/mano_traj.npz --output-path data/qpos_position.pkl",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/retargeting/dex_retargeter/render_robot_hand",
+    "path": "examples/recipes/retargeting/dex_retargeter/render_robot_hand.py",
+    "tier": "recipe",
+    "purpose": "Replay a retargeted qpos pickle in the Genesis viewer.",
+    "capabilities": [
+      "retarget.hand",
+      "robot.xhand"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/retargeting/dex_retargeter/render_robot_hand.py --pickle-path data/qpos.pkl",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/retargeting/dex_retargeter/show_realtime_retargeting",
+    "path": "examples/recipes/retargeting/dex_retargeter/show_realtime_retargeting.py",
+    "tier": "recipe",
+    "purpose": "Realtime hand teleoperation in the Genesis viewer.",
+    "capabilities": [
+      "retarget.hand",
+      "robot.xhand"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/retargeting/dex_retargeter/show_realtime_retargeting.py --preset xhand1_right_dexpilot --hand-type right",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/retargeting/omniretarget/retarget_object_interaction",
+    "path": "examples/recipes/retargeting/omniretarget/retarget_object_interaction.py",
+    "tier": "recipe",
+    "purpose": "Object-interaction retargeting to a G1 with Eden's OmniRetarget.",
+    "capabilities": [
+      "retarget.human",
+      "robot.g1",
+      "dataset.omomo"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/retargeting/omniretarget/retarget_object_interaction.py --data-path /path/to/OMOMO_new --task-name sub3_largebox_003",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/retargeting/omniretarget/retarget_robot_only",
+    "path": "examples/recipes/retargeting/omniretarget/retarget_robot_only.py",
+    "tier": "recipe",
+    "purpose": "Robot-only retargeting to a G1 with Eden's OmniRetarget (no interaction object).",
+    "capabilities": [
+      "retarget.human",
+      "robot.g1",
+      "dataset.omomo"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/retargeting/omniretarget/retarget_robot_only.py --data-path /path/to/OMOMO_new --task-name sub3_largebox_003",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/retargeting/otretarget/retarget_motion",
+    "path": "examples/recipes/retargeting/otretarget/retarget_motion.py",
+    "tier": "recipe",
+    "purpose": "Retarget human (+ object) motion to a humanoid with Eden's OTRetargeter.",
+    "capabilities": [
+      "retarget.human",
+      "robot.g1",
+      "robot.oli",
+      "dataset.omomo",
+      "dataset.seed"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/retargeting/otretarget/retarget_motion.py --source omomo --data-dir /path/to/eden_omomo --body-model-path /path/to/smplx --clip sub3_largebox_003 --rig g1_wuji -c",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/retargeting/soma_retargeter/retarget_robot",
+    "path": "examples/recipes/retargeting/soma_retargeter/retarget_robot.py",
+    "tier": "recipe",
+    "purpose": "Retarget a directory of human-motion clips to robot qpos with SomaRetargeter.",
+    "capabilities": [
+      "retarget.soma",
+      "robot.g1"
+    ],
+    "hardware": "gpu",
+    "run": "uv run python examples/recipes/retargeting/soma_retargeter/retarget_robot.py --body-model smplx --body-model-path /path/to/body_models/smplx/SMPLX_NEUTRAL.npz --input-dir motions/smplx --robot unitree_g1",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/retargeting/soma_retargeter/retarget_robot_batched",
+    "path": "examples/recipes/retargeting/soma_retargeter/retarget_robot_batched.py",
+    "tier": "recipe",
+    "purpose": "Batched directory retargeting to robot qpos with SomaRetargeter.",
+    "capabilities": [
+      "retarget.soma",
+      "robot.g1"
+    ],
+    "hardware": "gpu",
+    "run": "uv run python examples/recipes/retargeting/soma_retargeter/retarget_robot_batched.py --body-model smplx --body-model-path /path/to/body_models/smplx/SMPLX_NEUTRAL.npz --input-dir motions/smplx --batch-size 8",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/rl_libraries/cleanrl_ppo",
+    "path": "examples/recipes/rl_libraries/cleanrl_ppo.py",
+    "tier": "recipe",
+    "purpose": "Train the Reacher task with a single-file, CleanRL-style PPO loop on Eden's gymnasium vector env.",
+    "capabilities": [
+      "rl.cleanrl",
+      "rl.gymnasium",
+      "task.reaching",
+      "robot.yam"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/rl_libraries/cleanrl_ppo.py -c",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/rl_libraries/sb3_ppo",
+    "path": "examples/recipes/rl_libraries/sb3_ppo.py",
+    "tier": "recipe",
+    "purpose": "Train the Reacher task with stable-baselines3 PPO through Eden's gymnasium registration.",
+    "capabilities": [
+      "rl.sb3",
+      "task.reaching",
+      "robot.yam"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/rl_libraries/sb3_ppo.py -c",
+    "optional_deps": [
+      "sb3"
+    ]
+  },
+  {
+    "key": "recipes/rl_libraries/skrl_ppo",
+    "path": "examples/recipes/rl_libraries/skrl_ppo.py",
+    "tier": "recipe",
+    "purpose": "Train the Reacher task with skrl PPO, the critic reading its own observation group as skrl's state.",
+    "capabilities": [
+      "rl.skrl",
+      "task.reaching",
+      "robot.yam"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/rl_libraries/skrl_ppo.py -c",
+    "optional_deps": [
+      "skrl"
+    ]
+  },
+  {
+    "key": "recipes/scenes/asset_placement",
+    "path": "examples/recipes/scenes/asset_placement.py",
+    "tier": "recipe",
+    "purpose": "Asset placement tutorial: drop objects onto a multi-link support surface.",
+    "capabilities": [
+      "scene.placement",
+      "robot.franka",
+      "term.event"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/scenes/asset_placement.py",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/scenes/lbm_eval",
+    "path": "examples/recipes/scenes/lbm_eval.py",
+    "tier": "recipe",
+    "purpose": "Load and visualize the LBM-eval Riverway dual-Franka station.",
+    "capabilities": [
+      "scene.placement",
+      "robot.franka",
+      "term.event"
+    ],
+    "hardware": "gpu",
+    "run": "uv run python examples/recipes/scenes/lbm_eval.py",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/sensors/camera_as_sensor_with_nyx",
+    "path": "examples/recipes/sensors/camera_as_sensor_with_nyx.py",
+    "tier": "recipe",
+    "purpose": "Camera-as-sensor example with Nyx + Rasterizer side-by-side.",
+    "capabilities": [
+      "sensor.camera",
+      "render.nyx"
+    ],
+    "hardware": "gpu",
+    "run": "uv run python examples/recipes/sensors/camera_as_sensor_with_nyx.py",
+    "optional_deps": [
+      "nyx"
+    ]
+  },
+  {
+    "key": "recipes/sensors/engine_addon_contact_audio",
+    "path": "examples/recipes/sensors/engine_addon_contact_audio.py",
+    "tier": "recipe",
+    "purpose": "Hear what things are made of: taps and a scrape, voiced by an out-of-tree contact microphone.",
+    "capabilities": [
+      "sensor.contact_audio",
+      "sensor.spatial_audio"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/sensors/engine_addon_contact_audio.py",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/sensors/engine_addon_piano",
+    "path": "examples/recipes/sensors/engine_addon_piano.py",
+    "tier": "recipe",
+    "purpose": "A piano that plays itself: 88 simulated keys, voiced by an out-of-tree audio sensor.",
+    "capabilities": [
+      "sensor.piano_audio",
+      "sensor.spatial_audio"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/sensors/engine_addon_piano.py",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/sensors/engine_addon_spatial_audio",
+    "path": "examples/recipes/sensors/engine_addon_spatial_audio.py",
+    "tier": "recipe",
+    "purpose": "Hear a Franka's motors: an out-of-tree Genesis sensor installed as an eden.engine addon.",
+    "capabilities": [
+      "sensor.spatial_audio",
+      "sensor.actuation_audio",
+      "robot.franka"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/sensors/engine_addon_spatial_audio.py",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/sensors/entity_surface_points",
+    "path": "examples/recipes/sensors/entity_surface_points.py",
+    "tier": "recipe",
+    "purpose": "Sample and track an entity's surface points, visualized through a camera.",
+    "capabilities": [
+      "sensor.camera"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/sensors/entity_surface_points.py -v",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/sensors/sensors_imu_contact_go1",
+    "path": "examples/recipes/sensors/sensors_imu_contact_go1.py",
+    "tier": "recipe",
+    "purpose": "IMU + per-foot Contact sensors attached to a Go1 quadruped.",
+    "capabilities": [
+      "sensor.imu",
+      "sensor.contact",
+      "robot.go1"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/sensors/sensors_imu_contact_go1.py -v",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/sensors/sensors_lidar_go2",
+    "path": "examples/recipes/sensors/sensors_lidar_go2.py",
+    "tier": "recipe",
+    "purpose": "LiDAR / DepthCamera sensor on a Go2 robot surrounded by obstacle rings.",
+    "capabilities": [
+      "sensor.lidar",
+      "sensor.depth_camera",
+      "robot.go2"
+    ],
+    "hardware": "gpu",
+    "run": "uv run python examples/recipes/sensors/sensors_lidar_go2.py -v",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/teleop/gello/teleoperation_gello_aloha",
+    "path": "examples/recipes/teleop/gello/teleoperation_gello_aloha.py",
+    "tier": "recipe",
+    "purpose": "Teleoperate a bimanual ALOHA (dual ViperX-300) in sim from a GELLO leader device.",
+    "capabilities": [
+      "teleop.gello",
+      "robot.aloha"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/teleop/gello/teleoperation_gello_aloha.py -v",
+    "optional_deps": [
+      "gello"
+    ]
+  },
+  {
+    "key": "recipes/teleop/gello/teleoperation_gello_ur5e_robotiq",
+    "path": "examples/recipes/teleop/gello/teleoperation_gello_ur5e_robotiq.py",
+    "tier": "recipe",
+    "purpose": "Teleoperate a UR5e arm with a Robotiq 2F-85 gripper in sim from a GELLO leader device.",
+    "capabilities": [
+      "teleop.gello",
+      "robot.ur5e"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/teleop/gello/teleoperation_gello_ur5e_robotiq.py -v",
+    "optional_deps": [
+      "gello"
+    ]
+  },
+  {
+    "key": "recipes/teleop/gello/teleoperation_gello_wx250s",
+    "path": "examples/recipes/teleop/gello/teleoperation_gello_wx250s.py",
+    "tier": "recipe",
+    "purpose": "Teleoperate a WidowX-250s arm in sim from a GELLO leader device.",
+    "capabilities": [
+      "teleop.gello",
+      "robot.wx250s"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/teleop/gello/teleoperation_gello_wx250s.py -v",
+    "optional_deps": [
+      "gello"
+    ]
+  },
+  {
+    "key": "recipes/teleop/gui/teleoperation_gui_franka",
+    "path": "examples/recipes/teleop/gui/teleoperation_gui_franka.py",
+    "tier": "recipe",
+    "purpose": "Teleoperate a Franka Emika Panda in sim with on-screen GUI joint sliders.",
+    "capabilities": [
+      "teleop.gui",
+      "robot.franka"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/teleop/gui/teleoperation_gui_franka.py",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/teleop/keyboard/teleoperation_keyboard",
+    "path": "examples/recipes/teleop/keyboard/teleoperation_keyboard.py",
+    "tier": "recipe",
+    "purpose": "Keyboard SE(3) teleoperation of a Franka Emika Panda with diffik or OSC end-effector control.",
+    "capabilities": [
+      "teleop.keyboard",
+      "robot.franka"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/teleop/keyboard/teleoperation_keyboard.py -v",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/teleop/keyboard/teleoperation_keyboard_merge",
+    "path": "examples/recipes/teleop/keyboard/teleoperation_keyboard_merge.py",
+    "tier": "recipe",
+    "purpose": "Keyboard SE(3) teleoperation of a Franka Research 3 with a separately-built gripper merged onto the arm.",
+    "capabilities": [
+      "teleop.keyboard",
+      "robot.franka"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/teleop/keyboard/teleoperation_keyboard_merge.py -v",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/teleop/keyboard/teleoperation_keyboard_metrics",
+    "path": "examples/recipes/teleop/keyboard/teleoperation_keyboard_metrics.py",
+    "tier": "recipe",
+    "purpose": "Keyboard teleoperation of a Franka Panda with live task-metric terms plotted in real time.",
+    "capabilities": [
+      "teleop.keyboard",
+      "robot.franka"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/teleop/keyboard/teleoperation_keyboard_metrics.py -v",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/teleop/keyboard/teleoperation_keyboard_viser",
+    "path": "examples/recipes/teleop/keyboard/teleoperation_keyboard_viser.py",
+    "tier": "recipe",
+    "purpose": "Keyboard SE(3) teleoperation of a Franka Emika Panda with a browser-based Viser 3D viewer.",
+    "capabilities": [
+      "teleop.keyboard",
+      "robot.franka",
+      "render.viser"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/teleop/keyboard/teleoperation_keyboard_viser.py -v",
+    "optional_deps": [
+      "viser"
+    ]
+  },
+  {
+    "key": "recipes/teleop/keyboard/teleoperation_keyboard_viser_recorder",
+    "path": "examples/recipes/teleop/keyboard/teleoperation_keyboard_viser_recorder.py",
+    "tier": "recipe",
+    "purpose": "Keyboard SE(3) teleoperation of a Franka Emika Panda with demo recording, replay, and a Viser viewer.",
+    "capabilities": [
+      "teleop.keyboard",
+      "robot.franka",
+      "render.viser"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/teleop/keyboard/teleoperation_keyboard_viser_recorder.py -v",
+    "optional_deps": [
+      "viser"
+    ]
+  },
+  {
+    "key": "recipes/teleop/keyboard/teleoperation_welding_gripper",
+    "path": "examples/recipes/teleop/keyboard/teleoperation_welding_gripper.py",
+    "tier": "recipe",
+    "purpose": "Keyboard SE(3) teleoperation of a Franka Panda that grasps objects via parallel-jaw welding.",
+    "capabilities": [
+      "teleop.keyboard",
+      "robot.franka"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/teleop/keyboard/teleoperation_welding_gripper.py -v",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/teleop/keyboard/teleoperation_welding_suction",
+    "path": "examples/recipes/teleop/keyboard/teleoperation_welding_suction.py",
+    "tier": "recipe",
+    "purpose": "Keyboard SE(3) teleoperation of a Franka Research 3 that grasps objects via suction-cup welding.",
+    "capabilities": [
+      "teleop.keyboard",
+      "robot.franka"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/teleop/keyboard/teleoperation_welding_suction.py -v",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/teleop/metaquest/controller_demo",
+    "path": "examples/recipes/teleop/metaquest/controller_demo.py",
+    "tier": "recipe",
+    "purpose": "Eden-side Meta Quest *controller* teleop demo with clutch-relative mapping.",
+    "capabilities": [
+      "teleop.metaquest"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/teleop/metaquest/controller_demo.py",
+    "optional_deps": [
+      "metaquest"
+    ]
+  },
+  {
+    "key": "recipes/teleop/metaquest/controller_teleop",
+    "path": "examples/recipes/teleop/metaquest/controller_teleop.py",
+    "tier": "recipe",
+    "purpose": "Bimanual i2rt YAM teleop with Meta Quest controllers (clutch-relative + IK).",
+    "capabilities": [
+      "teleop.metaquest",
+      "robot.yam"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/teleop/metaquest/controller_teleop.py",
+    "optional_deps": [
+      "metaquest"
+    ]
+  },
+  {
+    "key": "recipes/teleop/metaquest/demo",
+    "path": "examples/recipes/teleop/metaquest/demo.py",
+    "tier": "recipe",
+    "purpose": "Eden-side Meta Quest XR hand-tracking teleop demo (built on Eden's env/config API).",
+    "capabilities": [
+      "teleop.metaquest"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/teleop/metaquest/demo.py",
+    "optional_deps": [
+      "metaquest"
+    ]
+  },
+  {
+    "key": "recipes/teleop/pico/controller_teleop",
+    "path": "examples/recipes/teleop/pico/controller_teleop.py",
+    "tier": "recipe",
+    "purpose": "Bimanual i2rt YAM teleop with PICO controllers (clutch-relative + IK).",
+    "capabilities": [
+      "teleop.pico",
+      "robot.yam"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/teleop/pico/controller_teleop.py",
+    "optional_deps": [
+      "pico"
+    ]
+  },
+  {
+    "key": "recipes/teleop/pico/demo",
+    "path": "examples/recipes/teleop/pico/demo.py",
+    "tier": "recipe",
+    "purpose": "Eden-side PICO teleop demo: controller clutch, thumbstick locomotion, full-body joints.",
+    "capabilities": [
+      "teleop.pico"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/teleop/pico/demo.py",
+    "optional_deps": [
+      "pico"
+    ]
+  },
+  {
+    "key": "recipes/teleop/ps4/teleoperation_ps4",
+    "path": "examples/recipes/teleop/ps4/teleoperation_ps4.py",
+    "tier": "recipe",
+    "purpose": "PS4 gamepad SE(3) teleoperation of a Franka Emika Panda with diffik or OSC end-effector control.",
+    "capabilities": [
+      "teleop.ps4",
+      "robot.franka"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/teleop/ps4/teleoperation_ps4.py -v",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/teleop/spacemouse/teleoperation_spacemouse",
+    "path": "examples/recipes/teleop/spacemouse/teleoperation_spacemouse.py",
+    "tier": "recipe",
+    "purpose": "SpaceMouse SE(3) teleoperation of a Franka Emika Panda with diffik or OSC end-effector control.",
+    "capabilities": [
+      "teleop.spacemouse",
+      "robot.franka"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/teleop/spacemouse/teleoperation_spacemouse.py -v",
+    "optional_deps": [
+      "spacemouse"
+    ]
+  },
+  {
+    "key": "recipes/teleop/wuji/glove_demo",
+    "path": "examples/recipes/teleop/wuji/glove_demo.py",
+    "tier": "recipe",
+    "purpose": "Live Wuji Glove hand skeleton and tactile contact in the Genesis viewer.",
+    "capabilities": [
+      "teleop.wuji_glove"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/teleop/wuji/glove_demo.py",
+    "optional_deps": [
+      "wuji"
+    ]
+  },
+  {
+    "key": "recipes/teleop/wuji/glove_real_hand",
+    "path": "examples/recipes/teleop/wuji/glove_real_hand.py",
+    "tier": "recipe",
+    "purpose": "Teleoperate a real Wuji Hand 2 from a Wuji Glove.",
+    "capabilities": [
+      "teleop.wuji_glove",
+      "retarget.hand",
+      "robot.wuji_hand2_2",
+      "deploy.real_robot"
+    ],
+    "hardware": "real-robot",
+    "run": "WUJI_TELEMETRY_DISABLE=1 uv run python examples/recipes/teleop/wuji/glove_real_hand.py",
+    "optional_deps": [
+      "wuji"
+    ]
+  },
+  {
+    "key": "recipes/teleop/wuji/glove_teleop",
+    "path": "examples/recipes/teleop/wuji/glove_teleop.py",
+    "tier": "recipe",
+    "purpose": "Teleoperate a Wuji Hand 2 from a Wuji Glove, with the operator's hand drawn beside it.",
+    "capabilities": [
+      "teleop.wuji_glove",
+      "retarget.hand",
+      "robot.wuji_hand2_2"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/teleop/wuji/glove_teleop.py",
+    "optional_deps": [
+      "wuji"
+    ]
+  },
+  {
+    "key": "recipes/terms/reacher_taskmod",
+    "path": "examples/recipes/terms/reacher_taskmod.py",
+    "tier": "recipe",
+    "purpose": "Train/eval Reacher (or any registered task) via the TaskMod registry.",
+    "capabilities": [
+      "term.taskmod"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/terms/reacher_taskmod.py --task reacher",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/terms/rl_step_profile",
+    "path": "examples/recipes/terms/rl_step_profile.py",
+    "tier": "recipe",
+    "purpose": "Profile the per-term cost of the RL step loop for any registered task.",
+    "capabilities": [
+      "term.profiling"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/terms/rl_step_profile.py --task reacher",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/terms/termination",
+    "path": "examples/recipes/terms/termination.py",
+    "tier": "recipe",
+    "purpose": "Add a custom termination term (illegal-contact) to an RL environment.",
+    "capabilities": [
+      "term.termination"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/terms/termination.py -v",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/terrain/terrain_gen",
+    "path": "examples/recipes/terrain/terrain_gen.py",
+    "tier": "recipe",
+    "purpose": "Procedurally generate and preview Eden's built-in terrain types.",
+    "capabilities": [
+      "terrain.procedural"
+    ],
+    "hardware": "cpu",
+    "run": "uv run python examples/recipes/terrain/terrain_gen.py -v",
+    "optional_deps": []
+  },
+  {
+    "key": "recipes/viewer/mesh_point_selector",
+    "path": "examples/recipes/viewer/mesh_point_selector.py",
+    "tier": "recipe",
+    "purpose": "Select points on a rigid mesh by clicking in the Genesis viewer.",
+    "capabilities": [
+      "render.viewer",
+      "robot.leap_hand"
+    ],
+    "hardware": "gpu",
+    "run": "uv run python examples/recipes/viewer/mesh_point_selector.py",
+    "optional_deps": []
+  }
+]

@@ -15,7 +15,7 @@ from eden.options.learning.rsl_rl import (
     RslRlPpoAlgorithmOptions,
 )
 from eden.options.learning.rsl_rl.rl import RslRlBaseRunnerOptions
-from eden.options.learning.rsl_rl.translate import detect_rsl_rl_major_version, translate_runner_dict
+from eden.options.learning.rsl_rl.translate import translate_runner_dict
 
 
 @pytest.mark.parametrize(
@@ -48,12 +48,11 @@ def test_the_configured_std_type_reaches_the_translated_runner_dict():
     assert _detect_std_type(translate_runner_dict(options.model_dump())) == configured
 
 
-@pytest.mark.skipif(detect_rsl_rl_major_version() < 5, reason="rsl-rl < 5 does not splat distribution_cfg")
 def test_the_distribution_cfg_constructs_under_the_installed_rsl_rl():
-    """rsl-rl 5 builds ``dist_class(output_dim, **dist_cfg)``: an unset field must be absent, not ``None``
+    """rsl_rl builds ``dist_class(output_dim, **dist_cfg)``: an unset field must be absent, not ``None``
     (``std_range=None`` raised before the first iteration of every task on the default distribution).
     """
-    from tests.support.rsl_rl import resolve_class
+    from rsl_rl.utils import resolve_class
 
     def build(actor):
         dist_cfg = actor.dict()["distribution_cfg"]

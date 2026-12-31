@@ -9,8 +9,8 @@ review a term; the per-kind pages ([actions](actions.md), [observations](observa
 [curricula](curricula.md), [metrics and recorders](metrics-and-recorders.md)) build on it.
 
 !!! tip "Coding agents"
-    In an Eden checkout, the `writing-eden-terms` skill (`.claude/skills/writing-eden-terms/`) turns this page
-    into a checklist to verify a term against. It is repo-only: `pip install` ships `eden/`, not `.claude/`.
+    Run `eden skills show writing-eden-terms` for a checklist to verify a term against. It works in
+    both an Eden checkout and an installed environment.
 
 ## Terms at a glance
 
@@ -860,7 +860,7 @@ parameter names too, so "which term takes `max_vel`?" is `eden terms --grep max_
 matches, so a script can branch on it.
 
 An index of the catalog — every term's key, class, module and summary, without parameters — ships inside the
-installed package at `eden/resources/term_catalog.md`, for an Eden installed without the docs. Both pages are
+installed package at `eden/resources/term_catalog.md`. The build copies it from `.agents/term_catalog.md`. Both pages are
 generated from the registries: after adding, renaming or re-parameterizing a term, regenerate them from a repo
 checkout with `uv run python -m eden.managers.catalog` (`--check` reports staleness without writing).
 `tests/resources/test_term_catalog.py` fails while either is stale.

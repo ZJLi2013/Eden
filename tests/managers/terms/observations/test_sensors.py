@@ -17,7 +17,7 @@ pytestmark = pytest.mark.requires_genesis
 
 def _probe(z):
     return SensorOptions(
-        sensor=gs.sensors.SurfaceDistanceProbe(probe_local_pos=[(0.0, 0.0, z)], track_link_idx=(0,), probe_radius=2.0),
+        sensor=gs.sensors.SurfaceDistanceProbe(probe_local_pos=[(0.0, 0.0, z)], probe_radius=2.0),
         attach_entity_name="probe",
         track_link_names=["surface"],
     )

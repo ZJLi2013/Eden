@@ -1,13 +1,13 @@
 """LimX Dynamics Oli (HU_D04) humanoid configuration (31 DoF)."""
 
 from __future__ import annotations
-from typing import ClassVar, Any
+from typing import ClassVar
 
 import numpy as np
 from genesis.typing import Vec3FType
 
 from eden.options.catalog import ROBOT_REGISTRY
-from eden.options.entities import RobotOptions
+from eden.options.entities import MetadataOptions, RobotOptions
 from eden.options.actuators import (
     ActuatorSpecOptions,
     LimxOliHipKnee,
@@ -159,9 +159,9 @@ class Oli(RobotOptions):
     default_dofs_armature: dict[str, float] = {p: s.ARMATURE() for p, s in _OLI_DOFS_SPEC.items()}
     default_dofs_force_limits: dict[str, float] = {p: s.EFFORT_LIMIT for p, s in _OLI_DOFS_SPEC.items()}
 
-    metadata: ClassVar[dict[str, Any]] = {
-        "robot_height": 1.65,  # nominal standing height [m]
-    }
+    metadata: ClassVar[MetadataOptions] = MetadataOptions(
+        robot_height=1.65,  # nominal standing height [m]
+    )
 
 
 @ROBOT_REGISTRY.register(name="oli_no_hands")

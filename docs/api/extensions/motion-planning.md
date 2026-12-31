@@ -1,13 +1,13 @@
 # Motion Planning
 
-Motion planning for one entity of a built env: a planner takes a goal in its backend's form (joint space or task
-space) and returns joint-space waypoints. A planner is a `MotionPlannerBase` subclass registered in
-`MOTION_PLANNER_REGISTRY` and configured by `PlannerOptions`; two backends ship, cuRobo and OMPL. Each imports
-its library lazily and reports whether it is installed (`IS_CUROBO_AVAILABLE`, `IS_OMPL_AVAILABLE`). The
-[planning and sysid guide](../../guides/planning-and-sysid.md) shows them in use.
+Motion planning for a rigid entity of a built env: `GenesisPlanner` wraps Genesis's batched, GPU-first rigid
+motion planner, supporting both joint-space and Cartesian goals with continuous-time collision certification and
+time-optimal retiming (zero external dependencies). A planner subclasses `MotionPlannerBase`, registers in
+`MOTION_PLANNER_REGISTRY`, and is configured by `PlannerOptions`. The
+[planning and sysid guide](../../guides/planning-and-sysid.md) shows it in use.
 
 ```python
-from eden.extensions.motion_planning.base import MOTION_PLANNER_REGISTRY, MotionPlannerBase
+from eden.extensions.motion_planning import GenesisPlanner, MOTION_PLANNER_REGISTRY, MotionPlannerBase
 from eden.options.extensions.motion_planning import PlannerOptions
 ```
 
@@ -23,15 +23,9 @@ from eden.options.extensions.motion_planning import PlannerOptions
     options:
       show_root_heading: false
 
-## cuRobo
+## Genesis planner
 
-::: eden.extensions.motion_planning.curobo.planner
-    options:
-      show_root_heading: false
-
-## OMPL
-
-::: eden.extensions.motion_planning.ompl.planner
+::: eden.extensions.motion_planning.genesis.planner
     options:
       show_root_heading: false
 

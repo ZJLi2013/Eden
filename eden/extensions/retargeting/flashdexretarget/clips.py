@@ -21,7 +21,7 @@ from __future__ import annotations
 import contextlib
 import multiprocessing as mp
 import os
-from collections.abc import Iterator
+from collections.abc import Generator
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
@@ -89,7 +89,7 @@ WORKER_MODULES = (
 
 
 @contextlib.contextmanager
-def single_threaded_workers() -> Iterator[None]:
+def single_threaded_workers() -> Generator[None, None, None]:
     """Each of :data:`THREAD_VARS` the caller has not set is ``1`` while worker processes start inside, then removed
     again: a fresh worker process reads them as it loads numpy (or OpenMP), so N workers keep to N cores, and the
     caller's own environment is left as it was.
@@ -104,7 +104,7 @@ def single_threaded_workers() -> Iterator[None]:
 
 
 @contextlib.contextmanager
-def worker_pool(workers: int) -> Iterator[ProcessPoolExecutor]:
+def worker_pool(workers: int) -> Generator[ProcessPoolExecutor, None, None]:
     """``workers`` processes for the CPU steps (preprocess, IK), each with one BLAS / OpenMP thread.
 
     They fork from a ``forkserver``, a fresh process that imports :data:`WORKER_MODULES` once under

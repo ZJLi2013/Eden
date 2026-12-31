@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 import torch
 from genesis.engine.scene import SCENE_FORMAT
+from genesis.engine.solvers.kinematic_solver import KinematicScopedRenderContext
 
 from eden.engine.solvers.mochi import (
     MochiOptions,
@@ -148,6 +149,13 @@ def test_a_scene_without_the_solver_runs_the_upstream_code():
     assert "add_entity" not in vars(scene) and "reset" not in vars(scene.sim)
 
 
+def test_importing_mochi_preserves_the_kinematic_render_context():
+    scene = gs.Scene(show_viewer=False)
+    scene.add_entity(gs.morphs.Box(size=(0.1, 0.1, 0.1)), material=gs.materials.Kinematic())
+    scene.build()
+    assert type(scene.sim.kinematic_solver.render_context) is KinematicScopedRenderContext
+
+
 def test_a_rigid_scene_loads_back_with_the_upstream_rigid_material(tmp_path):
     # Genesis' serializer resolves a material by its class name across every subclass, and the Mochi rigid material
     # (imported by this module) extends `gs.materials.Rigid`: a namesake would load back in its place.
@@ -202,8 +210,9 @@ def test_a_frame_drawn_after_a_setter_shows_the_body_where_the_setter_put_it():
     scene.step()
 
     def n_red() -> int:
-        # Forced: the rasterizer syncs the scene once per step, and the frame after the setter is the step's second
-        rgb = np.asarray(camera.render(force_render=True)[0])
+        # The render context tracks solver staleness through the change log, so a second render in the same step
+        # re-syncs after the setter.
+        rgb = np.asarray(camera.render()[0])
         return int(((rgb[..., 0] > 150) & (rgb[..., 1] < 80) & (rgb[..., 2] < 80)).sum())
 
     assert n_red() > 50
@@ -310,12 +319,10 @@ def test_an_error_raises_at_the_next_check_unless_its_environment_is_reset():
     solver = scene.mochi_solver
     diverged = np.array([0, int(MochiErrorCode.MOCHI_DIVERGED)], dtype=np.int32)
 
-    # The error field is the only way to make the solver report an error on demand. The step latches what was flagged
-    # once it is over, which the mask reads, and a later step raises it: the next one, or the one after on a device
-    # whose check does not wait for it (see `Solver.check_errno`).
+    # The error field is the only way to make the solver report an error on demand. It is sticky, so the mask reads
+    # what was flagged right away, and a later step raises it: the next one, or the one after on a device whose check
+    # does not wait for it (see `ErrnoMixin.check_errno`).
     solver._errno.from_numpy(diverged)
-    assert solver.get_error_envs_mask().tolist() == [False, False]
-    scene.step()
     assert solver.get_error_envs_mask().tolist() == [False, True]
     with pytest.raises(gs.GenesisException, match="MochiSolver diverged"):
         for _ in range(2):
@@ -328,7 +335,7 @@ def test_an_error_raises_at_the_next_check_unless_its_environment_is_reset():
         lambda: box.set_qpos(box.get_qpos(), envs_idx=torch.tensor([False, True], device=gs.device)),
     ):
         solver._errno.from_numpy(diverged)
-        solver.update_errno()  # what the end of a step does
+        assert solver.get_error_envs_mask().tolist() == [False, True]
         clear()
         assert solver.get_error_envs_mask().tolist() == [False, False]
     for _ in range(10):

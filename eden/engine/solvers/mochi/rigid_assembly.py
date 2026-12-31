@@ -16,6 +16,8 @@ from genesis.engine.solvers.rigid.data import DynInfo, DynState
 
 from eden.engine.solvers.mochi.data import MochiInfo, MochiState
 from eden.engine.solvers.mochi.lie import (
+    is_spd3,
+    project_sym_above3,
     project_sym_psd3,
     rotation_difference_gradient,
     rotation_difference_hessian,
@@ -25,6 +27,11 @@ from eden.engine.solvers.mochi.lie import (
     vee,
 )
 from eden.engine.solvers.mochi.newton import func_is_env_active
+
+# Minimum rotational inertia Hessian curvature as a fraction of its Gauss-Newton curvature (SuperDex v1.2.0: 0.5 leaves
+# an isotropic merit's Hessian exact within ~60 degrees while preventing singular or near-singular Newton steps on
+# slender or fast-spinning bodies).
+MIN_ROTATIONAL_CURVATURE_RATIO = 0.5
 
 
 @qd.func
@@ -97,14 +104,22 @@ def func_assemble_links(
         g_t += (mass / h) * dv
         H_t += (mass * h2i) * I3
         H_r_inertia = qd.Matrix.zero(gs.qd_float, 3, 3)
+        non_pot_energy = gs.qd_float(0.0)
+        non_pot_g_r = qd.Vector.zero(gs.qd_float, 3)
         if qd.static(mochi_config.use_newton_euler_inertia):
             F = ((R_c - R_c_start) / h) @ R_c.transpose()
             omega = vee(F)
             domega = omega - omega_start
             M = R_c @ mochi_info.links.inertia[i_l] @ R_c.transpose()
-            energy += 0.5 * domega.dot(M @ domega)
-            g_r += (M @ domega) / h + omega.cross(M @ omega)
+            rot_energy = 0.5 * domega.dot(M @ domega)
+            rot_grad = (M @ domega) / h + omega.cross(M @ omega)
+            energy += rot_energy
+            g_r += rot_grad
+            if qd.static(assem_obj):
+                non_pot_energy += rot_energy
+                non_pot_g_r += rot_grad
             H_r_inertia = M * h2i
+            H_r += project_sym_psd3(H_r_inertia, EPS)
         else:
             W = mochi_info.links.second_moment[i_l] * h2i
             # Explicit rotation extrapolated from the stage-start velocity, and the implied rotation two stages back.
@@ -114,7 +129,20 @@ def func_assemble_links(
             energy += -rotation_difference_merit(R_c, R_old, W) + 2.0 * rotation_difference_merit(R_c, R_c_start, W)
             g_r += rotation_difference_gradient(M)
             H_r_inertia = rotation_difference_hessian(M)
-        H_r += project_sym_psd3(H_r_inertia, EPS)
+            if assem_dres:
+                # Floor rotational inertia Hessian at half its Gauss-Newton curvature tr(W) I - R W R^T (shifted above
+                # rounding error for slender bodies), matching SuperDex v1.2.0.
+                eps_m = (
+                    gs.qd_float(1.1920929e-07)
+                    if qd.static(gs.qd_float == qd.f32)
+                    else gs.qd_float(2.220446049250313e-16)
+                )
+                rot_W = R_c @ W @ R_c.transpose()
+                gauss_newton = ((1.0 + 16.0 * eps_m) * rot_W.trace()) * I3 - rot_W
+                if is_spd3(gauss_newton):
+                    H_r += project_sym_above3(H_r_inertia, MIN_ROTATIONAL_CURVATURE_RATIO * gauss_newton)
+                else:
+                    H_r += project_sym_psd3(H_r_inertia, EPS)
 
         # Gravity
         if mochi_info.links.has_gravity[i_l]:
@@ -126,6 +154,10 @@ def func_assemble_links(
         S_c = skew(r_c)
         if qd.static(assem_obj):
             qd.atomic_add(mochi_state.obj[i_b], energy)
+            if qd.static(mochi_config.use_newton_euler_inertia):
+                qd.atomic_add(mochi_state.non_pot_obj[i_b], non_pot_energy)
+                for k in qd.static(range(3)):
+                    mochi_state.links_non_pot_res[i_l, i_b][3 + k] += non_pot_g_r[k]
         if qd.static(assem_res):
             g_r_link = g_r + r_c.cross(g_t)
             for k in qd.static(range(3)):

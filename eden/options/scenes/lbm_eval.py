@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 
-from eden.options.entities import EntityOptions, PlaneOptions, SceneOptions
+from eden.options.entities import BaseEntityOptions, EntityOptions, PlaneOptions, SceneOptions
 from eden.options.objects.lbm_eval import (
     LBM_LEFT_ROBOT_POS,
     LBM_LEFT_ROBOT_QUAT,
@@ -67,7 +67,7 @@ def LBMEvalSceneOptions(
         if right_robot is None:
             right_robot = FrankaEmikaPanda()
 
-    scene_kwargs: dict[str, EntityOptions] = {
+    scene_kwargs: dict[str, BaseEntityOptions] = {
         "station": LBMRiverwayStation(),
         "left_robot": left_robot.model_copy(
             update={

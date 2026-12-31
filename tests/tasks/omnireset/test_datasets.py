@@ -60,7 +60,7 @@ def _write(
 
 
 def test_rows_arrive_wxyz_with_joints_named_in_isaac_order(tmp_path):
-    buffer = load_family(str(_write(tmp_path / "f.pt")), PEG, insertive_com=(0.0, 0.0, 0.0))
+    buffer = load_family(str(_write(tmp_path / "f.pt")), insertive_com=(0.0, 0.0, 0.0))
     robot = buffer.entities[ROBOT]
     assert robot.joints_name == ISAAC_JOINT_ORDER and robot.joints_n_dofs == (1,) * 12
     torch.testing.assert_close(robot.dofs_pos[1], torch.tensor([0.1 * i + 0.01 for i in range(12)]))
@@ -70,7 +70,7 @@ def test_rows_arrive_wxyz_with_joints_named_in_isaac_order(tmp_path):
 
 
 def test_fixed_bodies_carry_a_pose_and_no_velocity_and_the_table_is_dropped(tmp_path):
-    buffer = load_family(str(_write(tmp_path / "f.pt")), PEG, insertive_com=(0.0, 0.0, 0.0))
+    buffer = load_family(str(_write(tmp_path / "f.pt")), insertive_com=(0.0, 0.0, 0.0))
     assert set(buffer.entities) == {ROBOT, MOUNT, RECEPTIVE, INSERTIVE}
     for name in (ROBOT, MOUNT, RECEPTIVE):
         assert buffer.entities[name].has_root and buffer.entities[name].root_lin_vel is None, name
@@ -79,7 +79,7 @@ def test_fixed_bodies_carry_a_pose_and_no_velocity_and_the_table_is_dropped(tmp_
 def test_insertive_velocity_moves_from_the_centre_of_mass_to_the_authored_origin(tmp_path):
     # Spinning at 2 rad/s about z with the CoM 1 cm along the body x, which row 1 turns onto world y.
     path = _write(tmp_path / "f.pt", insertive_velocity=(0.0, 0.0, 0.0, 0.0, 0.0, 2.0))
-    buffer = load_family(str(path), PEG, insertive_com=(0.01, 0.0, 0.0))
+    buffer = load_family(str(path), insertive_com=(0.01, 0.0, 0.0))
     # v_origin = v_com + w x (p_origin - p_com) = (0, 0, 2) x (0, -0.01, 0) = (0.02, 0, 0)
     torch.testing.assert_close(buffer.entities[INSERTIVE].root_lin_vel[1], torch.tensor([0.02, 0.0, 0.0]))
     torch.testing.assert_close(buffer.entities[INSERTIVE].root_ang_vel[1], torch.tensor([0.0, 0.0, 2.0]))
@@ -96,7 +96,7 @@ def test_insertive_velocity_moves_from_the_centre_of_mass_to_the_authored_origin
 )
 def test_a_file_that_does_not_fit_the_scene_raises(tmp_path, overrides, match):
     with pytest.raises(ValueError, match=match):
-        load_family(str(_write(tmp_path / "f.pt", **overrides)), PEG, insertive_com=(0.0, 0.0, 0.0))
+        load_family(str(_write(tmp_path / "f.pt", **overrides)), insertive_com=(0.0, 0.0, 0.0))
 
 
 def test_the_cached_buffer_is_reused_and_converted_afresh_when_a_conversion_input_changes(tmp_path, monkeypatch):

@@ -245,7 +245,7 @@ class WorldModelLearner:
         self.dynamics.mlp.requires_grad_(True)
         if not isinstance(windows, TensorDict):
             windows = torch.stack([w.select(*self.FIELDS) for w in windows])
-        return self._update(windows.select(*self.FIELDS))
+        return self._update(windows.select(*self.FIELDS))  # ty: ignore[too-many-positional-arguments]
 
     def _update_from(self, batches: TensorDict) -> dict[str, torch.Tensor]:
         stats = []

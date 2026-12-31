@@ -197,6 +197,7 @@ class Optimizer:
     def get_objective_function(
         self,
         ref_value: np.ndarray,
+        /,
         fixed_qpos: np.ndarray,
         last_qpos: np.ndarray,
     ): ...

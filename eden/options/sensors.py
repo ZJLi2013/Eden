@@ -18,12 +18,12 @@ class SensorOptions(ConfigurableOptions):
     attach_link_name : str
         Name of the link to attach the sensor to.
     track_link_names : list[str]
-        Resolved at env build into the nested sensor's ``track_link_idx`` (global link indices)
-        when that sensor model defines ``track_link_idx``. Each entry is a scene ``entity_name`` (all
+        Resolved at env build into the nested sensor's ``track_link_idx`` (``gs.indices.Link``
+        selectors) when that sensor model defines ``track_link_idx``. Each entry is a scene ``entity_name`` (all
         links on that entity) or ``entity_name/link_name`` (one link). See ``Sensor`` for details.
     filter_link_names : list[str]
         For contact sensors (``gs.sensors.Contact`` / ``gs.sensors.ContactForce``), resolved at env
-        build into the nested sensor's ``filter_link_idx`` (global link indices): contacts whose
+        build into the nested sensor's ``filter_link_idx`` (``gs.indices.Link`` selectors): contacts whose
         counterpart link is one of these are ignored, as if that link were not touching. Same token
         grammar as ``track_link_names`` (``entity_name`` for all its links, ``entity_name/link_name``
         for one). See ``Sensor`` for details.
@@ -69,10 +69,11 @@ class SensorOptions(ConfigurableOptions):
         if "track_link_idx" not in getattr(sensor_cls, "model_fields", {}):
             raise ValueError(f"{sensor_cls.__name__} has no track_link_idx field; remove track_link_names.")
         n = len(names)
-        cur = tuple(self.sensor.track_link_idx)
+        cur_raw = getattr(self.sensor, "track_link_idx")
+        cur = tuple(cur_raw)
         # ``track_link_idx`` is resolved from ``track_link_names`` during env build. Preserve any
         # non-placeholder values if this model is revalidated after build or after an in-process reload.
-        if len(cur) != n and not any(idx != 0 for idx in cur):
+        if not any(idx != 0 for idx in cur) and (len(cur) != n or not isinstance(cur_raw, tuple)):
             self.sensor = self.sensor.model_copy(update={"track_link_idx": tuple(0 for _ in range(n))})
         return self
 

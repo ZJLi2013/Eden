@@ -64,7 +64,7 @@ eden train --task reacher --resume latest
 # Roll a checkpoint out. --rec records an mp4 into the run's log directory.
 eden inference --task reacher --checkpoint logs/reacher/<run>/model_<iter>.pt --rec
 
-# Export the policy for a runtime outside Eden (ONNX / TorchScript + policy_spec.json).
+# Export the policy for a runtime outside Eden (ONNX + policy_spec.json).
 eden export --task reacher --checkpoint logs/reacher/<run>/model_<iter>.pt
 ```
 

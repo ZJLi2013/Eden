@@ -8,7 +8,7 @@ looks the class up along its MRO). :func:`~eden.engine.solvers.nedo.hosting.inst
 """
 
 from collections.abc import Iterable
-from typing import Annotated, Any, ClassVar
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar
 
 import genesis as gs
 from genesis.options.morphs import Morph
@@ -17,6 +17,65 @@ from genesis.typing import PositiveFloat
 from pydantic import Field, StrictBool, model_validator
 
 from eden.engine.solvers.nedo import materials as nedo_materials
+
+if TYPE_CHECKING:
+    from eden.engine.solvers.nedo.entity import NedoEntity  # noqa: F401
+
+
+class NedoMesh(Morph):
+    """World-space ClothMesh or SolidMesh. Arrays carry the material, rest pose, pins and velocity.
+
+    Optional initial_positions are independent of rest geometry, e.g. a flattened solid.
+    """
+
+    mesh: Any
+    initial_positions: Any = None
+    # Local tetrahedral indices and barycentric weights for each display vertex, plus display triangles.
+    skin: dict[str, Any] | None = None
+
+    @model_validator(mode="after")
+    def _check_arrays(self):
+        import numpy as np
+
+        from eden.engine.solvers.nedo.model import ClothMesh, SolidMesh
+
+        if not isinstance(self.mesh, (ClothMesh, SolidMesh)):
+            gs.raise_exception(f"NedoMesh requires ClothMesh or SolidMesh, got {type(self.mesh).__name__}.")
+        if not np.allclose(self.pos, 0) or not np.allclose(self.quat, (1, 0, 0, 0)):
+            gs.raise_exception("NedoMesh takes world-space coordinates. Apply the transform to the input vertices.")
+        if self.skin is not None:
+            if not isinstance(self.mesh, SolidMesh) or not {"skin_tets", "skin_weights", "faces"} <= self.skin.keys():
+                gs.raise_exception("A render skin requires a SolidMesh and skin_tets, skin_weights and faces arrays.")
+            ids, weights, faces = (np.asarray(self.skin[key]) for key in ("skin_tets", "skin_weights", "faces"))
+            for name, indices, width, limit in (
+                ("skin_tets", ids, 4, len(self.mesh.positions)),
+                ("faces", faces, 3, len(ids)),
+            ):
+                if (
+                    indices.ndim != 2
+                    or indices.shape[1] != width
+                    or indices.dtype.kind not in "iu"
+                    or not len(indices)
+                    or indices.min() < 0
+                    or indices.max() >= limit
+                ):
+                    gs.raise_exception(
+                        f"Expected {name} rows of {width} indices in [0, {limit}), got shape {indices.shape}."
+                    )
+            if (
+                weights.shape != ids.shape
+                or weights.dtype.kind != "f"
+                or not np.isfinite(weights).all()
+                or not np.allclose(weights.sum(1), 1.0, atol=1e-5)
+            ):
+                gs.raise_exception(f"Expected finite skin_weights of shape {ids.shape} summing to one per vertex.")
+        if self.initial_positions is not None:
+            initial = np.asarray(self.initial_positions, dtype=np.float32)
+            if initial.shape != self.mesh.positions.shape or not np.isfinite(initial).all():
+                gs.raise_exception(
+                    f"Expected finite initial_positions of shape {self.mesh.positions.shape}, got {initial.shape}."
+                )
+        return self
 
 
 class NedoClothGrid(Morph):
@@ -161,7 +220,7 @@ class NedoClothSpec(_NedoSpec):
 
     Parameters
     ----------
-    morph : NedoClothGrid | Mesh
+    morph : NedoClothGrid | NedoMesh | Mesh
         The triangles of the cloth: a :class:`NedoClothGrid`, or a surface mesh (``gs.morphs.Mesh``) whose vertices are
         welded by position and placed as Newton's ``add_cloth_mesh`` places them (scaled, rotated about the mesh
         origin, moved).
@@ -171,7 +230,7 @@ class NedoClothSpec(_NedoSpec):
         See ``_NedoSpec``.
     """
 
-    _morph_types: ClassVar[tuple[type[Morph], ...]] = (NedoClothGrid, gs.morphs.Mesh)
+    _morph_types: ClassVar[tuple[type[Morph], ...]] = (NedoClothGrid, NedoMesh, gs.morphs.Mesh)
 
     material: nedo_materials.NedoCloth = Field(default_factory=nedo_materials.NedoCloth)
 
@@ -181,7 +240,7 @@ class NedoSolidSpec(_NedoSpec):
 
     Parameters
     ----------
-    morph : NedoSoftGrid | Mesh
+    morph : NedoSoftGrid | NedoMesh | Mesh
         The volume of the solid: a :class:`NedoSoftGrid`, or a closed surface mesh (``gs.morphs.Mesh``)
         tetrahedralized with Genesis' ``mesh_to_elements`` and placed as Newton's ``add_soft_mesh`` places it.
     material : NedoElastic
@@ -190,7 +249,7 @@ class NedoSolidSpec(_NedoSpec):
         See ``_NedoSpec``.
     """
 
-    _morph_types: ClassVar[tuple[type[Morph], ...]] = (NedoSoftGrid, gs.morphs.Mesh)
+    _morph_types: ClassVar[tuple[type[Morph], ...]] = (NedoSoftGrid, NedoMesh, gs.morphs.Mesh)
 
     material: nedo_materials.NedoElastic = Field(default_factory=nedo_materials.NedoElastic)
 
@@ -202,8 +261,12 @@ class NedoRigidSpec(gs.entities.Rigid):
     Genesis parses the morph as it parses a RigidSolver entity (``RigidEntityDescription.resolve``), so any rigid morph
     describes one: ``gs.morphs.Box``, ``Sphere``, ``Cylinder``, ``MJCF`` or ``URDF``. A capsule comes from an MJCF
     geom. What NeDO bodies cannot hold raises as the entity is added: a mesh collision geom, a link with several
-    joints, a joint turned against its link or not at its rest pose, an equality, an actuator that is not a position
-    servo (see :func:`eden.engine.solvers.nedo.rigid_model.build_rigid_model`). A fixed root (``fixed=True``) is welded
+    joints, a joint turned against its link or not at its rest pose, an equality, dry joint friction, or an unsupported
+    actuator. Hinges and slides accept one instantaneous, fixed-gain position servo per joint.
+    For MJCF use a direct ``joint`` transmission. NeDO rejects ``jointinparent`` and actuator dynamics such as
+    a filter time constant. Passive springs use MJCF ``springref`` (zero by default), independently of
+    ``ref`` and the joint-space target. Damping and armature are supported
+    (see :func:`eden.engine.solvers.nedo.rigid.model.build_rigid_model`). A fixed root is welded
     to the world: its geoms are static shapes, as a fixed RigidSolver entity's are.
 
     Parameters

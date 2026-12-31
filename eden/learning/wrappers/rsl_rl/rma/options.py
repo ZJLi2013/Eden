@@ -1,8 +1,7 @@
 """Options for the RMA teacher (actor model + PPO) and its depth-student distillation.
 
-Declarative only — importing this module pulls in neither rsl_rl's model/algorithm API nor torch modules, so a task
-config that uses it still imports under any rsl_rl Eden supports. The classes their ``class_name`` fields name need
-rsl-rl-lib >= 5.5.1 and say so when imported without it. Defaults are the extreme-parkour teacher's (Cheng et al. 2023).
+Declarative only — importing this module pulls in neither rsl_rl's model/algorithm API nor torch modules, keeping
+config imports lightweight. Defaults are the extreme-parkour teacher's (Cheng et al. 2023).
 """
 
 from __future__ import annotations
@@ -17,7 +16,7 @@ from eden.options.learning.rsl_rl.rl import (
 )
 from eden.options.options import ConfigurableOptions
 
-# Literals (not imported from the implementation modules) so this module stays importable without rsl-rl-lib >= 5.5.1;
+# Literals (not imported from the implementation modules) so config imports stay lightweight;
 # ``tests/learning/wrappers/rsl_rl/rma/`` pins each against its implementation.
 _RMA_ACTOR_MODEL_CLASS_NAME = "eden.learning.wrappers.rsl_rl.rma.model:RmaActorModel"
 _RMA_PPO_CLASS_NAME = "eden.learning.wrappers.rsl_rl.rma.ppo:RmaPPO"

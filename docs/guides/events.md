@@ -229,7 +229,7 @@ over one simulation step (`RigidSolver.apply_links_external_wrench`).
 | `RandomizeLinkMassScale` | `EnvOptions(batch_links_info=True)` | Multiplies each named link's mass by `U(mass_scale_range)`. |
 | `RandomizeComShift` | `EnvOptions(batch_links_info=True)` | Shifts each named link's centre of mass by an xyz offset (m, link frame). |
 | `RandomizeKpKdGains` | `EnvOptions(batch_dofs_info=True)` | Scales the joint PD gains by `U(kp_range)` / `U(kd_range)` per env and DOF. |
-| `set_contact_sol_params` | STARTUP only | Sets the constraint-solver parameters (7 values: timeconst, dampratio, dmin, dmax, width, mid, power) on the collision geoms of `entity_links`. |
+| `set_contact_sol_params` | STARTUP only | Sets the constraint-solver parameters (7-tuple `timeconst, dampratio, dmin, dmax, width, mid, power`, or 2-tuple shorthand `timeconst, dampratio`) on the collision geoms of `entity_links`. |
 
 `batch_links_info` defaults to `False` and `batch_dofs_info` to `True` (`EnvOptions`). A term whose flag is off
 raises a `ValueError` naming the term and the flag when the env is built, rather than failing on its first write.

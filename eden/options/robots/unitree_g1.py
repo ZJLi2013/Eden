@@ -1,12 +1,12 @@
 """Unitree G1 humanoid configurations (23/29 DOF variants)."""
 
 from __future__ import annotations
-from typing import ClassVar, Any
+from typing import ClassVar
 
 from genesis.typing import Vec3FType
 
 from eden.options.catalog import ROBOT_REGISTRY
-from eden.options.entities import RobotOptions
+from eden.options.entities import MetadataOptions, RobotOptions
 from eden.options.actuators import (
     ActuatorSpecOptions,
     Unitree4010_25,
@@ -87,9 +87,9 @@ class G1Dofs23(RobotOptions):
 
     dofs_name: list[str] = G1_DOFS23_NAME
     default_root_pos: Vec3FType = (0.0, 0.0, 0.783675)  # x,y,z [m]
-    metadata: ClassVar[dict[str, Any]] = {
-        "robot_height": 1.32,
-    }
+    metadata: ClassVar[MetadataOptions] = MetadataOptions(
+        robot_height=1.32,
+    )
 
 
 @ROBOT_REGISTRY.register()
@@ -239,9 +239,9 @@ class G1Dofs29(RobotOptions):
     default_dofs_armature: dict[str, float] = {p: s.ARMATURE() for p, s in _G1Dofs29_DOFS_SPEC.items()}
     default_dofs_force_limits: dict[str, float] = {p: s.EFFORT_LIMIT for p, s in _G1Dofs29_DOFS_SPEC.items()}
 
-    metadata: ClassVar[dict[str, Any]] = {
-        "robot_height": 1.32,
-    }
+    metadata: ClassVar[MetadataOptions] = MetadataOptions(
+        robot_height=1.32,
+    )
 
 
 @ROBOT_REGISTRY.register()

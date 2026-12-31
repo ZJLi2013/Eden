@@ -122,11 +122,11 @@ class PhcImitationObservation(_AgentTerm):
         entity = self.resolve_entity(self.entity_name)
         self.resolve_entity(self.partner_entity_name)
         self._partner_role = PARTNER[self.role]
-        # One (wrist, hand) index pair per side: SMPL's whole hand below the elbow, AssistMimic's 16 finger
-        # links plus the wrist reduced to the two links this body has.
-        self._hand_idx = torch.stack(
-            [resolve_link_idx(entity, list(pair), self.device) for pair in WRIST_LINKS]
-        )  # (2, 2), column 0 is the wrist the nearest partner body is measured from
+        # One (wrist, hand) index pair per side as Python ints so indexing stays a pure view
+        # (CUDA-graph safe; indexing with a 0-D device tensor triggers a stream-capture error).
+        self._hand_pairs = tuple(
+            tuple(int(i) for i in resolve_link_idx(entity, list(pair), self.device).tolist()) for pair in WRIST_LINKS
+        )
         self._rows = torch.arange(self.num_envs, device=self.device)
 
     def _retargeted(self, command, ref_pos: torch.Tensor) -> torch.Tensor:
@@ -137,11 +137,14 @@ class PhcImitationObservation(_AgentTerm):
         own_root = self.resolve_entity(self.entity_name).get_links_pos()[:, 0]
         near = (own_root - partner_sim[:, 0]).norm(dim=-1) <= self.retarget_distance  # (N,)
         out = ref_pos.clone()
-        for side in self._hand_idx:
-            wrist_ref = ref_pos[:, side[0]]  # (N, 3)
+        zeros = torch.zeros(self.num_envs, 3, dtype=ref_pos.dtype, device=ref_pos.device)
+        for wrist_idx, hand_idx in self._hand_pairs:
+            wrist_ref = ref_pos[:, wrist_idx]  # (N, 3)
             nearest = torch.cdist(wrist_ref[:, None], partner_ref)[:, 0].argmin(dim=-1)  # (N,)
             error = partner_sim[self._rows, nearest] - partner_ref[self._rows, nearest]  # (N, 3)
-            out[:, side] += torch.where(near[:, None], error, torch.zeros_like(error))[:, None]
+            shift = torch.where(near[:, None], error, zeros)
+            out[:, wrist_idx] += shift
+            out[:, hand_idx] += shift
         return out
 
     def compute(self) -> torch.Tensor:

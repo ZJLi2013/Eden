@@ -8,13 +8,8 @@ import pytest
 import torch
 from tensordict import TensorDict
 
-from eden.envs.wrappers.rsl_rl_compat import loss_dict_of
-from eden.learning.wrappers.rsl_rl import MIN_RSL_RL_VERSION
-from eden.options.learning.rsl_rl.translate import detect_rsl_rl_version, translate_runner_dict
+from eden.options.learning.rsl_rl.translate import translate_runner_dict
 from eden.tasks import TASK_REGISTRY
-from tests.support.rsl_rl import runner_unpacks_stats
-
-pytestmark = pytest.mark.skipif(detect_rsl_rl_version() < MIN_RSL_RL_VERSION, reason="RmaPPO needs rsl-rl-lib >= 5.5.1")
 
 NUM_ENVS = 8
 NUM_STEPS = 4
@@ -54,12 +49,9 @@ def _iterate(alg) -> dict[str, float]:
                 {},
             )
         alg.compute_returns(_obs(seed=NUM_STEPS))
-    result = alg.update()
-    # The shape the installed OnPolicyRunner unpacks: the loss dict before 6.0, (loss_dict, stats_dict) from 6.0.
-    assert isinstance(result, tuple) == runner_unpacks_stats()
-    if runner_unpacks_stats():
-        assert set(result[1]) == {"Optimizer/learning_rate", "Model/mean_policy_std"}
-    return loss_dict_of(result)
+    losses, stats = alg.update()
+    assert set(stats) == {"Optimizer/learning_rate", "Model/mean_policy_std"}
+    return losses
 
 
 def test_the_task_trains_with_the_parkour_mirror_and_the_estimator_outside_the_ppo_optimizer():
@@ -131,7 +123,8 @@ def test_per_mini_batch_advantage_normalization_is_applied_in_the_update():
         alg.compute_returns(_obs(seed=NUM_STEPS))
     assert alg.storage.advantages.abs().max() > 100.0  # raw, as stock compute_returns leaves them under the flag
     # O(1): each mini-batch was normalized before the surrogate.
-    assert abs(loss_dict_of(alg.update())["surrogate"]) < 10.0
+    losses, _ = alg.update()
+    assert abs(losses["surrogate"]) < 10.0
 
 
 def test_a_recurrent_critic_is_refused():

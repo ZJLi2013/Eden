@@ -106,9 +106,9 @@ class HandObjectContact(MetricTerm):
 
         n_tip = self._tip_idx.numel()
         n_palm = self._palm_proximal_idx.numel()
-        self.tip_contact = touching[:, :n_tip]
-        self.palm_or_proximal_contact = touching[:, n_tip : n_tip + n_palm].any(dim=-1)
-        self.distal_contact = touching[:, n_tip + n_palm :].any(dim=-1)
+        self.tip_contact.copy_(touching[:, :n_tip])
+        self.palm_or_proximal_contact.copy_(touching[:, n_tip : n_tip + n_palm].any(dim=-1))
+        self.distal_contact.copy_(touching[:, n_tip + n_palm :].any(dim=-1))
 
         return self.tip_contact.float().sum(dim=-1)
 

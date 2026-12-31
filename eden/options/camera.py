@@ -1,7 +1,9 @@
 """Camera and multi-camera configuration options."""
 
+from collections.abc import Mapping
 from typing import Any, Literal
 
+from genesis.options.vis import FisheyeLens, ThinLens
 from genesis.typing import UnitVec4FType, Vec2IType, Vec3FType
 from pydantic import model_validator
 
@@ -57,7 +59,7 @@ class CameraOverlayOptions(DynamicConfigurableOptions):
             )
         # Extras are kept as written; give them their declared types, as a declared options field would get.
         extras = validated_parameter_values(overlay, self.__pydantic_extra__ or {}, subject=overlay.__name__)
-        if extras:
+        if extras and self.__pydantic_extra__ is not None:
             self.__pydantic_extra__.update(extras)
         defaults = {name: getattr(overlay, name) for name in overlay.get_parameter_names()}
         overlay.check_parameters({**defaults, **extras})
@@ -68,8 +70,10 @@ class CameraOptions(ConfigurableOptions):
 
     Parameters
     ----------
-    model: Literal["pinhole", "thinlens"]
-        Camera model.
+    model: Literal["pinhole", "thinlens", "fisheye"]
+        Camera model. ``"pinhole"`` (default) is a perspective camera; ``"fisheye"`` renders a wide-angle
+        equidistant or calibrated Kannala-Brandt fisheye camera (rasterizer, or equidistant on batch renderer);
+        ``"thinlens"`` is deprecated in Genesis in favor of ``model="pinhole"`` with ``lens=gs.options.ThinLens(...)``.
     cam_pos: array-like[float, float, float]
         Camera position.
     cam_lookat: array-like[float, float, float]
@@ -120,13 +124,17 @@ class CameraOptions(ConfigurableOptions):
         cam_pos/cam_lookat/cam_fov/cam_resolution/cam_up during build if not explicitly set.
     """
 
-    model: Literal["pinhole", "thinlens"] = "pinhole"
+    model: Literal["pinhole", "thinlens", "fisheye"] = "pinhole"
+    #: Optional Genesis camera lens (``gs.options.ThinLens`` for pinhole depth of field on the ray tracer, or
+    #: ``gs.options.FisheyeLens`` for a calibrated Kannala-Brandt fisheye camera on the rasterizer). Passing a
+    #: ``FisheyeLens`` without setting ``model`` selects ``model="fisheye"``; its field of view comes from the lens.
+    lens: ThinLens | FisheyeLens | None = None
     cam_pos: Vec3FType = (1.5, 0.0, 1)
     cam_lookat: Vec3FType = (0.0, 0.0, 0.5)
     cam_resolution: Vec2IType = (720, 480)
     cam_up: Vec3FType = (0.0, 0.0, 1.0)
-    cam_intrinsic: FloatArray[3, 3] | None = None
-    cam_extrinsic: FloatArray[4, 4] | None = None
+    cam_intrinsic: FloatArray[3, 3] | None = None  # ty: ignore[invalid-type-form]
+    cam_extrinsic: FloatArray[4, 4] | None = None  # ty: ignore[invalid-type-form]
     cam_aperture: float = 2.0
     cam_fov: float = 80.0
     cam_near: float | None = None
@@ -156,6 +164,42 @@ class CameraOptions(ConfigurableOptions):
             )
         return self
 
+    @model_validator(mode="after")
+    def _validate_lens_and_model(self):
+        """Fail fast when ``lens`` conflicts with ``model``, ``cam_fov``, ``cam_intrinsic`` or ``cam_aperture``."""
+        if self.lens is None:
+            return self
+        if isinstance(self.lens, FisheyeLens):
+            if "model" in self.model_fields_set and self.model != "fisheye":
+                raise ValueError(
+                    f"A FisheyeLens applies to model='fisheye' alone, got model={self.model!r}. "
+                    "Omit model or set model='fisheye'."
+                )
+            self.model = "fisheye"
+            # Compare against the default, not model_fields_set: serialized loads supply every field at its default.
+            if self.cam_fov != CameraOptions.model_fields["cam_fov"].default:
+                raise ValueError(
+                    "The field of view of a camera with a calibrated FisheyeLens comes from its lens. "
+                    "Omit cam_fov, or drop lens to use an equidistant fisheye with cam_fov."
+                )
+            if self.cam_intrinsic is not None:
+                raise ValueError(
+                    "cam_intrinsic cannot be combined with a FisheyeLens: the lens already carries its intrinsics."
+                )
+        elif isinstance(self.lens, ThinLens):
+            if self.model == "fisheye":
+                raise ValueError("A ThinLens applies to model='pinhole', not model='fisheye'.")
+            if self.model == "thinlens":
+                raise ValueError(
+                    "lens=ThinLens(...) cannot be combined with deprecated model='thinlens'. "
+                    "Leave model='pinhole' when passing lens."
+                )
+            if self.cam_aperture != CameraOptions.model_fields["cam_aperture"].default:
+                raise ValueError(
+                    "cam_aperture cannot be combined with lens=ThinLens(...); set aperture on the ThinLens instead."
+                )
+        return self
+
 
 class CamerasOptions(DynamicConfigurableOptions):
     """Container mapping camera names to their :class:`CameraOptions`.
@@ -171,7 +215,12 @@ class CamerasOptions(DynamicConfigurableOptions):
         for key, entity in data.items():
             if isinstance(entity, CameraOptions):
                 entity_data[key] = entity
-            else:
+            elif isinstance(entity, Mapping):
                 entity_data[key] = CameraOptions(**entity)
+            else:
+                raise TypeError(
+                    f"CamerasOptions entry {key!r} expects a CameraOptions or mapping of CameraOptions fields; "
+                    f"got {entity!r} ({type(entity).__name__})."
+                )
 
         super().__init__(**entity_data)

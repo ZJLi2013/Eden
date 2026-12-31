@@ -690,3 +690,18 @@ def test_eden_staged_but_not_yet_committed_in_a_larger_repository_does_not_repor
     _git("add", "--", str(misc_py), cwd=tmp_path)
     assert get_eden_commit() is None
     assert get_eden_working_tree_dirty() is None
+
+
+def test_get_gs_assets_dir_resolves_origin_and_submodule_search_locations(tmp_path, monkeypatch):
+    """``get_gs_assets_dir`` resolves installed Genesis assets and falls back to ``submodule_search_locations``."""
+    from importlib.machinery import ModuleSpec
+
+    assert Path(misc.get_gs_assets_dir()).is_dir()
+
+    assets_dir = tmp_path / "assets"
+    assets_dir.mkdir()
+    namespace_spec = ModuleSpec("genesis", loader=None, is_package=True)
+    namespace_spec.submodule_search_locations = [str(tmp_path)]
+    monkeypatch.setattr(misc.importlib_util, "find_spec", lambda name: namespace_spec if name == "genesis" else None)
+
+    assert misc.get_gs_assets_dir() == str(assets_dir)

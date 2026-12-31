@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import numpy as np
 import pytest
 import torch
 
+from eden.entities.dofs_default_mixin import DofSelection
 from eden.entities.rigid import RigidEntity
 from eden.options import BoxOptions, EntityOptions, EnvOptions, SceneOptions
 from eden.options.entities import RESOLVED_DOF_TENSOR_FIELD_NAMES, RobotOptions
@@ -335,3 +337,294 @@ def test_every_resolved_property_has_a_getter_named_after_its_field(chain):
         assert getter is not None, f"no get_{field_name}"
         stored = getattr(chain, field_name)
         torch.testing.assert_close(getter(chain), stored.expand(NUM_ENVS, *stored.shape[1:]), msg=field_name)
+
+
+def test_jacobian_columns_and_get_jacobian_with_dof_selection(env, chain):
+    """``jacobian_columns`` shifts by 6 on a floating base and 0 on a fixed base, and ``get_jacobian(..., dofs=...)``
+    slices the exact joint columns in selection order (verified both against explicit column indices and finite
+    differences).
+    """
+    # Floating base (chain): columns are c=0, a=1, b=2 -> jacobian_columns are c=6, a=7, b=8.
+    sel = chain.find_named_dofs(["b_joint", "c_joint"])
+    assert sel.columns.tolist() == [2, 0]
+    assert sel.jacobian_columns.tolist() == [8, 6]
+
+    tip = chain.get_link("c")
+    J_full = chain.get_jacobian(tip)
+    J_sel = chain.get_jacobian(tip, dofs=sel)
+    J_by_name = chain.get_jacobian(tip, dofs=["b_joint", "c_joint"])
+    assert J_sel.shape == (NUM_ENVS, 6, 2)
+    # Anchor explicitly against known column numbers [8, 6] (not only sel.jacobian_columns).
+    torch.testing.assert_close(J_sel, J_full[..., [8, 6]])
+    torch.testing.assert_close(J_by_name, J_sel)
+
+    # Independent finite-difference check: perturbing b_joint moves link `c` along J_sel[:, :3, 0].
+    eps = 1e-4
+    saved = chain.get_dofs_pos().clone()
+    try:
+        p0 = chain.get_links_pos(ls_idx_local=[tip.idx_local])[:, 0].clone()
+        J0 = chain.get_jacobian(tip, dofs=sel).clone()
+        for col, name in enumerate(["b_joint", "c_joint"]):
+            one = chain.find_named_dofs(name)
+            chain.set_dofs_pos(saved[:, one.columns] + eps, one)
+            p1 = chain.get_links_pos(ls_idx_local=[tip.idx_local])[:, 0]
+            fd = (p1 - p0) / eps
+            torch.testing.assert_close(fd, J0[:, :3, col], atol=1e-2, rtol=1e-2)
+            chain.set_dofs_pos(saved)
+    finally:
+        chain.set_dofs_pos(saved)
+
+    # Fallback when a hand-built DofSelection omits jacobian_columns (None).
+    manual = DofSelection(
+        entity_name=sel.entity_name,
+        names=sel.names,
+        columns=sel.columns,
+        dofs_idx_local=sel.dofs_idx_local,
+    )
+    torch.testing.assert_close(chain.get_jacobian(tip, dofs=manual), J_sel)
+
+    # Empty selection returns shape (n_envs, 6, 0); unknown name propagates ValueError.
+    assert chain.get_jacobian(tip, dofs=[]).shape == (NUM_ENVS, 6, 0)
+    with pytest.raises(ValueError, match="no_such_joint"):
+        chain.get_jacobian(tip, dofs=["no_such_joint"])
+
+    # Fixed base (quirky): no 6-column base prefix -> jacobian_columns == columns.
+    quirky = env.entities["quirky"]
+    q_sel = quirky.find_named_dofs(["arm(2)", "pin.1"])
+    assert q_sel.jacobian_columns.tolist() == q_sel.columns.tolist() == [2, 0]
+    q_tip = quirky.get_link("p3")
+    torch.testing.assert_close(
+        quirky.get_jacobian(q_tip, dofs=q_sel),
+        quirky.get_jacobian(q_tip)[..., [2, 0]],
+    )
+
+
+def test_welded_free_base_child_has_zero_jacobian_base_offset(tmp_path):
+    """A free-base child welded to a parent loses its 6 base DOFs (``has_immobile_base=True``), so
+    ``jacobian_columns`` equals ``columns`` (no +6 shift).
+    """
+    (tmp_path / "chain.xml").write_text(_CHAIN_MJCF)
+    (tmp_path / "quirky.xml").write_text(_QUIRKY_MJCF)
+    welded_env = build_env(
+        EdenConfig(
+            env_options=EnvOptions(num_envs=1),
+            scene_options=SceneOptions(
+                attachments_dict={"child": ("parent", "p3")},
+                parent=EntityOptions(
+                    file=str(tmp_path / "quirky.xml"),
+                    is_fixed_base=True,
+                    is_articulated=True,
+                    dofs_name=["pin.1", "pin_1", "arm(2)"],
+                ),
+                child=RobotOptions(
+                    file=str(tmp_path / "chain.xml"),
+                    is_fixed_base=False,
+                    dofs_name=_CHAIN_DOFS,
+                    default_dofs_kp=_KP,
+                    default_dofs_kd={"*": 1.0},
+                ),
+            ),
+        )
+    )
+    try:
+        child = welded_env.entities["child"]
+        assert child.has_immobile_base is True
+        sel = child.find_named_dofs(["b_joint", "c_joint"])
+        assert sel.columns.tolist() == [2, 0]
+        assert sel.jacobian_columns.tolist() == [2, 0]
+        tip = child.get_link("c")
+        J_full = child.get_jacobian(tip)
+        assert J_full.shape[-1] == 3
+        torch.testing.assert_close(child.get_jacobian(tip, dofs=sel), J_full[..., [2, 0]])
+    finally:
+        welded_env.destroy()
+
+
+def test_dof_getters_setters_and_controllers_accept_dof_selection_directly(env, chain):
+    """Passing a ``DofSelection`` straight into ``get_dofs_*`` / ``set_dofs_*`` / ``control_dofs_*`` /
+    ``inverse_kinematics`` addresses the selected joints without exposing raw local indices.
+    """
+    sel = chain.find_named_dofs(["b_joint", "c_joint"])
+    saved_pos = chain.get_dofs_pos().clone()
+    saved_vel = chain.get_dofs_vel().clone()
+    try:
+        # Limits & gains match the local-index path exactly.
+        lo_sel, hi_sel = chain.get_dofs_limit(sel)
+        lo_loc, hi_loc = chain.get_dofs_limit(dofs_idx_local=sel.dofs_idx_local)
+        torch.testing.assert_close(lo_sel, lo_loc)
+        torch.testing.assert_close(hi_sel, hi_loc)
+        torch.testing.assert_close(chain.get_dofs_kp(sel), chain.get_dofs_kp(dofs_idx_local=sel.dofs_idx_local))
+        torch.testing.assert_close(chain.get_dofs_kd(sel), chain.get_dofs_kd(dofs_idx_local=sel.dofs_idx_local))
+
+        # set_dofs_pos / get_dofs_pos and set_dofs_vel / get_dofs_vel write and read only selected joints.
+        before_a = chain.get_dofs_pos(chain.find_named_dofs("a_joint")).clone()
+        target = torch.tensor([[0.25, -0.75], [-0.15, -0.45]], device=chain.device)
+        chain.set_dofs_pos(target, sel)
+        torch.testing.assert_close(chain.get_dofs_pos(sel), target, atol=1e-5, rtol=0)
+        torch.testing.assert_close(chain.get_dofs_pos(chain.find_named_dofs("a_joint")), before_a, atol=1e-5, rtol=0)
+
+        vel_target = torch.tensor([[0.4, -0.2], [-0.3, 0.5]], device=chain.device)
+        chain.set_dofs_vel(vel_target, sel)
+        torch.testing.assert_close(chain.get_dofs_vel(sel), vel_target, atol=1e-5, rtol=0)
+
+        # control_dofs_pos moves the selected joints toward the commanded target on step.
+        chain.set_dofs_pos(torch.zeros_like(saved_pos))
+        cmd = torch.tensor([[0.3, -0.6], [0.3, -0.6]], device=chain.device)
+        chain.control_dofs_pos(cmd, sel)
+        env.step()
+        moved = chain.get_dofs_pos(sel)
+        assert (moved[:, 0] > 0.0).all() and (moved[:, 1] < 0.0).all()
+
+        # inverse_kinematics accepts DofSelection directly.
+        tip_pos = chain.get_links_pos(ls_idx_local=[chain.get_link("c").idx_local])[:, 0]
+        qpos = chain.inverse_kinematics(links_name="c", poss=tip_pos, dofs_idx_local=sel, max_solver_iters=2)
+        assert qpos.shape[0] == NUM_ENVS
+    finally:
+        chain.set_dofs_pos(saved_pos)
+        chain.set_dofs_vel(saved_vel)
+
+
+def test_dof_selection_from_another_entity_is_refused_by_entity_methods(env, chain):
+    """Cross-entity DofSelection fails loudly and names Eden's public method (e.g. ``get_dofs_kd``, not ``kv``)."""
+    ball = env.entities["ball"]
+    wrong = chain.find_named_dofs("a_joint")
+    cases = [
+        ("get_dofs_pos", lambda: ball.get_dofs_pos(wrong)),
+        ("get_dofs_vel", lambda: ball.get_dofs_vel(wrong)),
+        ("get_dofs_limit", lambda: ball.get_dofs_limit(wrong)),
+        ("get_dofs_kd", lambda: ball.get_dofs_kd(wrong)),
+        ("set_dofs_pos", lambda: ball.set_dofs_pos(torch.zeros((NUM_ENVS, 1), device=ball.device), wrong)),
+        ("control_dofs_pos", lambda: ball.control_dofs_pos(torch.zeros((NUM_ENVS, 1), device=ball.device), wrong)),
+        ("get_jacobian", lambda: ball.get_jacobian(ball.get_link("spindle"), dofs=wrong)),
+        (
+            "inverse_kinematics",
+            lambda: ball.inverse_kinematics(
+                links_name="spindle",
+                poss=torch.zeros((NUM_ENVS, 3), device=ball.device),
+                dofs_idx_local=wrong,
+            ),
+        ),
+    ]
+    for method_name, call in cases:
+        with pytest.raises(ValueError, match=rf"resolved on entity 'chain' was passed to {method_name}"):
+            call()
+
+
+def test_robot_state_entity_accepts_dof_selection_and_refuses_foreign_selection(env, chain):
+    """Deployment's ``RobotStateEntity`` accepts ``DofSelection`` across its DOF getters and names the failing
+    method on a cross-entity selection.
+    """
+    from eden.extensions.deployment.utils.state import RobotState, RobotStateEntity
+
+    wrapper = RobotStateEntity(chain, device=chain.device)
+    wrapper.update(
+        RobotState(
+            stamp=0.0,
+            base_quat=np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32),
+            base_ang_vel=np.zeros(3, dtype=np.float32),
+            base_lin_acc=np.zeros(3, dtype=np.float32),
+            dofs_pos=np.array([1.0, 2.0, 3.0], dtype=np.float32),  # c=1, a=2, b=3
+            dofs_vel=np.array([4.0, 5.0, 6.0], dtype=np.float32),
+            dofs_torque=np.array([7.0, 8.0, 9.0], dtype=np.float32),
+        )
+    )
+    sel = wrapper.find_named_dofs(["b_joint", "c_joint"])
+    assert sel.jacobian_columns.tolist() == [8, 6]
+    torch.testing.assert_close(wrapper.get_dofs_pos(sel), torch.tensor([[3.0, 1.0]], device=chain.device))
+    torch.testing.assert_close(wrapper.get_dofs_vel(sel), torch.tensor([[6.0, 4.0]], device=chain.device))
+    torch.testing.assert_close(wrapper.get_dofs_force(sel), torch.tensor([[9.0, 7.0]], device=chain.device))
+    torch.testing.assert_close(wrapper.get_dofs_control_force(sel), torch.tensor([[9.0, 7.0]], device=chain.device))
+
+    wrong = env.entities["ball"].find_named_dofs("spin_joint")
+    for method_name in ("get_dofs_pos", "get_dofs_vel", "get_dofs_force", "get_dofs_control_force"):
+        with pytest.raises(ValueError, match=rf"resolved on entity 'ball' was passed to {method_name}"):
+            getattr(wrapper, method_name)(wrong)
+
+
+def test_host_index_tuples_contain_python_ints_and_index_numpy_directly(env, chain):
+    """``column_indices``, ``local_indices``, and ``jacobian_column_indices`` are plain Python ``int`` tuples
+    usable with NumPy without ``.cpu().tolist()`` (whereas ``list(sel.columns)`` yields device tensors that fail
+    NumPy indexing on CUDA).
+    """
+    sel = chain.find_named_dofs(["b_joint", "c_joint"])
+    assert sel.column_indices == (2, 0)
+    assert sel.local_indices == (7, 8)
+    assert sel.jacobian_column_indices == (8, 6)
+    for field in (sel.column_indices, sel.local_indices, sel.jacobian_column_indices):
+        assert all(type(i) is int for i in field)
+
+    # Full selection (None), fixed base, and multi-DOF ball joint all agree with their tensor twins.
+    full = chain.find_named_dofs()
+    assert full.column_indices == (0, 1, 2)
+    assert full.local_indices == (8, 6, 7)
+    assert full.jacobian_column_indices == (6, 7, 8)
+
+    quirky_sel = env.entities["quirky"].find_named_dofs(["arm(2)", "pin.1"])
+    assert quirky_sel.column_indices == (2, 0)
+    assert quirky_sel.jacobian_column_indices == (2, 0)
+
+    ball_sel = env.entities["ball"].find_named_dofs(["spin_joint", "ball_joint"])
+    assert ball_sel.column_indices == (3, 0, 1, 2)
+    assert ball_sel.local_indices == tuple(ball_sel.dofs_idx_local.tolist())
+    assert ball_sel.jacobian_column_indices == (3, 0, 1, 2)
+
+    dof_lo, _ = chain.get_dofs_limit()
+    dof_lo_np = dof_lo[0].cpu().numpy()
+    np.testing.assert_allclose(dof_lo_np[list(sel.column_indices)], [_RANGE["b_joint"][0], _RANGE["c_joint"][0]])
+
+    J_np = chain.get_jacobian(chain.get_link("c")).cpu().numpy()
+    J_sel_np = chain.get_jacobian(chain.get_link("c"), dofs=sel).cpu().numpy()
+    np.testing.assert_allclose(J_np[..., list(sel.jacobian_column_indices)], J_sel_np)
+
+    # Direct construction without host tuples derives them consistently (None jacobian_columns -> None host tuple).
+    manual_no_jac = DofSelection(
+        entity_name=sel.entity_name,
+        names=sel.names,
+        columns=sel.columns,
+        dofs_idx_local=sel.dofs_idx_local,
+    )
+    assert manual_no_jac.column_indices == sel.column_indices
+    assert manual_no_jac.local_indices == sel.local_indices
+    assert manual_no_jac.jacobian_column_indices is None
+
+    manual_with_jac = DofSelection(
+        entity_name=sel.entity_name,
+        names=sel.names,
+        columns=sel.columns,
+        dofs_idx_local=sel.dofs_idx_local,
+        jacobian_columns=sel.jacobian_columns,
+    )
+    assert manual_with_jac.jacobian_column_indices == sel.jacobian_column_indices
+
+    # Empty selection yields empty tuples (not None for jacobian_column_indices).
+    empty = chain.find_named_dofs([])
+    assert empty.column_indices == ()
+    assert empty.local_indices == ()
+    assert empty.jacobian_column_indices == ()
+
+    # Explicit wrong-length or mismatched None host tuples raise loudly instead of being silently overwritten.
+    with pytest.raises(ValueError, match="column_indices has 1 entries, expected 2"):
+        DofSelection(
+            entity_name=sel.entity_name,
+            names=sel.names,
+            columns=sel.columns,
+            dofs_idx_local=sel.dofs_idx_local,
+            column_indices=(2,),
+        )
+    with pytest.raises(ValueError, match="local_indices has 0 entries, expected 2"):
+        DofSelection(
+            entity_name=sel.entity_name,
+            names=sel.names,
+            columns=sel.columns,
+            dofs_idx_local=sel.dofs_idx_local,
+            local_indices=(),
+        )
+    with pytest.raises(ValueError, match="jacobian_column_indices cannot be None"):
+        DofSelection(
+            entity_name=sel.entity_name,
+            names=sel.names,
+            columns=sel.columns,
+            dofs_idx_local=sel.dofs_idx_local,
+            jacobian_columns=sel.jacobian_columns,
+            jacobian_column_indices=None,
+        )

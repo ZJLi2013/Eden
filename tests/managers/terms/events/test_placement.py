@@ -61,6 +61,16 @@ def test_rows_with_no_valid_support_are_flagged_not_raised(sampler, num_envs):
     assert out_mask.tolist() == valid_mask.tolist()
 
 
+def test_extended_support_data_preserves_positional_polygon_and_transform_order():
+    """Positional construction binds ``(polygon, transform)`` before ``clearance``."""
+    poly = shapely.geometry.Polygon([(0, 0), (1, 0), (1, 1), (0, 1)])
+    transform = torch.eye(4).unsqueeze(0)
+    data = ExtendedSupportData(poly, transform)
+    assert data.polygon is poly
+    assert data.transform is transform
+    assert data.clearance == float("inf")
+
+
 @pytest.mark.parametrize("num_envs", [1, 4])
 def test_a_valid_row_whose_gaussian_weights_underflow_falls_back_to_uniform(num_envs):
     """A guard keyed on ``~valid_mask`` alone misses an all-zero probability row on a *valid* env."""

@@ -78,9 +78,6 @@ if TYPE_CHECKING:
     from eden.options.managers.observations import ObservationGroupOptions as _OGO
 
 
-_NUM_DOFS: int = 29
-
-
 def homie_g1_robot(**overrides: Any) -> RobotOptions:
     """Build a ``G1Dofs29`` configured to match HOMIE's training setup.
 

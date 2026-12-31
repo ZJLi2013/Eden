@@ -222,3 +222,32 @@ def test_refuses_a_state_that_does_not_match_the_settings(deformable_weights, tm
     halved = {**state, "input_encoder.0.weight": state["input_encoder.0.weight"].half()}
     with pytest.raises(ValueError, match="parameter 'input_encoder.0.weight' is torch.float16"):
         load_nedo_checkpoint(_write(tmp_path / "halved.pt", manifest, halved))
+
+
+def test_rejects_bool_format_infinite_initial_scale_and_float_input_size(deformable_weights, tmp_path):
+    manifest, state = read_checkpoint(deformable_weights)
+    bad_fmt = {**manifest, "format": True}
+    with pytest.raises(ValueError, match="integer 'format'"):
+        load_nedo_checkpoint(_write(tmp_path / "bool_fmt.pt", bad_fmt, state))
+
+    inf_scale = {**manifest, "settings": {**manifest["settings"], "initial_scale": float("inf")}}
+    with pytest.raises(ValueError, match="initial_scale"):
+        load_nedo_checkpoint(_write(tmp_path / "inf_scale.pt", inf_scale, state))
+
+    rigid_manifest = {
+        **manifest,
+        "model": "NeDORigid",
+        "settings": {
+            **manifest["settings"],
+            "input_size": 42.0,
+            "vector_size": 6,
+            "scale_size": 2,
+            "width": 192,
+            "scale_response": "log_reciprocal",
+            "history_window": 3,
+            "initial_rotational_scale": 1.0e-3,
+            "scale_carry_ratio": 1.0,
+        },
+    }
+    with pytest.raises(ValueError, match="input_size"):
+        load_nedo_checkpoint(_write(tmp_path / "float_inputs.pt", rigid_manifest, state), model="NeDORigid")

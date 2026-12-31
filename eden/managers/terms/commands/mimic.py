@@ -748,7 +748,7 @@ class MotionCommand(CommandTerm):
             lower=self.dofs_position_range[0],
             upper=self.dofs_position_range[1],
             size=dofs_pos.shape,
-            device=dofs_pos.device,  # type: ignore
+            device=dofs_pos.device,
         )
         soft_dofs_pos_limits = self.robot.soft_dofs_pos_limits
         dofs_pos = torch.clip(dofs_pos, soft_dofs_pos_limits[:, :, 0], soft_dofs_pos_limits[:, :, 1])

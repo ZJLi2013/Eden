@@ -146,9 +146,6 @@ class MotionLib:
         total_len = self.get_total_length()
         print("Loaded {:d} motions with a total length of {:.3f}s.".format(num_motions, total_len))
 
-    def get_motion_length(self, motion_ids):
-        return self._motion_lengths[motion_ids]
-
     def num_motions(self):
         return self._motion_weights.shape[0]
 

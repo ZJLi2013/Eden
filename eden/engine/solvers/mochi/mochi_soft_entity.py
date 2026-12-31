@@ -5,6 +5,7 @@
 # (quadrants) and hosted on Genesis.
 # SPDX-License-Identifier: Apache-2.0
 import os
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, NamedTuple
 
 import genesis as gs
@@ -14,13 +15,14 @@ import genesis.utils.mesh as mu
 import numpy as np
 import torch
 import trimesh
-from genesis.engine.entities.base_entity import Entity
-from genesis.options.surfaces import Surface
+from genesis.engine.entities.base_entity import Entity, EntityDescription
 from genesis.utils.misc import tensor_to_array
 
 from eden.engine.solvers.mochi import materials as mochi_materials
-from eden.engine.solvers.mochi.mochi_entity import filter_entity_contacts
+from eden.engine.solvers.mochi.mesh_utils import reorder_for_locality
+from eden.engine.solvers.mochi.mochi_entity import MochiEntity, filter_entity_contacts
 from eden.engine.solvers.mochi.morphs import Rod
+from eden.engine.solvers.mochi.skinned import parse_skinning_weights
 from eden.engine.solvers.mochi.states import MochiSoftEntityState
 from eden.engine.solvers.mochi.vis_geom import MochiVisGeom
 
@@ -153,6 +155,17 @@ def embed_in_tets(points, verts, tets):
     return elems_idx, bary
 
 
+@dataclass
+class MochiSoftEntityDescription(EntityDescription):
+    """Describe one deformable Mochi body by its spec and resolved surface alone.
+
+    genesis-world creates every entity from a description, which for its own deformables also holds the meshes their
+    resolution derives, so that a scene file rebuilds them without reading an asset. A Mochi body still derives its
+    mesh as it is created (``MochiSoftEntity.sample``), and the MochiSolver refuses ``scene.export``, so the
+    description holds nothing more.
+    """
+
+
 class MochiSoftEntity(Entity):
     """
     Deformable body simulated by the MochiSolver: a tetrahedral mesh (`materials.Elastic`), a thin shell made of the
@@ -165,18 +178,20 @@ class MochiSoftEntity(Entity):
     the centerline and renders as a tube.
     """
 
+    _description_cls = MochiSoftEntityDescription
+
     def __init__(
         self,
         scene: "Scene",
         solver: "MochiSolver",
-        surface: Surface,
-        spec: "MochiSoftSpec",
+        desc: MochiSoftEntityDescription,
         idx: int,
         idx_in_solver: int,
         v_start: int,
         vvert_start: int,
         vface_start: int,
     ):
+        spec: MochiSoftSpec = desc.spec
         self._is_shell = isinstance(spec.material, mochi_materials.Shell)
         self._is_rod = isinstance(spec.material, mochi_materials.Rod)
         if self._is_rod != isinstance(spec.morph, Rod):
@@ -184,13 +199,15 @@ class MochiSoftEntity(Entity):
                 "A `Rod` morph (eden.engine.solvers.mochi.morphs) requires a `Rod` material "
                 "(eden.engine.solvers.mochi.materials), and conversely."
             )
-        super().__init__(idx, scene, solver, surface, spec)
+        super().__init__(idx, scene, solver, desc)
         self._idx_in_solver = idx_in_solver
         self._v_start = v_start
         self._vvert_start = vvert_start
         self._vface_start = vface_start
         self._attachments = []
+        self._nested_spec = None
         self._contact_skin = None
+        self._shell_density = None
 
         self.sample()
 
@@ -208,12 +225,8 @@ class MochiSoftEntity(Entity):
         if self._is_rod:
             return "rod"
         prefix = "shell" if self._is_shell else "soft"
-        if isinstance(morph, gs.morphs.Box):
-            return f"{prefix}_box"
-        if isinstance(morph, gs.morphs.Sphere):
-            return f"{prefix}_sphere"
-        if isinstance(morph, gs.morphs.Cylinder):
-            return f"{prefix}_cylinder"
+        if isinstance(morph, gs.morphs.Primitive):
+            return f"{prefix}_{morph._identifier()}"
         if isinstance(morph, gs.morphs.Mesh):
             return f"{prefix}_{os.path.splitext(os.path.basename(morph.file))[0]}"
         return f"{prefix}_body"
@@ -233,6 +246,8 @@ class MochiSoftEntity(Entity):
                 gs.raise_exception("Shells are surface meshes: a tetrahedral mesh file cannot be used for a shell.")
             load_files = load_tet_files if morph.is_format(TET_NODE_FORMAT) else load_vtk_tet_files
             verts, elems = load_files(morph.file)
+            if self.material.reorder_for_locality:
+                verts, elems, _ = reorder_for_locality(verts, elems)
             # The morph rotation is applied by `instantiate` (about the vertex centroid, like every other morph).
             verts = verts * np.asarray(morph.scale, dtype=np.float64) + np.asarray(morph.pos, dtype=np.float64)
             self.instantiate(verts, elems)
@@ -258,20 +273,17 @@ class MochiSoftEntity(Entity):
         surface_verts, surface_faces, verts_maps = mu.merge_submeshes(
             [mesh.verts for mesh in meshes], [mesh.faces for mesh in meshes]
         )
-        self._vgeoms = gs.List()
-        vvert_start, vface_start = self._vvert_start, self._vface_start
-        for mesh, verts_idx in zip(meshes, verts_maps):
-            self._vgeoms.append(
-                MochiVisGeom(
-                    entity=self, vvert_start=vvert_start, vface_start=vface_start, vmesh=mesh, sim_verts_idx=verts_idx
-                )
-            )
-            vvert_start += len(mesh.verts)
-            vface_start += len(mesh.faces)
 
         if self._is_shell:
             # The welded surface triangles are the shell elements.
-            self.instantiate(surface_verts + morph.pos, surface_faces)
+            verts, elems = surface_verts + morph.pos, surface_faces
+            if self.material.reorder_for_locality:
+                verts, elems, old_from_new = reorder_for_locality(verts, elems)
+                new_from_old = np.empty(len(old_from_new), dtype=gs.np_int)
+                new_from_old[old_from_new] = np.arange(len(old_from_new), dtype=gs.np_int)
+                verts_maps = [new_from_old[verts_idx] for verts_idx in verts_maps]
+            self._build_vgeoms(meshes, verts_maps)
+            self.instantiate(verts, elems)
             return
 
         # File meshes are tetrahedralized untranslated so that the result and its cache are shared across placements;
@@ -283,7 +295,25 @@ class MochiSoftEntity(Entity):
         verts, elems = eu.mesh_to_elements(surface_trimesh, tet_cfg=mu.generate_tetgen_config_from_morph(morph))
         if is_mesh_morph:
             verts = verts + morph.pos
+        if self.material.reorder_for_locality:
+            verts, elems, old_from_new = reorder_for_locality(verts, elems)
+            new_from_old = np.empty(len(old_from_new), dtype=gs.np_int)
+            new_from_old[old_from_new] = np.arange(len(old_from_new), dtype=gs.np_int)
+            verts_maps = [new_from_old[verts_idx] for verts_idx in verts_maps]
+        self._build_vgeoms(meshes, verts_maps)
         self.instantiate(verts, elems)
+
+    def _build_vgeoms(self, meshes, verts_maps):
+        self._vgeoms = gs.List()
+        vvert_start, vface_start = self._vvert_start, self._vface_start
+        for mesh, verts_idx in zip(meshes, verts_maps):
+            self._vgeoms.append(
+                MochiVisGeom(
+                    entity=self, vvert_start=vvert_start, vface_start=vface_start, vmesh=mesh, sim_verts_idx=verts_idx
+                )
+            )
+            vvert_start += len(mesh.verts)
+            vface_start += len(mesh.faces)
 
     def _sample_rod(self):
         """Rod nodes and segments from the polyline of the morph, the reference material axes (an arbitrary
@@ -427,6 +457,8 @@ class MochiSoftEntity(Entity):
         """
         if self._is_built:
             gs.raise_exception("Attachments must be registered before the scene is built.")
+        if self._nested_spec is not None:
+            gs.raise_exception("A nested soft actor cannot also use penalty `attach_to_link` attachments.")
         verts_idx = np.unique(np.asarray(verts_idx, dtype=gs.np_int).reshape((-1,)))
         if len(verts_idx) == 0 or verts_idx[0] < 0 or verts_idx[-1] >= self.n_vertices:
             gs.raise_exception(f"'verts_idx' must be non-empty vertex indices within [0, {self.n_vertices}).")
@@ -440,6 +472,122 @@ class MochiSoftEntity(Entity):
     def attachments(self):
         """Rigid-link attachment registrations of this entity."""
         return self._attachments
+
+    @property
+    def is_nested(self) -> bool:
+        """Whether this tetrahedral body is attached as a nested soft actor in an articulated entity's skinned frame."""
+        return self._nested_spec is not None
+
+    @property
+    def nested_spec(self) -> dict | None:
+        """Nested soft actor binding specification, or None for standalone deformable bodies."""
+        return self._nested_spec
+
+    def attach_nested(
+        self,
+        parent_entity: MochiEntity,
+        constrained_verts,
+        *,
+        link=None,
+        bone_links=None,
+        bone_weights=None,
+        stress_mode: str = "auto",
+        inertia_mode: str = "posed",
+        gravity_mode: str = "posed",
+        has_stress: bool = True,
+        has_inertia: bool = True,
+        has_gravity: bool | None = None,
+        disable_parent_link_contact: bool = True,
+    ) -> None:
+        """Attach this tetrahedral solid as a nested soft actor in ``parent_entity``'s skinned coordinate frame
+        (pre-build only).
+
+        Each vertex unknown is an unposed coordinate ``p_v = x_{v,0} + u_v`` mapped to world space via
+        ``x_v(q, u_v) = sum_k w_{vk} T_{l_k}(q) T_{l_k,0}^{-1} p_v``. Vertices in ``constrained_verts`` are fixed at
+        ``u_v = 0`` (moving rigidly with their bound link(s)).
+
+        Parameters
+        ----------
+        parent_entity : MochiEntity
+            The articulated Mochi entity carrying this nested soft actor.
+        constrained_verts : array_like
+            Non-empty entity-local indices of vertices constrained to ``u_v = 0``.
+        link : RigidLink | str | int, optional
+            Single-link binding convenience (mutually exclusive with ``bone_links``/``bone_weights``).
+        bone_links : array_like, optional
+            Per-vertex bone link references, shape ``(n_vertices,)`` or ``(n_vertices, K)``.
+        bone_weights : array_like, optional
+            Per-vertex bone weights matching ``bone_links``.
+        stress_mode : {"auto", "posed", "unposed"}, optional
+            Evaluate elastic stress on posed world coordinates or unposed coordinates. ``"auto"`` (default) picks
+            ``"unposed"`` when all bound links belong to one fixed/welded rigid group and ``"posed"`` when the soft
+            body spans a movable joint.
+        inertia_mode : {"posed", "unposed"}, optional
+            Evaluate inertia and mass damping on posed world coordinates (default) or unposed coordinates.
+        gravity_mode : {"posed"}, optional
+            Gravity is always evaluated in posed world coordinates; passing ``"unposed"`` raises when gravity is on.
+        has_stress, has_inertia : bool, optional
+            Enable or disable elastic stress / inertia terms (at least one of stress, inertia, gravity must be on).
+        has_gravity : bool, optional
+            Override ``material.has_gravity`` for this nested soft actor.
+        disable_parent_link_contact : bool, optional
+            Automatically disable contact between this nested soft actor and its bound links (plus their fixed-weld
+            groups and adjacent links), matching SuperDex v1.2.0. Default is True.
+        """
+        if self._is_built:
+            gs.raise_exception("Nested soft actors must be attached before the scene is built.")
+        if self._is_shell or self._is_rod:
+            gs.raise_exception("Only tetrahedral solids (`materials.Elastic`) can be attached as nested soft actors.")
+        if self._nested_spec is not None:
+            gs.raise_exception(f"Entity '{self.name}' is already attached as a nested soft actor.")
+        if self._attachments:
+            gs.raise_exception("A nested soft actor cannot be combined with penalty `attach_to_link` attachments.")
+        if self._contact_skin is not None:
+            gs.raise_exception("`set_contact_skin` is not supported for nested soft actors.")
+        if not isinstance(parent_entity, MochiEntity) or parent_entity.solver is not self._solver:
+            gs.raise_exception("`parent_entity` must be a MochiEntity belonging to the same MochiSolver.")
+        if self.material.collider_type == "sdf":
+            gs.raise_exception(
+                "Nested soft actors cannot act as deformable SDF colliders (`collider_type='sdf'`). "
+                "Leave `collider_type='auto'` or set `collider_type='none'`."
+            )
+
+        c_verts = np.unique(np.asarray(constrained_verts, dtype=gs.np_int).reshape((-1,)))
+        if len(c_verts) == 0 or c_verts[0] < 0 or c_verts[-1] >= self.n_vertices:
+            gs.raise_exception(f"`constrained_verts` must be non-empty vertex indices within [0, {self.n_vertices}).")
+
+        if stress_mode not in ("auto", "posed", "unposed"):
+            gs.raise_exception(f"`stress_mode` must be 'auto', 'posed', or 'unposed', got {stress_mode!r}.")
+        if inertia_mode not in ("posed", "unposed"):
+            gs.raise_exception(f"`inertia_mode` must be 'posed' or 'unposed', got {inertia_mode!r}.")
+        if gravity_mode not in ("posed", "unposed"):
+            gs.raise_exception(f"`gravity_mode` must be 'posed', got {gravity_mode!r}.")
+
+        use_gravity = bool(self.material.has_gravity if has_gravity is None else has_gravity)
+        if use_gravity and gravity_mode == "unposed":
+            gs.raise_exception("Nested soft actors do not support `gravity_mode='unposed'` when gravity is enabled.")
+        if not (has_stress or has_inertia or use_gravity):
+            gs.raise_exception(
+                "A nested soft actor must enable at least one energy term (stress, inertia, or gravity)."
+            )
+
+        bone_start, bone_end, bone_link, bone_weight = parse_skinning_weights(
+            self.n_vertices, parent_entity, link=link, bone_links=bone_links, bone_weights=bone_weights
+        )
+        self._nested_spec = {
+            "parent_entity": parent_entity,
+            "constrained_verts": c_verts,
+            "bone_start": bone_start,
+            "bone_end": bone_end,
+            "bone_link": bone_link,
+            "bone_weight": bone_weight,
+            "stress_mode": stress_mode,
+            "inertia_mode": inertia_mode,
+            "has_stress": bool(has_stress),
+            "has_inertia": bool(has_inertia),
+            "has_gravity": use_gravity,
+            "disable_parent_link_contact": bool(disable_parent_link_contact),
+        }
 
     def set_visual_mesh(self, file, pos=(0.0, 0.0, 0.0), euler=(0.0, 0.0, 0.0), scale=1.0):
         """Replace the render mesh of this solid by a detailed visual mesh skinned by the simulation tetrahedra.
@@ -467,6 +615,31 @@ class MochiSoftEntity(Entity):
             ]
         )
 
+    def set_shell_density(self, density):
+        """Set mass per area in kg/m² in shell triangle order before build. Elasticity stays unchanged."""
+        if not self._is_shell:
+            raise ValueError(
+                f"Only shell entities support set_shell_density(), got material {type(self.material).__name__}."
+            )
+        if self._is_built:
+            raise ValueError("Set shell density before building the scene (entity is already built).")
+        values = np.asarray(density, dtype=gs.np_float)
+        if values.shape != (self.n_elements,) or not np.isfinite(values).all() or (values <= 0).any():
+            raise ValueError(
+                f"Expected one finite positive areal density per shell triangle with shape ({self.n_elements},), "
+                f"got shape {values.shape}."
+            )
+        self._shell_density = values.copy()
+
+    @property
+    def shell_density(self):
+        """Triangle areal densities, defaulting to the shell material."""
+        if not self._is_shell:
+            raise ValueError(f"Only shells have triangle areal densities, got material {type(self.material).__name__}.")
+        if self._shell_density is None:
+            return np.full(self.n_elements, self.material.areal_density, dtype=gs.np_float)
+        return self._shell_density.copy()
+
     def set_contact_skin(self, file, pos=(0.0, 0.0, 0.0), euler=(0.0, 0.0, 0.0), scale=1.0):
         """Carry the contact samples of this solid on a triangle surface embedded in its simulation tetrahedra.
 
@@ -477,6 +650,8 @@ class MochiSoftEntity(Entity):
         `set_visual_mesh`, which takes the same placement arguments). The skin carries the samples only: other bodies
         still collide against the tetrahedra. Must be called before the scene is built.
         """
+        if self._nested_spec is not None:
+            gs.raise_exception("`set_contact_skin` is not supported for nested soft actors.")
         skin_trimesh = self._load_embedded_mesh(file, pos, euler, scale, "contact skin")
         self._contact_skin = ContactSkin(skin_trimesh.vertices, skin_trimesh.faces)
 
@@ -521,8 +696,16 @@ class MochiSoftEntity(Entity):
         return mesh
 
     def get_vertices_position(self, envs_idx=None):
-        """World positions of the vertices, shape (n_vertices, 3) or (n_envs, n_vertices, 3)."""
+        """World positions of the vertices (posed world coordinates for nested soft actors), shape (n_vertices, 3) or
+        (n_envs, n_vertices, 3).
+        """
         return self._solver.get_soft_vertices_position(self, envs_idx)
+
+    def get_unposed_vertices_position(self, envs_idx=None):
+        """Unposed vertex positions ``x_0 + u`` (identical to world positions for standalone bodies), shape
+        (n_vertices, 3) or (n_envs, n_vertices, 3).
+        """
+        return self._solver.get_soft_unposed_vertices_position(self, envs_idx)
 
     def get_vertices_velocity(self, envs_idx=None):
         """Velocities of the vertices, shape (n_vertices, 3) or (n_envs, n_vertices, 3)."""
@@ -603,8 +786,12 @@ class MochiSoftEntity(Entity):
         penalty_smoothing_half_distance=None,
         penalty_threshold=None,
         friction_falloff_vel=None,
+        prefer_elasto_plastic_friction=None,
+        presliding_displacement=None,
         viscous_friction=None,
         normal_viscous_damping=None,
+        max_alignment_normals=None,
+        alignment_smoothing_fraction=None,
     ):
         """Update the contact parameters of this body (see `eden.engine.solvers.mochi.materials.Elastic`)."""
         self._solver.set_soft_entity_contact_params(
@@ -614,8 +801,12 @@ class MochiSoftEntity(Entity):
             penalty_smoothing_half_distance=penalty_smoothing_half_distance,
             penalty_threshold=penalty_threshold,
             friction_falloff_vel=friction_falloff_vel,
+            prefer_elasto_plastic_friction=prefer_elasto_plastic_friction,
+            presliding_displacement=presliding_displacement,
             viscous_friction=viscous_friction,
             normal_viscous_damping=normal_viscous_damping,
+            max_alignment_normals=max_alignment_normals,
+            alignment_smoothing_fraction=alignment_smoothing_fraction,
         )
 
     # ------------------------------------------------------------------------------------
@@ -624,6 +815,10 @@ class MochiSoftEntity(Entity):
 
     @property
     def idx_in_solver(self):
+        return self._idx_in_solver
+
+    @property
+    def idx_local(self):
         return self._idx_in_solver
 
     @property
@@ -727,5 +922,8 @@ class MochiSoftEntity(Entity):
         if self._is_rod:
             return self.material.resolve(self.rod_radius)["linear_density"] * self.length
         if self._is_shell:
-            return self.material.areal_density * self.area
+            if self._shell_density is None:
+                return self.material.areal_density * self.area
+            a, b, c = self.init_positions[self.elems].transpose(1, 0, 2)
+            return float(self._shell_density @ np.linalg.norm(np.cross(b - a, c - a), axis=1) / 2)
         return self.material.rho * self.volume

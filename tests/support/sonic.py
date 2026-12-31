@@ -69,23 +69,16 @@ def resolve_pattern(patterns: dict[str, float], name: str) -> float:
 
 
 def bind_debug_publisher() -> tuple[G1DebugPublisher, int]:
-    """A loopback ``G1DebugPublisher`` on a free port.
+    """A loopback ``G1DebugPublisher`` on a kernel-assigned free ephemeral port.
 
-    It binds a port it is given, so the port is probed first; probe-close-rebind races
-    other sockets in the process, hence the retries with fresh random ports. Skips the
-    calling test without the ``sonic`` extra (pyzmq + msgpack).
+    Binding port ``0`` lets libzmq acquire an unused loopback port atomically without a
+    probe-close-rebind race (libzmq closes probe sockets asynchronously on its I/O thread).
+    Skips the calling test without the ``sonic`` extra (pyzmq + msgpack).
     """
-    zmq = pytest.importorskip("zmq")
+    pytest.importorskip("zmq")
     pytest.importorskip("msgpack")
-    for _ in range(10):
-        probe = zmq.Context.instance().socket(zmq.PUB)
-        port = probe.bind_to_random_port("tcp://127.0.0.1")
-        probe.close()
-        try:
-            return G1DebugPublisher(port=port, host="127.0.0.1"), port
-        except zmq.ZMQError:
-            continue
-    raise AssertionError("could not bind a free loopback port for g1_debug")
+    publisher = G1DebugPublisher(port=0, host="127.0.0.1")
+    return publisher, publisher.port
 
 
 def unpaced(streamer):

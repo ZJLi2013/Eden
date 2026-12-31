@@ -86,7 +86,7 @@ class EnvWrapperMixin:
         try:
             env.build()
             en.logger.info(env.summary())
-            wrapper = cls(env, **init_kwargs)
+            wrapper = cls(env, **init_kwargs)  # ty: ignore[too-many-positional-arguments]
         except BaseException:
             # No wrapper owns the env yet, so nothing else would destroy its scene.
             try:

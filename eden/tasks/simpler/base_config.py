@@ -16,7 +16,7 @@ from eden.managers.terms.actions.binary_actions import BinaryJointController
 from eden.managers.terms.actions.task_space_actions import DifferentialIKController
 from eden.options.camera import CameraOptions
 from eden.options.entities import SceneOptions
-from eden.options.envs import EnvOptions
+from eden.options.envs import CudaGraphOptions, EnvOptions
 from eden.options.managers.actions import ActionManagerOptions
 from eden.options.materials import RigidMaterialOptions
 from eden.options.objects.simpler import SimplerObjectOptions
@@ -116,6 +116,7 @@ class SimplerBridgeBaseConfig(EdenRLConfig):
         # friction nothing resists it spinning about the line between them, and a lifted spoon swings to
         # hang below the grasp. Real finger pads resist that twist: see the fingers' patch on DEFAULT_ROBOT.
         enable_torsional_friction=True,
+        cuda_graph_options=CudaGraphOptions(require_cuda=False),
     )
 
     scene_options: SceneOptions = en.scenes.Empty(is_support_enabled=True, robot=DEFAULT_ROBOT)

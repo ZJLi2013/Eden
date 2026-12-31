@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from genesis.utils.geom import inv_transform_by_quat, transform_by_quat
+from genesis.utils.misc import qd_to_torch
 
 from eden.utils.misc import as_genesis_index
 
@@ -42,30 +43,35 @@ def _grasp_point_w(
     docstring). A nonzero ``approach_offset`` (m) nudges the point further along the approach axis,
     from ``base_link`` through the grasp center.
     """
-    gripper: Entity = env.entities[gripper_name]
-    key = (id(env), gripper_name, tuple(grasp_links))
-    geom_idx = _PAD_GEOM_IDX.get(key)
-    if geom_idx is None:
-        keep = set(grasp_links)
-        # A device tensor, built once: indexing with a Python list uploads it on every call, which is a
-        # blocking host->device copy.
-        geom_idx = torch.tensor([g.idx for g in gripper.geoms if g.link.name in keep], device=env.device)
-        _PAD_GEOM_IDX[key] = geom_idx
-    # dyn_state.geoms.pos is (n_geoms, n_envs, 3) in world frame.
-    gpos = gripper.solver.dyn_state.geoms.pos.to_torch(device=env.device)
-    pt = gpos[geom_idx].mean(dim=0)  # (n_envs, 3)
-    if approach_offset:
-        base_key = (id(env), gripper_name, base_link)
-        base_idx = _PAD_GEOM_IDX.get(base_key)
-        if base_idx is None:
-            # A `range`, not the one-element link tensor Genesis would read back with `.item()` per call.
-            _, bidx = gripper.find_named_links_idx_local([base_link], preserve_order=True)
-            base_idx = _PAD_GEOM_IDX[base_key] = as_genesis_index(bidx)
-        base = gripper.get_links_pos(ls_idx_local=base_idx).squeeze(1)
-        direction = pt - base
-        direction = direction / (torch.norm(direction, dim=-1, keepdim=True) + 1e-8)
-        pt = pt + approach_offset * direction
-    return pt
+
+    def _compute() -> torch.Tensor:
+        gripper: Entity = env.entities[gripper_name]
+        key = (id(env), gripper_name, tuple(grasp_links))
+        geom_idx = _PAD_GEOM_IDX.get(key)
+        if geom_idx is None:
+            keep = set(grasp_links)
+            # A device tensor, built once: indexing with a Python list uploads it on every call, which is a
+            # blocking host->device copy.
+            geom_idx = torch.tensor([g.idx for g in gripper.geoms if g.link.name in keep], device=env.device)
+            _PAD_GEOM_IDX[key] = geom_idx
+        # dyn_state.geoms.pos is (n_geoms, n_envs, 3) in world frame. Use Genesis' zero-copy view
+        # (sync-free and CUDA-graph capture safe) instead of `.to_torch()`, which forces cuStreamSynchronize.
+        gpos = qd_to_torch(gripper.solver.dyn_state.geoms.pos, copy=None)
+        pt = gpos[geom_idx].mean(dim=0)  # (n_envs, 3)
+        if approach_offset:
+            base_key = (id(env), gripper_name, base_link)
+            base_idx = _PAD_GEOM_IDX.get(base_key)
+            if base_idx is None:
+                # A `range`, not the one-element link tensor Genesis would read back with `.item()` per call.
+                _, bidx = gripper.find_named_links_idx_local([base_link], preserve_order=True)
+                base_idx = _PAD_GEOM_IDX[base_key] = as_genesis_index(bidx)
+            base = gripper.get_links_pos(ls_idx_local=base_idx).squeeze(1)
+            direction = pt - base
+            direction = direction / (torch.norm(direction, dim=-1, keepdim=True) + 1e-8)
+            pt = pt + approach_offset * direction
+        return pt
+
+    return env.compute_once(("_grasp_point_w", gripper_name, tuple(grasp_links), approach_offset, base_link), _compute)
 
 
 def _object_pos_w(env: "EnvBase", object_name: str) -> torch.Tensor:

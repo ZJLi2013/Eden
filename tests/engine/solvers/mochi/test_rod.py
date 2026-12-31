@@ -83,10 +83,12 @@ def _kernel_transport(
 
 
 @qd.kernel
-def _kernel_axial(x: qd.types.ndarray(), L: float, EA: float, out: qd.types.ndarray(), T: qd.types.ndarray()):
+def _kernel_axial(
+    x: qd.types.ndarray(), L: float, EA: float, k_barrier: float, out: qd.types.ndarray(), T: qd.types.ndarray()
+):
     x0 = qd.Vector([x[0, 0], x[0, 1], x[0, 2]])
     x1 = qd.Vector([x[1, 0], x[1, 1], x[1, 2]])
-    e, g, Tm = func_rod_axial(x0, x1, L, EA, 0.0, 0.0, 2.2e-16, True)
+    e, g, Tm = func_rod_axial(x0, x1, L, EA, k_barrier, 0.0, 0.0, 2.2e-16, True)
     out[0] = e
     for k in qd.static(range(3)):
         out[1 + k] = g[k]
@@ -198,26 +200,98 @@ def test_rod_stencil_finite_difference():
     x2 = np.array([[0.0, 0.0, 0.0], [0.13, 0.02, -0.01]])
     L2, EA = 0.1, 100.0
     out, T = np.zeros(4), np.zeros((3, 3))
-    _kernel_axial(np.ascontiguousarray(x2), L2, EA, out, T)
+    _kernel_axial(np.ascontiguousarray(x2), L2, EA, 0.0, out, T)
     g_fd, T_fd = np.zeros(3), np.zeros((3, 3))
     for k in range(3):
         d = np.zeros((2, 3))
         d[1, k] = h
         out_p, out_m = np.zeros(4), np.zeros(4)
-        _kernel_axial(np.ascontiguousarray(x2 + d), L2, EA, out_p, np.zeros((3, 3)))
-        _kernel_axial(np.ascontiguousarray(x2 - d), L2, EA, out_m, np.zeros((3, 3)))
+        _kernel_axial(np.ascontiguousarray(x2 + d), L2, EA, 0.0, out_p, np.zeros((3, 3)))
+        _kernel_axial(np.ascontiguousarray(x2 - d), L2, EA, 0.0, out_m, np.zeros((3, 3)))
         g_fd[k] = (out_p[0] - out_m[0]) / (2.0 * h)
         T_fd[:, k] = (out_p[1:] - out_m[1:]) / (2.0 * h)
     assert_allclose(out[1:], g_fd, atol=1e-8 * np.abs(out[1:]).max(), rtol=0.0)
     assert_allclose(T, T_fd, atol=1e-8 * np.abs(T).max(), rtol=0.0)
 
 
+@pytest.mark.parametrize(
+    "precision, collapse_lambda",
+    [
+        pytest.param("64", 1e-5, marks=pytest.mark.precision("64")),
+        pytest.param("32", 1e-3, marks=pytest.mark.precision("32")),
+    ],
+)
+def test_rod_axial_collapse_barrier_finite_difference(precision, collapse_lambda):
+    """Rod axial collapse barrier k * <lambda^-2 - 1>^3 is inactive in tension, exact vs FD in compression and
+    regularized extreme collapse, and keeps the 3x3 tangent symmetric PSD.
+    """
+    L, EA = 0.1, 100.0
+    k_barrier = 1e-3 * EA
+
+    def eval_axial(x2, kb):
+        out = np.zeros(4, dtype=gs.np_float)
+        T = np.zeros((3, 3), dtype=gs.np_float)
+        _kernel_axial(np.ascontiguousarray(x2, dtype=gs.np_float), L, EA, kb, out, T)
+        return float(out[0]), out[1:].astype(np.float64), T.astype(np.float64)
+
+    # Tension (lambda > 1): barrier is completely inactive.
+    x_tens = np.array([[0.0, 0.0, 0.0], [0.13, 0.02, -0.01]])
+    e0, g0, T0 = eval_axial(x_tens, 0.0)
+    eb, gb, Tb = eval_axial(x_tens, k_barrier)
+    assert_allclose(eb, e0, rtol=1e-12 if precision == "64" else 1e-6, atol=0.0)
+    assert_allclose(gb, g0, rtol=1e-12 if precision == "64" else 1e-6, atol=0.0)
+    assert_allclose(Tb, T0, rtol=1e-12 if precision == "64" else 1e-6, atol=0.0)
+
+    # Moderate compression (lambda = 0.7): barrier increases energy and its residual matches central FD of energy.
+    x_comp = np.array([[0.0, 0.0, 0.0], [0.06, 0.03, -0.02]])
+    e_no, _, _ = eval_axial(x_comp, 0.0)
+    e_c, g_c, T_c = eval_axial(x_comp, k_barrier)
+    assert e_c > e_no
+    h = 1e-6 if precision == "64" else 1e-4
+    g_fd = np.zeros(3)
+    for k in range(3):
+        d = np.zeros((2, 3))
+        d[1, k] = h
+        ep, _, _ = eval_axial(x_comp + d, k_barrier)
+        em, _, _ = eval_axial(x_comp - d, k_barrier)
+        g_fd[k] = (ep - em) / (2.0 * h)
+    tol = 1e-7 if precision == "64" else 5e-3
+    assert_allclose(g_c, g_fd, atol=tol * np.abs(g_c).max(), rtol=0.0)
+    assert_allclose(T_c, T_c.T, atol=1e-12 if precision == "64" else 1e-5, rtol=0.0)
+    assert np.linalg.eigvalsh(T_c).min() > -1e-9 * np.abs(T_c).max()
+
+    # Extreme near-zero collapse (u < u0 in fp32 or very small in fp64): finite energy, gradient and PSD tangent.
+    direction = np.array([0.6, 0.8, 0.0])
+    x_col = np.array([[0.0, 0.0, 0.0], L * collapse_lambda * direction])
+    e_col, g_col, T_col = eval_axial(x_col, k_barrier)
+    assert np.isfinite(e_col) and np.all(np.isfinite(g_col)) and np.all(np.isfinite(T_col))
+    assert e_col > e_c
+    # Barrier pushes endpoints apart (gradient dE/dx1 points opposite to x1 - x0).
+    assert np.dot(g_col, direction) < 0.0
+    assert np.linalg.eigvalsh(0.5 * (T_col + T_col.T)).min() > -1e-7 * np.abs(T_col).max()
+    if precision == "64":
+        # Also verify the regularized linear branch u < u0 = 2^-128 in fp64 (lambda ~ 1e-20).
+        x_reg = np.array([[0.0, 0.0, 0.0], L * 1e-22 * direction])
+        e_r, g_r, T_r = eval_axial(x_reg, k_barrier)
+        assert np.isfinite(e_r) and np.all(np.isfinite(g_r)) and np.all(np.isfinite(T_r))
+        assert np.dot(g_r, direction) < 0.0
+        assert np.linalg.eigvalsh(0.5 * (T_r + T_r.T)).min() > -1e-7 * np.abs(T_r).max()
+
+
 @pytest.mark.precision("64")
-def test_rod_free_fall(show_viewer):
+@pytest.mark.parametrize("linesearch_type", ["residual_norm", "armijo"])
+def test_rod_free_fall(show_viewer, linesearch_type):
     dt, g = 0.01, 9.8
     # The free fall is checked to round-off, which needs the linear solves tight (the default adaptive tolerance
     # leaves the truncation error of the first Newton step in the accepted iterate).
-    scene = _mochi_scene(show_viewer, dt, gravity=(0.0, 0.0, -g), linear_tolerance_strategy="constant", pcg_abs_tol=0.0)
+    scene = _mochi_scene(
+        show_viewer,
+        dt,
+        gravity=(0.0, 0.0, -g),
+        linear_tolerance_strategy="constant",
+        pcg_abs_tol=0.0,
+        linesearch_type=linesearch_type,
+    )
     rod = scene.add_entity(
         Rod(points=_straight_rod_points(20, 1.0), radius=0.01, pos=(0.0, 0.0, 1.0), euler=(0.0, 20.0, 0.0)),
         material=mochi_materials.Rod(E=1e7, nu=0.3, rho=1000.0),

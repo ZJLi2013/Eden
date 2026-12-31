@@ -8,8 +8,7 @@ optional_deps: []
 run: uv run python examples/recipes/mochi/rod_helix.py -v
 ---
 
-Eden port of the Genesis fork's ``examples/mochi/rod_helix.py``, the ``rod_helix`` acceptance scene of the fork's
-``tests/mochi/benchmark`` run as a standalone demo. The centerline is the helix asset of the original mochi engine
+Eden port of the ``rod_helix`` discrete elastic rod demo. The centerline is the helix asset of the original mochi engine
 (``objects/mochi/helix_129.npy`` of the ``Kashu7100/eden_assets`` Hub dataset). The discrete elastic rod carries
 stretching, bending and twisting (one twist angle per segment as an extra unknown); the stiffnesses are given
 explicitly here because the benchmark sets ``E`` and ``G`` independently (1 GPa each), which the material's own

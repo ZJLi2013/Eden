@@ -13,6 +13,8 @@ the install works.
   required to stay installable on both, but a few extras need more than they have. Nyx path tracing has no macOS
   build, `onnx-gpu` has no macOS wheels, Gaussian-splat rendering needs CUDA, and the Wuji Glove SDK is
   Linux-only.
+- **Linux x86_64 with an AMD Instinct GPU (ROCm)** works with an extra install step; see
+  [AMD GPUs (ROCm)](#amd-gpus-rocm).
 
 Eden runs on the CPU too (every command takes `--cpu`), which is enough to build tasks and try things with a few
 environments, but training at scale needs a GPU.
@@ -50,7 +52,7 @@ creates the virtual environment and installs Eden into it in editable mode:
 ```bash
 git clone https://github.com/embodied-ai-nexus/Eden.git
 cd Eden
-uv sync                              # the core, plus the dev tools (ruff, pre-commit, pytest)
+uv sync                              # the core, plus the dev tools (ruff, ty, pre-commit, pytest)
 source .venv/bin/activate            # Windows: .venv\Scripts\activate
 ```
 
@@ -102,7 +104,7 @@ The rest of these docs write commands as `eden <command>`.
 
 ## Optional extras
 
-The core install covers building tasks, training with rsl_rl, inference, export to TorchScript and the asset
+The core install covers building tasks, training with rsl_rl, inference and the asset
 cache. Everything else is an extra. Each row gives the packages it adds, read from
 `[project.optional-dependencies]` in `pyproject.toml`.
 
@@ -116,7 +118,7 @@ cache. Everything else is an extra. Each row gives the packages it adds, read fr
 | `rl-games` | rl-games | Training tasks whose `runner_options` select rl_games |
 | `sb3` | stable-baselines3 | Stable-Baselines3 through the gymnasium vector-env wrapper |
 | `skrl` | skrl | skrl through the gymnasium vector-env wrapper |
-| `flashsac` | rsl-rl-lib >= 5.4.2, rsl-rl-flashsac (git) | The FlashSAC off-policy learner |
+| `flashsac` | rsl-rl-lib >= 6.1, rsl-rl-flashsac (git) | The FlashSAC off-policy learner |
 | `policy-client` | pyzmq, msgpack, msgpack-numpy, websockets, json-numpy, pillow | Clients for server-backed policies (VLAs) |
 | `pose` | eden-gvhmr | Motion from video: `eden pose gvhmr` |
 | `soma-retargeter` | eden-soma-retargeter, py-soma-x | `eden retarget soma`; **uv in a clone only** |
@@ -216,6 +218,38 @@ NVIDIA GPU, torch cannot see the GPU; see [Troubleshooting](troubleshooting.md#t
 
 The first run of a task compiles Genesis' kernels, which takes a while; the compiled kernels are cached under
 `~/.cache/quadrants/` and later runs start much faster.
+
+## AMD GPUs (ROCm)
+
+PyPI's torch wheels are CUDA builds, and Eden's `torchvision` requirement pulls one in even over a ROCm torch you
+installed first. Install the ROCm builds of torch, torchvision and triton before Eden, and pin them so that
+installing Eden cannot replace them:
+
+```bash
+ROCM_WHEELS=https://repo.radeon.com/rocm/manylinux/rocm-rel-7.2.4
+pip install \
+  "$ROCM_WHEELS/torch-2.11.0%2Brocm7.2.4.lw.git5fbd98f3-cp312-cp312-linux_x86_64.whl" \
+  "$ROCM_WHEELS/torchvision-0.26.0%2Brocm7.2.4.git3d50b215-cp312-cp312-linux_x86_64.whl" \
+  "$ROCM_WHEELS/triton-3.7.0%2Brocm7.2.4.gitb4e20bbe-cp312-cp312-linux_x86_64.whl"
+pip freeze | grep -E '^(torch|torchvision|triton) @' > rocm-constraints.txt
+PIP_CONSTRAINT=rocm-constraints.txt pip install eden-world
+```
+
+Pick a compatible set of torch, torchvision and triton wheels for your ROCm and Python versions from the
+[ROCm wheel index](https://repo.radeon.com/rocm/manylinux/). Eden requires `torch>=2.9.2`. The wheels above
+are for ROCm 7.2.4 and Python 3.12.
+Keep `PIP_CONSTRAINT` set when you add extras later. Check that torch is still the ROCm build:
+
+```bash
+python -c "import torch; print(torch.__version__, torch.version.hip, torch.cuda.is_available())"
+```
+
+It should print a `+rocm` version, a HIP version and `True`. ROCm torch exposes the GPU through the `torch.cuda`
+API, and `gs.gpu` then selects Genesis' AMD backend.
+
+This has been run on an AMD Instinct MI325X with ROCm 7.2.4: the [install check](#check-the-install) below and the
+Mochi recipes pass. A clone installed with `uv sync` gets the CUDA torch from `uv.lock`, so use pip as above. The
+extras built around CUDA (Gaussian-splat rendering, `batch-splat`, `onnx-gpu`) have not been tried on AMD GPUs yet.
 
 ## Check the install
 

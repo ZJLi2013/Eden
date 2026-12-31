@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, TypeAlias
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -37,10 +37,6 @@ class TerminationTermFuncWrapper(ConfigurableTermFuncWrapper[TerminationTermOpti
     """Base class for termination terms defined as a function."""
 
 
-TerminationTermLike: TypeAlias = TerminationTerm | TerminationTermFuncWrapper
-"""Union of a class-based termination term and its function-wrapper form."""
-
-
 TERMINATION_TERM_REGISTRY = TermRegistry(
     "TERMINATION_TERM",
     TerminationTerm,
@@ -59,6 +55,8 @@ SOLVER_ERROR_KEY = "solver_error"
 
 
 class TerminationManager(FlatManagerBase[TerminationManagerOptions]):
+    """Evaluates termination and time-out terms each step and aggregates ``terminated`` / ``truncated`` masks."""
+
     _registry = TERMINATION_TERM_REGISTRY
 
     def __init__(self, env: EnvBase, options: TerminationManagerOptions):

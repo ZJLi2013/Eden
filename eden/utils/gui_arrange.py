@@ -307,7 +307,8 @@ class ArrangeGUI:
 
         if self._check_overlap and self._frame % _OVERLAP_CHECK_PERIOD == 0:
             for state in self._states:
-                state.n_contacts = len(state.entity.detect_collision(env_idx=0))
+                pairs = state.entity.detect_collision(envs_idx=[0])[0]
+                state.n_contacts = int(((pairs[:, 0] >= 0) & (pairs[:, 1] >= 0)).sum().item())
 
         if self._export_requested:
             self._export_requested = False

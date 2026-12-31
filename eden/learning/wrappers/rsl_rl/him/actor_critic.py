@@ -34,11 +34,7 @@ def _unsupported(field: str, value, supported, why: str) -> ValueError:
 
 
 def check_model_cfg(actor_cfg: dict, critic_cfg: dict) -> float:
-    """Refuse the rsl-rl-lib 4 to 6 model settings HIM would otherwise ignore; return the initial action std.
-
-    Reads both formats Eden hands the runner: 5's ``distribution_cfg`` and 4's flattened
-    ``init_noise_std`` / ``noise_std_type`` / ``state_dependent_std`` (``translate_runner_dict``).
-    """
+    """Refuse the model settings HIM would otherwise ignore; return the initial action std."""
     for name, cfg in (("actor", actor_cfg), ("critic", critic_cfg)):
         if cfg.get("class_name", _HIM_MODEL) != _HIM_MODEL:
             raise _unsupported(f"{name}.class_name", cfg["class_name"], _HIM_MODEL, "HIM's networks are MLPs")
@@ -46,33 +42,26 @@ def check_model_cfg(actor_cfg: dict, critic_cfg: dict) -> float:
         raise _unsupported(
             "critic.activation", critic_cfg["activation"], actor_cfg["activation"], "HIM shares the actor's activation"
         )
-    if "distribution_cfg" in actor_cfg:  # rsl-rl-lib 5
-        dist = actor_cfg["distribution_cfg"]
-        if dist is None:
-            raise _unsupported("actor.distribution_cfg", None, "GaussianDistribution", "HIM samples its actions")
-        if dist.get("class_name", "GaussianDistribution") != "GaussianDistribution":
-            raise _unsupported(
-                "actor.distribution_cfg.class_name",
-                dist["class_name"],
-                "GaussianDistribution",
-                "a state-independent std",
-            )
-        std_type, init_std = dist.get("std_type", _HIM_STD_TYPE), dist["init_std"]
-        std_range = tuple(float(v) for v in dist.get("std_range", _UNCLAMPED_STD_RANGE))
-        if std_range != _UNCLAMPED_STD_RANGE:
-            raise _unsupported(
-                "actor.distribution_cfg.std_range", std_range, _UNCLAMPED_STD_RANGE, "HIM does not clamp its std"
-            )
-        std_field = "actor.distribution_cfg.std_type"
-    else:  # rsl-rl-lib 4, flattened by translate_runner_dict
-        if not actor_cfg.get("stochastic", True):
-            raise _unsupported("actor.stochastic", False, True, "HIM samples its actions")
-        if actor_cfg.get("state_dependent_std", False):
-            raise _unsupported("actor.state_dependent_std", True, False, "a state-independent std")
-        std_type, init_std = actor_cfg.get("noise_std_type", _HIM_STD_TYPE), actor_cfg["init_noise_std"]
-        std_field = "actor.noise_std_type"
+    dist = actor_cfg.get("distribution_cfg")
+    if dist is None:
+        raise _unsupported("actor.distribution_cfg", None, "GaussianDistribution", "HIM samples its actions")
+    if dist.get("class_name", "GaussianDistribution") != "GaussianDistribution":
+        raise _unsupported(
+            "actor.distribution_cfg.class_name",
+            dist["class_name"],
+            "GaussianDistribution",
+            "a state-independent std",
+        )
+    std_type, init_std = dist.get("std_type", _HIM_STD_TYPE), dist["init_std"]
+    std_range = tuple(float(v) for v in dist.get("std_range", _UNCLAMPED_STD_RANGE))
+    if std_range != _UNCLAMPED_STD_RANGE:
+        raise _unsupported(
+            "actor.distribution_cfg.std_range", std_range, _UNCLAMPED_STD_RANGE, "HIM does not clamp its std"
+        )
     if std_type != _HIM_STD_TYPE:
-        raise _unsupported(std_field, std_type, _HIM_STD_TYPE, "HIM learns the std itself, not its log")
+        raise _unsupported(
+            "actor.distribution_cfg.std_type", std_type, _HIM_STD_TYPE, "HIM learns the std itself, not its log"
+        )
     return float(init_std)
 
 
@@ -198,38 +187,11 @@ class HIMActorCritic(nn.Module):
             target_skip_dim=target_skip_dim,
         )
 
-    @classmethod
-    def from_rsl_rl_v3(cls, obs, obs_groups: dict, num_actions: int, **policy_cfg) -> HIMActorCritic:
-        """rsl-rl-lib 3's construction call, ``policy_class(obs, obs_groups, num_actions, **policy_cfg)``.
-
-        Reached through the ``policy.class_name`` that ``HIMPPOAlgorithmOptions.adapt_runner_dict`` writes.
-        """
-        if policy_cfg.get("actor_obs_normalization") or policy_cfg.get("critic_obs_normalization"):
-            raise ValueError(_NO_OBS_NORMALIZATION)
-        std_type = policy_cfg.get("noise_std_type", _HIM_STD_TYPE)
-        if std_type != _HIM_STD_TYPE:
-            raise _unsupported(
-                "policy.noise_std_type", std_type, _HIM_STD_TYPE, "HIM learns the std itself, not its log"
-            )
-        return cls.from_groups(
-            obs,
-            single_group(obs_groups, "policy"),
-            single_group(obs_groups, "critic"),
-            num_actions,
-            actor_hidden_dims=policy_cfg["actor_hidden_dims"],
-            critic_hidden_dims=policy_cfg["critic_hidden_dims"],
-            activation=policy_cfg["activation"],
-            init_noise_std=policy_cfg["init_noise_std"],
-            target_skip_dim=policy_cfg["target_skip_dim"],
-        )
-
     def reset(self, dones=None) -> None:
         pass
 
     def forward(self, obs) -> torch.Tensor:
-        """The deterministic action for an observation TensorDict: what rsl-rl-lib 4 to 6's ``get_inference_policy``
-        serves.
-        """
+        """The deterministic action for an observation TensorDict: what ``get_inference_policy`` serves."""
         return self.act_inference(obs)
 
     @property
@@ -266,10 +228,7 @@ class HIMActorCritic(nn.Module):
         return self.distribution.log_prob(actions).sum(dim=-1)
 
     def act_inference(self, obs_history, **kwargs) -> torch.Tensor:
-        """The deterministic action, from the history tensor or the whole observation TensorDict.
-
-        rsl-rl-lib 3's ``get_inference_policy`` hands out this method itself, called on the TensorDict.
-        """
+        """The deterministic action, from the history tensor or the whole observation TensorDict."""
         if not isinstance(obs_history, torch.Tensor):
             obs_history = obs_history[self.obs_group]
         return self.actor(self._actor_input(obs_history))

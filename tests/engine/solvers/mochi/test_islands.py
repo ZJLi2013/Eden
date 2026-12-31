@@ -259,3 +259,221 @@ def test_sleeping_box_velocity_is_zero_under_strict_math(n_envs, step_kernel, sh
         assert_allclose(box.get_pos(), box_pos, tol=0.0)
         assert_allclose(box.get_quat(), box_quat, tol=0.0)
         assert_allclose(box.get_dofs_velocity(), 0.0, tol=0.0)
+
+
+@pytest.mark.precision("64")
+def test_sleeping_slow_creep_stays_awake_while_stiction_sleeps(show_viewer):
+    """The steady-state net-displacement window keeps a slowly creeping box awake even when its speed is below
+    `sleep_max_speed`, whereas the same box held without creep by elasto-plastic friction falls asleep.
+    """
+    import math
+
+    angle = math.radians(15.0)
+    g = 9.81
+    gravity = (g * math.sin(angle), 0.0, -g * math.cos(angle))
+
+    def run(prefer_ep: bool):
+        scene = create_mochi_scene(
+            sim_options=gs.options.SimOptions(dt=0.01, gravity=gravity),
+            mochi_options=MochiOptions(
+                n_newton_iterations=8,
+                use_sleeping=True,
+                sleep_min_steps=10,
+                sleep_min_time=0.1,
+                # Deliberately raise speed threshold above creep speed (~3e-4 m/s) so only the net-displacement
+                # window (1e-6 m over 0.1 s -> 1e-5 m/s) catches the slow creep!
+                sleep_max_speed=5e-3,
+                sleep_max_displacement=1e-6,
+            ),
+            show_viewer=show_viewer,
+        )
+        mat_kwargs = {
+            "friction": 0.6,
+            "prefer_elasto_plastic_friction": prefer_ep,
+            "presliding_displacement": 1e-4,
+        }
+        scene.add_entity(gs.morphs.Plane(), material=mochi_materials.Rigid(**mat_kwargs))
+        box = scene.add_entity(
+            gs.morphs.Box(size=(0.1, 0.1, 0.1), pos=(0.0, 0.0, 0.05)),
+            material=mochi_materials.Rigid(**mat_kwargs),
+        )
+        scene.build()
+        node = scene.mochi_solver.entities.index(box)
+        for _ in range(80):
+            scene.step()
+        is_asleep = bool(scene.mochi_solver.island_state.nodes_is_asleep.to_numpy()[node, 0])
+        x_end = float(tensor_to_array(box.get_pos())[0])
+        return is_asleep, x_end
+
+    creep_asleep, creep_x = run(prefer_ep=False)
+    ep_asleep, ep_x = run(prefer_ep=True)
+    assert not creep_asleep, "Slowly creeping box should restart its rest window and stay awake."
+    assert creep_x > 1e-3, f"Expected visible downhill creep, got {creep_x}."
+    assert ep_asleep, "Box held by elasto-plastic stiction should fall asleep."
+    assert abs(ep_x) < 5e-4 and creep_x > 5.0 * abs(ep_x), (
+        f"Expected near-zero downhill displacement under stiction ({ep_x}) vs creep ({creep_x})."
+    )
+
+
+@pytest.mark.precision("32")
+def test_sleeping_tolerates_fp32_rounding_noise_far_from_origin(show_viewer):
+    """In single precision far from the origin, resting geometry jitters by a few ULPs; the rounding-noise
+    allowance lets the island still fall asleep cleanly.
+    """
+    scene = create_mochi_scene(
+        sim_options=gs.options.SimOptions(dt=0.01, gravity=(0.0, 0.0, -9.8)),
+        mochi_options=MochiOptions(
+            n_newton_iterations=8,
+            use_sleeping=True,
+            sleep_min_steps=10,
+            sleep_min_time=0.1,
+        ),
+        show_viewer=show_viewer,
+    )
+    scene.add_entity(gs.morphs.Plane(), material=mochi_materials.Rigid(penalty_coefficient=1e6))
+    box = scene.add_entity(
+        gs.morphs.Box(size=(0.1, 0.1, 0.1), pos=(10.0, -5.0, 0.05)),
+        material=mochi_materials.Rigid(penalty_coefficient=1e6),
+    )
+    scene.build()
+    node = scene.mochi_solver.entities.index(box)
+    for _ in range(80):
+        scene.step()
+    assert bool(scene.mochi_solver.island_state.nodes_is_asleep.to_numpy()[node, 0])
+    assert_allclose(box.get_dofs_velocity(), 0.0, tol=0.0)
+
+
+@pytest.mark.precision("64")
+def test_sleeping_articulated_with_shapeless_mass_link_and_rod(tmp_path, show_viewer):
+    """Articulated robots with shapeless links that carry mass and discrete elastic rods both sleep cleanly once
+    settled, clear BDF2 history, and wake when disturbed.
+    """
+    from eden.engine.solvers.mochi import Rod
+
+    urdf_path = tmp_path / "shapeless_pendulum.urdf"
+    urdf_path.write_text(
+        """<?xml version="1.0"?>
+<robot name="shapeless_pendulum">
+  <link name="base">
+    <inertial><mass value="1.0"/><inertia ixx="0.01" iyy="0.01" izz="0.01" ixy="0" ixz="0" iyz="0"/></inertial>
+  </link>
+  <link name="arm">
+    <inertial>
+      <origin xyz="0 0 -0.25" rpy="0 0 0"/>
+      <mass value="1.0"/>
+      <inertia ixx="0.02" iyy="0.02" izz="0.005" ixy="0" ixz="0" iyz="0"/>
+    </inertial>
+  </link>
+  <joint name="hinge" type="revolute">
+    <parent link="base"/>
+    <child link="arm"/>
+    <origin xyz="0 0 1.0" rpy="0 0 0"/>
+    <axis xyz="0 1 0"/>
+    <dynamics damping="1.0"/>
+    <limit lower="-3.14" upper="3.14" effort="100" velocity="10"/>
+  </joint>
+</robot>
+"""
+    )
+    scene = create_mochi_scene(
+        sim_options=gs.options.SimOptions(dt=0.01, gravity=(0.0, 0.0, -9.8)),
+        mochi_options=MochiOptions(
+            n_newton_iterations=8,
+            integrator="bdf2",
+            use_sleeping=True,
+            sleep_min_steps=8,
+            sleep_min_time=0.08,
+        ),
+        show_viewer=show_viewer,
+    )
+    scene.add_entity(gs.morphs.Plane(), material=mochi_materials.Rigid())
+    arm = scene.add_entity(
+        gs.morphs.URDF(file=str(urdf_path), fixed=True),
+        material=mochi_materials.Rigid(),
+    )
+    points = np.stack([np.linspace(0.0, 0.3, 6), np.full(6, 1.0), np.full(6, 0.02)], axis=-1)
+    rod = scene.add_entity(
+        Rod(points=points, radius=0.01),
+        material=mochi_materials.Rod(E=1e7, mass_damping=20.0),
+    )
+    scene.build()
+    arm.set_dofs_kp([20.0])
+    arm.set_dofs_kv([3.0])
+    arm.set_dofs_position([0.3])
+    arm.control_dofs_position([0.0])
+    arm_node = scene.mochi_solver.entities.index(arm)
+    rod_node = len(scene.mochi_solver.entities) + rod.idx_in_solver
+
+    # While swinging, the shapeless-mass link stays awake.
+    for _ in range(10):
+        scene.step()
+    assert not bool(scene.mochi_solver.island_state.nodes_is_asleep.to_numpy()[arm_node, 0])
+
+    # After damping out, both the shapeless-link articulation (under PD hold) and the rod fall asleep and park cleanly.
+    for _ in range(200):
+        scene.step()
+    assert bool(scene.mochi_solver.island_state.nodes_is_asleep.to_numpy()[arm_node, 0])
+    assert bool(scene.mochi_solver.island_state.nodes_is_asleep.to_numpy()[rod_node, 0])
+    assert_allclose(arm.get_dofs_velocity(), 0.0, tol=0.0)
+    assert_allclose(rod.get_vertices_velocity(), 0.0, tol=0.0)
+
+    arm_q_frozen = tensor_to_array(arm.get_dofs_position()).copy()
+    rod_pos_frozen = tensor_to_array(rod.get_vertices_position()).copy()
+    rod_axis_frozen = scene.mochi_solver.soft_state.rod_elems_axis.to_numpy().copy()
+    for _ in range(5):
+        scene.step()
+        assert_allclose(arm.get_dofs_position(), arm_q_frozen, tol=0.0)
+        assert_allclose(rod.get_vertices_position(), rod_pos_frozen, tol=0.0)
+        np.testing.assert_array_equal(scene.mochi_solver.soft_state.rod_elems_axis.to_numpy(), rod_axis_frozen)
+
+    # Applying torque wakes the shapeless-mass articulation cleanly (without stale BDF2 spikes).
+    arm.control_dofs_force([2.0])
+    for _ in range(10):
+        scene.step()
+    assert not bool(scene.mochi_solver.island_state.nodes_is_asleep.to_numpy()[arm_node, 0])
+    assert abs(float(tensor_to_array(arm.get_dofs_position())[0]) - float(arm_q_frozen[0])) > 1e-3
+
+
+@pytest.mark.precision("64")
+def test_sleeping_subsampled_spinner_stays_awake(show_viewer):
+    """The sole contact sample lies on the spin axis while the cube corners move."""
+    scene = create_mochi_scene(
+        sim_options=gs.options.SimOptions(dt=0.01, gravity=(0.0, 0.0, 0.0)),
+        mochi_options=MochiOptions(
+            boundary_element_type="P1Q1", use_sleeping=True, sleep_min_steps=3, sleep_min_time=0.0
+        ),
+        show_viewer=show_viewer,
+    )
+    box = scene.add_entity(
+        gs.morphs.Box(size=(0.1, 0.1, 0.1)),
+        material=mochi_materials.Rigid(boundary_subsampling_density=0.001),
+    )
+    scene.build()
+    assert scene.mochi_solver.n_samples == 1
+    axis = scene.mochi_solver.mochi_info.samples.pos.to_numpy()[0]
+    box.set_dofs_velocity([0.0, 0.0, 0.0, *(axis / np.linalg.norm(axis))])
+    for _ in range(6):
+        scene.step()
+    assert not scene.mochi_solver.island_state.nodes_is_asleep.to_numpy()[0, 0]
+    assert np.linalg.norm(tensor_to_array(box.get_dofs_velocity())[3:]) > 0.9
+
+
+@pytest.mark.precision("32")
+@pytest.mark.parametrize("speed_limit", [2e-5, 0.01])
+def test_sleeping_cross_axis_creep_stays_awake(show_viewer, speed_limit):
+    """A distant X coordinate must not hide Z motion in either the speed or displacement check."""
+    scene = create_mochi_scene(
+        sim_options=gs.options.SimOptions(dt=0.01, gravity=(0.0, 0.0, 0.0)),
+        mochi_options=MochiOptions(use_sleeping=True, sleep_max_speed=speed_limit),
+        show_viewer=show_viewer,
+    )
+    box = scene.add_entity(
+        gs.morphs.Box(size=(0.1, 0.1, 0.1), pos=(1000.0, 0.0, 0.0)),
+        material=mochi_materials.Rigid(penalty_coefficient=1e6),
+    )
+    scene.build()
+    box.set_dofs_velocity([0.0, 0.0, 0.001, 0.0, 0.0, 0.0])
+    for _ in range(40):
+        scene.step()
+    assert not scene.mochi_solver.island_state.nodes_is_asleep.to_numpy()[0, 0]
+    assert float(tensor_to_array(box.get_pos())[2]) > 0.00035

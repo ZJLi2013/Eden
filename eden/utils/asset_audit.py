@@ -164,6 +164,10 @@ class AuditReport:
     checks: tuple[AuditCheck, ...]
     #: The physics settings the audit scene ran at: ``sim_dt``, ``sim_substeps``, ``integrator``.
     physics: dict[str, Any] = field(default_factory=dict)
+    #: ``"single_entity"`` for an isolated entity audit, or ``"assembled"`` for a composite rig with welds.
+    mode: Literal["single_entity", "assembled"] = "single_entity"
+    #: Post-build assembly inventory (parts, DOFs, limits, gains, welds, covers, hashes, exclusions) in assembled mode.
+    assembly: dict[str, Any] | None = None
 
     @property
     def failed(self) -> bool:
@@ -179,12 +183,16 @@ class AuditReport:
 
     def as_dict(self) -> dict[str, Any]:
         """A JSON-serializable form of the report."""
-        return {
+        out: dict[str, Any] = {
             "target": self.target,
+            "mode": self.mode,
             "failed": self.failed,
             "physics": dict(self.physics),
             "checks": [asdict(check) for check in self.checks],
         }
+        if self.assembly is not None:
+            out["assembly"] = self.assembly
+        return out
 
     def to_json(self, path: str) -> None:
         """Write :meth:`as_dict` to ``path`` as indented JSON."""
@@ -197,7 +205,8 @@ class AuditReport:
         """One line per check, status first, under a header naming the target and the physics."""
         width = max(len(check.name) for check in self.checks)
         physics = ", ".join(f"{key}={value}" for key, value in self.physics.items())
-        lines = [f"Audit of {self.target}" + (f" ({physics})" if physics else "")]
+        mode_tag = f" [{self.mode}]" if self.mode != "single_entity" else ""
+        lines = [f"Audit of {self.target}{mode_tag}" + (f" ({physics})" if physics else "")]
         lines += [f"  {check.status.upper():<4}  {check.name:<{width}}  {check.message}" for check in self.checks]
         counts = Counter(check.status for check in self.checks)
         lines.append(
@@ -262,8 +271,9 @@ def check_auditable(options, target: str) -> None:
     if isinstance(options, CompositeEntityOptions):
         parts = ", ".join(repr(type(o).__name__) for o in options.entity_options().values())
         raise TypeError(
-            f"eden audit: {target!r} is a composite rig, which builds several entities welded together. Audit "
-            f"its arm and its gripper separately: {parts}."
+            f"eden audit: {target!r} is a composite rig, which builds several entities welded together. "
+            f"Pass --assembled to audit the welded assembly, or audit its arm and its gripper / parts separately: "
+            f"{parts}."
         )
     if not isinstance(options, (EntityOptions, PrimitiveOptions)):
         raise TypeError(
@@ -572,10 +582,10 @@ def _link_pair(env: EnvBase, entity: RigidEntity, geom_a: int, geom_b: int) -> t
 def _collision_pairs(env: EnvBase):
     """The scene's collision candidate geom pairs, after Genesis' adjacency and neutral-overlap filters.
 
-    Genesis keeps them only in the private ``Collider._valid_collision_pairs``; it logs, but does not store, the
+    Genesis keeps them only in the private ``Collider._valid_geom_pairs``; it logs, but does not store, the
     pairs it dropped. ``tests/utils/test_asset_audit.py`` pins the attribute.
     """
-    return env.rigid_solver.collider._valid_collision_pairs
+    return env.rigid_solver.collider._valid_geom_pairs
 
 
 def _check_self_contact(env: EnvBase, entity: RigidEntity, build_probe: Callable[[], EnvBase]) -> AuditCheck:
@@ -590,9 +600,9 @@ def _check_self_contact(env: EnvBase, entity: RigidEntity, build_probe: Callable
     if entity.num_links < 2:
         return AuditCheck("self_contact", "skip", "single link")
     env.reset()
-    live = sorted(
-        {pair for a, b in entity.detect_collision().tolist() if (pair := _link_pair(env, entity, a, b)) is not None}
-    )
+    pairs = entity.detect_collision(envs_idx=[0])[0]
+    valid = (pairs[:, 0] >= 0) & (pairs[:, 1] >= 0)
+    live = sorted({pair for a, b in pairs[valid].tolist() if (pair := _link_pair(env, entity, a, b)) is not None})
     probe = build_probe()
     try:
         if len(probe.rigid_solver.geoms) != len(env.rigid_solver.geoms):
@@ -859,4 +869,455 @@ def grade_hold(run: HoldRun, thresholds: AuditThresholds) -> AuditCheck:
         "pass",
         f"{len(names)} DOFs held for {thresholds.seconds} s, worst {worst} within {drift[worst]:.2g} {unit[worst][0]}",
         details,
+    )
+
+
+# --- assembled composite audit --------------------------------------------------------------------
+
+
+def _file_sha256(path: str | None) -> str | None:
+    """Return the hex SHA-256 digest of ``path`` if it is a readable file, else ``None``."""
+    import hashlib
+
+    if not path or not os.path.isfile(path):
+        return None
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _resolve_options_source_file(options) -> str | None:
+    """Best-effort local path of ``options.file`` for hashing and XML inspection."""
+    file_attr = getattr(options, "file", None)
+    if not file_attr:
+        return None
+    if os.path.isfile(file_attr):
+        return os.path.abspath(file_attr)
+    fetch = getattr(options, "fetch_asset", None)
+    if callable(fetch):
+        try:
+            return fetch(file_attr)
+        except OSError:
+            return None
+    return None
+
+
+def _mjcf_excluded_pairs(path: str | None) -> list[list[str]]:
+    """Return ``[body1, body2]`` contact excludes declared in an MJCF file (empty for non-MJCF)."""
+    import xml.etree.ElementTree as ET
+
+    if not path or not path.lower().endswith(".xml") or not os.path.isfile(path):
+        return []
+    try:
+        root = ET.parse(path).getroot()
+    except (ET.ParseError, OSError):
+        return []
+    pairs: list[list[str]] = []
+    for exclude in root.findall(".//contact/exclude"):
+        b1, b2 = exclude.get("body1"), exclude.get("body2")
+        if b1 and b2:
+            pairs.append([b1, b2])
+    return pairs
+
+
+def _infer_side(text: str) -> Literal["left", "right"] | None:
+    """Infer left/right chirality from an entity, link, or asset name when unambiguous."""
+    lower = text.lower()
+    tokens = [t for t in lower.replace("-", "_").replace(".", "_").split("_") if t]
+    has_left = "left" in tokens or lower.startswith("l_") or "_l_" in lower or lower.endswith("_l")
+    has_right = "right" in tokens or lower.startswith("r_") or "_r_" in lower or lower.endswith("_r")
+    if has_left and not has_right:
+        return "left"
+    if has_right and not has_left:
+        return "right"
+    return None
+
+
+def _inspect_built_part(
+    name: str,
+    entity: RigidEntity,
+    options,
+    thresholds: AuditThresholds,
+) -> dict[str, Any]:
+    """Collect post-build joints, limits, gains, cover meshes, inertial fallbacks, hashes, and exclusions."""
+    dofs, dof_names, _ = _rotors(entity)
+    limits_dict: dict[str, list[float]] = {}
+    kp_dict: dict[str, float] = {}
+    kd_dict: dict[str, float] = {}
+    armature_dict: dict[str, float] = {}
+
+    if dofs:
+        low_t, high_t = entity.get_dofs_limit(dofs)
+        lows = low_t.tolist() if low_t.ndim == 1 else low_t[0].tolist()
+        highs = high_t.tolist() if high_t.ndim == 1 else high_t[0].tolist()
+        kps = entity.get_dofs_kp(dofs)[0].tolist()
+        kds = entity.get_dofs_kd(dofs)[0].tolist()
+        arms = entity.get_dofs_armature(dofs)[0].tolist()
+        for jname, lo, hi, kp, kd, arm in zip(dof_names, lows, highs, kps, kds, arms):
+            limits_dict[jname] = [float(lo), float(hi)]
+            kp_dict[jname] = float(kp)
+            kd_dict[jname] = float(kd)
+            armature_dict[jname] = float(arm)
+
+    masses = entity.get_links_inertial_mass()[0].tolist()
+    link_names = [link.name for link in entity.links]
+    cover_links: list[dict[str, Any]] = []
+    inertial_fallbacks: list[str] = []
+    for link, mass in zip(entity.links, masses):
+        n_col = len(link.geoms)
+        n_vis = len(getattr(link, "vgeoms", ()))
+        if "cover" in link.name.lower():
+            cover_links.append({"link": link.name, "collision_geoms": n_col, "visual_geoms": n_vis})
+        if not link.is_fixed and n_col > 0 and mass < thresholds.min_link_mass:
+            inertial_fallbacks.append(f"{link.name} (mass={mass:.3e} kg)")
+
+    armature_check = _check_armature(entity, options)
+    filled_armature = list(armature_check.details.get("filled", [])) if armature_check.details else []
+
+    source_path = _resolve_options_source_file(options)
+    return {
+        "name": name,
+        "options_class": type(options).__name__,
+        "source_file": getattr(options, "file", None),
+        "source_sha256": _file_sha256(source_path),
+        "dof_count": len(dof_names),
+        "dof_names": dof_names,
+        "limits": limits_dict,
+        "kp": kp_dict,
+        "kd": kd_dict,
+        "armature": armature_dict,
+        "link_count": len(link_names),
+        "link_names": link_names,
+        "cover_meshes": cover_links,
+        "inertial_fallbacks": {
+            "low_mass_links": inertial_fallbacks,
+            "default_armature_filled_dofs": filled_armature,
+        },
+        "excluded_contact_pairs": _mjcf_excluded_pairs(source_path),
+    }
+
+
+def _check_assembly_welds(
+    env: EnvBase,
+    attachments: dict[str, tuple],
+    parts_options: dict[str, Any],
+) -> tuple[AuditCheck, list[dict[str, Any]]]:
+    """Validate every composite weld: link resolution, chirality/mount matching, and attachment frame."""
+    import torch
+
+    weld_records: list[dict[str, Any]] = []
+    errors: list[str] = []
+
+    for child_name, spec in attachments.items():
+        parent_name = spec[0]
+        parent_link_name = spec[1]
+        attach_offset = list(spec[2]) if len(spec) > 2 else None
+        attach_quat = list(spec[3]) if len(spec) > 3 else None
+
+        parent_ent = env.entities.get(parent_name)
+        child_ent = env.entities.get(child_name)
+        rec: dict[str, Any] = {
+            "child_entity": child_name,
+            "parent_entity": parent_name,
+            "parent_link": parent_link_name,
+            "attach_offset": attach_offset,
+            "attach_quat": attach_quat,
+            "status": "ok",
+        }
+        if parent_ent is None or child_ent is None:
+            rec["status"] = "missing_entity"
+            errors.append(f"weld {child_name} -> {parent_name}:{parent_link_name} references missing entity")
+            weld_records.append(rec)
+            continue
+
+        parent_links = {link.name: link for link in parent_ent.links}
+        if parent_link_name not in parent_links:
+            rec["status"] = "missing_parent_link"
+            errors.append(f"weld {child_name}: parent {parent_name!r} has no link {parent_link_name!r}")
+            weld_records.append(rec)
+            continue
+
+        # Check left/right mount swap between child entity / options / root link and parent mount link.
+        parent_side = _infer_side(parent_link_name)
+        child_opts = parts_options.get(child_name)
+        child_root_name = child_ent.links[0].name if child_ent.links else ""
+        child_sides = {
+            s
+            for s in (
+                _infer_side(child_name),
+                _infer_side(type(child_opts).__name__) if child_opts is not None else None,
+                _infer_side(child_root_name),
+            )
+            if s is not None
+        }
+        if parent_side is not None and child_sides and (len(child_sides) > 1 or parent_side not in child_sides):
+            rec["status"] = "swapped_mount"
+            rec["parent_side"] = parent_side
+            rec["child_sides"] = sorted(child_sides)
+            errors.append(
+                f"swapped mount: {child_name!r} (sides={sorted(child_sides)}, root={child_root_name!r}) "
+                f"is welded to {parent_name}:{parent_link_name!r} (side={parent_side!r})"
+            )
+
+        parent_link = parent_links[parent_link_name]
+        p_pos = parent_ent.get_links_pos([parent_link.idx_local])[0, 0]
+        c_pos = child_ent.get_pos(relative=True)[0]
+        rec["child_root_link"] = child_root_name
+        rec["mount_distance_m"] = float(torch.linalg.norm(c_pos - p_pos).item())
+        weld_records.append(rec)
+
+    if errors:
+        return (
+            AuditCheck(
+                "assembly_welds",
+                "fail",
+                f"{len(errors)} weld mismatch(es): {'; '.join(errors)}",
+                {"welds": weld_records},
+            ),
+            weld_records,
+        )
+    return (
+        AuditCheck(
+            "assembly_welds",
+            "pass",
+            f"{len(weld_records)} weld(s) verified across assembled parts",
+            {"welds": weld_records},
+        ),
+        weld_records,
+    )
+
+
+def _check_assembly_covers(
+    env: EnvBase,
+    expected_covers: dict[str, list[str]] | None = None,
+) -> AuditCheck:
+    """Verify cover links/meshes exist with geometry on the built assembly."""
+    missing: list[str] = []
+    empty_covers: list[str] = []
+    present: dict[str, list[str]] = {}
+
+    for part_name, entity in env.entities.items():
+        if part_name == "plane":
+            continue
+        link_map = {link.name: link for link in entity.links}
+        found_covers = [link.name for link in entity.links if "cover" in link.name.lower()]
+        present[part_name] = found_covers
+        for link_name in found_covers:
+            link = link_map[link_name]
+            if len(link.geoms) == 0 and len(getattr(link, "vgeoms", ())) == 0:
+                empty_covers.append(f"{part_name}:{link_name}")
+
+        if expected_covers and part_name in expected_covers:
+            for req_cover in expected_covers[part_name]:
+                if req_cover not in link_map:
+                    missing.append(f"{part_name}:{req_cover}")
+                else:
+                    link = link_map[req_cover]
+                    tag = f"{part_name}:{req_cover}"
+                    if len(link.geoms) == 0 and len(getattr(link, "vgeoms", ())) == 0 and tag not in empty_covers:
+                        empty_covers.append(tag)
+
+    if expected_covers:
+        for part_name, req_covers in expected_covers.items():
+            if part_name not in env.entities:
+                for req_cover in req_covers:
+                    missing.append(f"{part_name}:{req_cover}")
+
+    problems = [*(f"missing {m}" for m in missing), *(f"no geometry on {e}" for e in empty_covers)]
+    details = {"present_cover_links": present, "missing": missing, "empty": empty_covers}
+    if problems:
+        return AuditCheck(
+            "assembly_covers",
+            "fail",
+            f"cover mesh mismatch: {', '.join(problems)}",
+            details,
+        )
+    total = sum(len(v) for v in present.values())
+    return AuditCheck(
+        "assembly_covers",
+        "pass",
+        f"{total} cover link(s) verified with geometry" if total else "no missing or empty cover links",
+        details,
+    )
+
+
+def _build_composite_audit_env(
+    composite,
+    env_options: EnvOptions | None = None,
+    *,
+    enable_neutral_collision: bool = False,
+) -> EnvBase:
+    """Build one env with a ground plane and the expanded composite rig (including all its welds)."""
+    from eden.envs.base import EnvBase
+    from eden.options import EnvOptions, SceneOptions
+    from eden.options.entities import PlaneOptions
+
+    update: dict[str, Any] = {"num_envs": 1, "cuda_graph_options": None, "requires_grad": False}
+    if enable_neutral_collision:
+        update["enable_neutral_collision"] = True
+    base = env_options or EnvOptions()
+    resolved_env_opts = type(base).model_validate({**base.model_dump(), **update})
+
+    for _, part_opts in composite.entity_parts():
+        max_substep_dt = getattr(part_opts, "max_substep_dt", None)
+        if max_substep_dt is not None:
+            needed = math.ceil(resolved_env_opts.sim_dt / max_substep_dt - _CEIL_SLACK)
+            resolved_env_opts.sim_substeps = max(resolved_env_opts.sim_substeps, needed)
+
+    primary_name = composite.entity_parts()[0][0]
+    env = EnvBase(
+        env_options=resolved_env_opts,
+        scene_options=SceneOptions(plane=PlaneOptions(), **{primary_name: composite.model_copy(deep=True)}),
+        show_viewer=False,
+    )
+    env.build()
+    env.reset()
+    return env
+
+
+def _check_assembly_hold(
+    env: EnvBase,
+    parts_options: dict[str, Any],
+    thresholds: AuditThresholds,
+) -> AuditCheck:
+    """Command every assembled part's driven DOFs to hold default pose and grade drift/speed across all parts."""
+    import torch
+
+    env.reset()
+    tracked: list[tuple[str, RigidEntity, list[int], list[str], list[bool], torch.Tensor]] = []
+    for part_name in parts_options:
+        entity = env.entities[part_name]
+        dofs, names, linear = _rotors(entity)
+        if not dofs:
+            continue
+        kp = entity.get_dofs_kp(dofs)[0].tolist()
+        driven = [i for i, gain in enumerate(kp) if gain > 0.0]
+        if not driven:
+            continue
+        d_dofs = [dofs[i] for i in driven]
+        d_names = [f"{part_name}:{names[i]}" for i in driven]
+        d_linear = [linear[i] for i in driven]
+        target = entity.get_dofs_pos(d_dofs).clone()
+        entity.control_dofs_pos(target, d_dofs)
+        tracked.append((part_name, entity, d_dofs, d_names, d_linear, target))
+
+    if not tracked:
+        return AuditCheck("assembly_hold", "skip", "no driven hinge or slide joints across assembled parts")
+
+    max_drifts = [torch.zeros(len(d_dofs), device=target.device) for _, _, d_dofs, _, _, target in tracked]
+    max_speeds = [torch.zeros(len(d_dofs), device=target.device) for _, _, d_dofs, _, _, target in tracked]
+    finite = True
+    for _ in range(_steps(env, thresholds.seconds)):
+        env.scene.step()
+        for idx, (_, entity, d_dofs, _, _, target) in enumerate(tracked):
+            pos, vel = entity.get_dofs_pos(d_dofs)[0], entity.get_dofs_vel(d_dofs)[0]
+            if not bool(torch.isfinite(pos).all() & torch.isfinite(vel).all()):
+                finite = False
+            max_drifts[idx] = torch.maximum(max_drifts[idx], (pos - target[0]).abs())
+            max_speeds[idx] = torch.maximum(max_speeds[idx], vel.abs())
+    env.reset()
+
+    drift: dict[str, float] = {}
+    speed: dict[str, float] = {}
+    linear_set: set[str] = set()
+    for (_, _, _, d_names, d_linear, _), md, ms in zip(tracked, max_drifts, max_speeds):
+        for name, is_lin, d_val, s_val in zip(d_names, d_linear, md.tolist(), ms.tolist()):
+            drift[name] = d_val
+            speed[name] = s_val
+            if is_lin:
+                linear_set.add(name)
+
+    graded = grade_hold(HoldRun(finite=finite, drift=drift, speed=speed, linear=frozenset(linear_set)), thresholds)
+    return AuditCheck("assembly_hold", graded.status, graded.message, graded.details)
+
+
+def audit_composite(
+    composite,
+    *,
+    env_options: EnvOptions | None = None,
+    target: str | None = None,
+    thresholds: AuditThresholds | None = None,
+    expected_covers: dict[str, list[str]] | None = None,
+    skip_dynamic: bool = False,
+) -> AuditReport:
+    """Build a :class:`CompositeEntityOptions` rig with all parts & welds and audit the assembled system.
+
+    Reports post-build joint names, limits, PD gains, cover meshes, attachment frames, inertial
+    fallbacks, source SHA-256 hashes, and excluded contact pairs under ``report.assembly``, and
+    marks ``report.mode == "assembled"``.
+    """
+    from eden.options.entities import CompositeEntityOptions
+
+    if not isinstance(composite, CompositeEntityOptions):
+        raise TypeError(
+            f"audit_composite expects a CompositeEntityOptions, got {type(composite).__name__}. "
+            "Use audit_entity() for a single rigid entity."
+        )
+    thresholds = thresholds or AuditThresholds()
+    target = target or type(composite).__name__
+    parts_options = composite.entity_options()
+    attachments = composite.attachments()
+
+    env = _build_composite_audit_env(composite, env_options)
+    try:
+        checks: list[AuditCheck] = []
+        parts_inventory: dict[str, Any] = {}
+
+        for part_name, part_opts in parts_options.items():
+            entity = env.entities[part_name]
+            parts_inventory[part_name] = _inspect_built_part(part_name, entity, part_opts, thresholds)
+            for check in (
+                _check_collision(entity),
+                _check_mass(entity, thresholds),
+                _check_mass_ratio(entity, thresholds),
+                _check_armature(entity, part_opts),
+                _check_joint_limits(entity),
+            ):
+                checks.append(
+                    AuditCheck(
+                        name=f"{part_name}:{check.name}",
+                        status=check.status,
+                        message=check.message,
+                        details=check.details,
+                    )
+                )
+
+        weld_check, weld_records = _check_assembly_welds(env, attachments, parts_options)
+        checks.append(weld_check)
+        checks.append(_check_assembly_covers(env, expected_covers=expected_covers))
+
+        if not skip_dynamic:
+            primary_name = composite.entity_parts()[0][0]
+            primary_entity = env.entities[primary_name]
+            if primary_entity.has_immobile_base:
+                checks.append(_check_assembly_hold(env, parts_options, thresholds))
+            else:
+                settle = _check_settle(env, primary_entity, thresholds)
+                checks.append(AuditCheck("assembly_settle", settle.status, settle.message, settle.details))
+                checks.append(_check_assembly_hold(env, parts_options, thresholds))
+        else:
+            checks.append(AuditCheck("assembly_dynamic", "skip", "dynamic simulation skipped by request"))
+
+        physics = {
+            "sim_dt": env.env_options.sim_dt,
+            "sim_substeps": env.env_options.sim_substeps,
+            "integrator": env.env_options.integrator,
+        }
+        assembly = {
+            "rig_class": type(composite).__name__,
+            "total_dofs": sum(p["dof_count"] for p in parts_inventory.values()),
+            "parts": parts_inventory,
+            "welds": weld_records,
+        }
+    finally:
+        env.destroy()
+
+    return AuditReport(
+        target=target,
+        checks=tuple(checks),
+        physics=physics,
+        mode="assembled",
+        assembly=assembly,
     )

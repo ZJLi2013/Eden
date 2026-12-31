@@ -319,7 +319,7 @@ class _ImageStateSetup(SetupBase):
     Subclasses implement :meth:`_pack_state` for their proprio encoding.
     """
 
-    action_dim: int = 7
+    action_dim: ClassVar[int] = 7
     _PROMPT_SENT_BY = "the Bridge / Fractal (SimplerEnv) clients, with the episode's instruction,"
     #: ``[xyz(3), quat_wxyz(4), gripper(1)]``, which :meth:`_pack_state` re-encodes per server.
     _PROPRIO_WIDTH = 8
@@ -808,7 +808,7 @@ class DroidSetup(SetupBase):
     ``proprio`` group reports them (the server's row ``i`` is joint ``i`` of the state it was sent).
     """
 
-    action_dim: int = 8
+    action_dim: ClassVar[int] = 8
     # openpi examples/droid/main.py executes open_loop_horizon=8 actions per query. The chunk length
     # depends on the checkpoint (pi05 15, pi0-FAST 10, velocity 10); 8 is only the executed floor, so
     # pass the checkpoint's pred_action_horizon to check for truncated chunks or to ensemble.
@@ -1087,7 +1087,7 @@ class AlohaSetup(SetupBase):
     targets unchanged (``ReferenceSource.ZERO``, unit scale, zero offset); construction refuses another.
     """
 
-    action_dim: int = 14
+    action_dim: ClassVar[int] = 14
     # openpi examples/aloha_sim/main.py: ActionChunkBroker(action_horizon=10).
     pred_action_horizon = 10
     exec_horizon = 10

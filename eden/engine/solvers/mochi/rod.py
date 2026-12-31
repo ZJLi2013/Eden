@@ -98,23 +98,39 @@ def func_rod_axial_strain(x0, x1, L):
 
 
 @qd.func
-def func_rod_axial(x0, x1, L, EA, f, strain_ss, eps, assem_dres):
-    """Stretching of a segment of reference length L: energy, force on the two nodes as the residual pair
-    (res on node 0 = -g, on node 1 = +g) and the symmetric 3x3 tangent T (node blocks +T, -T; -T, +T). f is the
-    stiffness damping factor beta / h and strain_ss the stage-start strain.
+def func_rod_axial(x0, x1, L, EA, k_barrier, f, strain_ss, eps, assem_dres):
+    """Stretching of a segment of reference length L, plus optional axial collapse barrier k * max(lambda^-2 - 1, 0)^3:
+    energy, force on the two nodes as the residual pair (res on node 0 = -g, on node 1 = +g) and the symmetric 3x3
+    tangent T (node blocks +T, -T; -T, +T). f is the stiffness damping factor beta / h and strain_ss the stage-start
+    strain. The collapse barrier is evaluated at plain stretch and excluded from stiffness damping.
     """
     strain, q = func_rod_axial_strain(x0, x1, L)
     EA_eff = (1.0 + f) * EA
     ss_weight = f / (1.0 + f)
     strain_eff = strain - ss_weight * strain_ss
-    stress = EA_eff * strain_eff
-    energy = 0.5 * stress * strain_eff * L
+    eff_stress = EA_eff * strain_eff
+    energy = 0.5 * eff_stress * strain_eff * L
+    stress = eff_stress
+    modulus = EA_eff
+    if k_barrier > 0.0:
+        u = q.norm_sqr()
+        if u < 1.0:
+            u0 = gs.qd_float(2.0**-128) if qd.static(gs.qd_float == qd.f64) else gs.qd_float(2.0**-16)
+            u_bar = qd.max(u, u0)
+            inv_u_bar = 1.0 / u_bar
+            p_bar = qd.max(1.0 - u_bar, 0.0)
+            inv_u2 = inv_u_bar * inv_u_bar
+            tmp = p_bar * inv_u2
+            k_p2_inv_u4 = k_barrier * tmp * tmp
+            energy += k_p2_inv_u4 * (p_bar * u_bar + 3.0 * (u_bar - u)) * L
+            stress += -6.0 * k_p2_inv_u4
+            modulus += 24.0 * k_barrier * p_bar * inv_u2 * inv_u2 * inv_u_bar
     g = stress * q
     T = qd.Matrix.zero(gs.qd_float, 3, 3)
     if assem_dres:
-        geometric = stress / L
+        geometric = eff_stress / L
         geometric = max(geometric, eps)
-        T = (EA_eff / L) * q.outer_product(q) + geometric * qd.Matrix.identity(gs.qd_float, 3)
+        T = (modulus / L) * q.outer_product(q) + geometric * qd.Matrix.identity(gs.qd_float, 3)
     return energy, g, T
 
 

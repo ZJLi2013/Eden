@@ -17,13 +17,28 @@ clipping buffer whose last five entries alias shape ``a``'s polygon, the sampled
 indexed at run time, the aliasing kept. Newton's shape-type branches reduce to the box ones: a box has its own center
 at the origin, a verified hull, a planar contact feature and the closed-form depth certificate.
 
-Poses are Newton's: positions and quaternions ``(x, y, z, w)``. A box is given by its half extents.
+Poses are 7-vectors ``(px, py, pz, qw, qx, qy, qz)`` using Eden's canonical ``(w, x, y, z)`` quaternion order. A box is
+given by its half extents.
 """
 
 import quadrants as qd
+from genesis.engine.solvers.rigid.collider.utils import func_det3
+from genesis.utils.misc import qd_isfinite
+
+from eden.engine.solvers.nedo.rigid.geom import (
+    func_cross,
+    func_dot,
+    func_length,
+    func_length_sq,
+    func_normalize,
+    func_quat_inverse,
+    func_quat_mul,
+    func_quat_rotate,
+    func_quat_rotate_inv,
+)
 
 # ----------------------------------------------------------------------------------------------------------------
-# Warp's vector and transform operations, in Warp's order (transforms are 7 floats: x, y, z, qx, qy, qz, qw)
+# Vector math (transforms are 7 floats: x, y, z, qw, qx, qy, qz, handled by eden.engine.solvers.nedo.rigid.geom)
 #
 # Every float literal is wrapped in qd.f32: a bare literal takes Genesis' precision, and at precision 64 it would
 # promote the arithmetic around it to float64.
@@ -41,129 +56,8 @@ def func_v2(x, y):
 
 
 @qd.func
-def func_quat_rotate(q, x):
-    """``x`` rotated by the unit quaternion ``q`` (x, y, z, w): Warp's ``quat_rotate``."""
-    c = qd.f32(2.0) * q[3] * q[3] - qd.f32(1.0)
-    d = qd.f32(2.0) * (q[0] * x[0] + q[1] * x[1] + q[2] * x[2])
-    return qd.Vector(
-        [
-            x[0] * c + q[0] * d + (q[1] * x[2] - q[2] * x[1]) * q[3] * qd.f32(2.0),
-            x[1] * c + q[1] * d + (q[2] * x[0] - q[0] * x[2]) * q[3] * qd.f32(2.0),
-            x[2] * c + q[2] * d + (q[0] * x[1] - q[1] * x[0]) * q[3] * qd.f32(2.0),
-        ],
-        dt=qd.f32,
-    )
-
-
-@qd.func
-def func_quat_rotate_inv(q, x):
-    """``x`` rotated by the inverse of ``q``: Warp's ``quat_rotate_inv``, bit for bit ``quat_rotate(quat_inverse(q),
-    x)``.
-    """
-    c = qd.f32(2.0) * q[3] * q[3] - qd.f32(1.0)
-    d = qd.f32(2.0) * (q[0] * x[0] + q[1] * x[1] + q[2] * x[2])
-    return qd.Vector(
-        [
-            x[0] * c + q[0] * d - (q[1] * x[2] - q[2] * x[1]) * q[3] * qd.f32(2.0),
-            x[1] * c + q[1] * d - (q[2] * x[0] - q[0] * x[2]) * q[3] * qd.f32(2.0),
-            x[2] * c + q[2] * d - (q[0] * x[1] - q[1] * x[0]) * q[3] * qd.f32(2.0),
-        ],
-        dt=qd.f32,
-    )
-
-
-@qd.func
-def func_quat_mul(a, b):
-    """Warp's quaternion product ``a b``, (x, y, z, w)."""
-    return qd.Vector(
-        [
-            a[3] * b[0] + b[3] * a[0] + a[1] * b[2] - b[1] * a[2],
-            a[3] * b[1] + b[3] * a[1] + a[2] * b[0] - b[2] * a[0],
-            a[3] * b[2] + b[3] * a[2] + a[0] * b[1] - b[0] * a[1],
-            a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
-        ],
-        dt=qd.f32,
-    )
-
-
-@qd.func
-def func_quat_inverse(q):
-    """Warp's ``quat_inverse`` of a unit quaternion: the conjugate."""
-    return qd.Vector([-q[0], -q[1], -q[2], q[3]], dt=qd.f32)
-
-
-@qd.func
-def func_tf_pos(X):
-    return qd.Vector([X[0], X[1], X[2]], dt=qd.f32)
-
-
-@qd.func
-def func_tf_quat(X):
-    return qd.Vector([X[3], X[4], X[5], X[6]], dt=qd.f32)
-
-
-@qd.func
-def func_tf_multiply(A, B):
-    """Warp's ``transform_multiply(A, B)``: ``(rot(qA, pB) + pA, qA qB)``, as a 7-vector."""
-    p = func_quat_rotate(func_tf_quat(A), func_tf_pos(B)) + func_tf_pos(A)
-    q = func_quat_mul(func_tf_quat(A), func_tf_quat(B))
-    return qd.Vector([p[0], p[1], p[2], q[0], q[1], q[2], q[3]], dt=qd.f32)
-
-
-@qd.func
-def func_tf_point(X, x):
-    """Warp's ``transform_point(X, x)``: ``pX + rot(qX, x)``."""
-    return func_tf_pos(X) + func_quat_rotate(func_tf_quat(X), x)
-
-
-@qd.func
-def func_tf_point_inv(X, x):
-    """Warp's ``transform_point(transform_inverse(X), x)``: ``-rot(qX^-1, pX) + rot(qX^-1, x)``."""
-    q = func_tf_quat(X)
-    return -func_quat_rotate_inv(q, func_tf_pos(X)) + func_quat_rotate_inv(q, x)
-
-
-@qd.func
-def func_identity_tf():
-    return qd.Vector([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0], dt=qd.f32)
-
-
-@qd.func
-def func_length(v):
-    """Warp's ``length`` of a 3-vector."""
-    return qd.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
-
-
-@qd.func
-def func_length_sq(v):
-    """Warp's ``length_sq`` of a 3-vector: ``dot(v, v)``."""
-    return v[0] * v[0] + v[1] * v[1] + v[2] * v[2]
-
-
-@qd.func
-def func_dot(a, b):
-    """Warp's ``dot`` of 3-vectors: the products summed left to right."""
-    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-
-
-@qd.func
 def func_dot2(a, b):
     return a[0] * b[0] + a[1] * b[1]
-
-
-@qd.func
-def func_cross(a, b):
-    return qd.Vector([a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]], dt=qd.f32)
-
-
-@qd.func
-def func_normalize(v):
-    """Warp's ``normalize``: ``v / |v|``, or 0 for a zero vector."""
-    length = func_length(v)
-    out = qd.Vector([0.0, 0.0, 0.0], dt=qd.f32)
-    if length > qd.f32(0.0):
-        out = v / length
-    return out
 
 
 @qd.func
@@ -190,12 +84,6 @@ def func_rot_columns(q):
     c1 = func_quat_rotate(q, qd.Vector([0.0, 1.0, 0.0], dt=qd.f32))
     c2 = func_quat_rotate(q, qd.Vector([0.0, 0.0, 1.0], dt=qd.f32))
     return c0, c1, c2
-
-
-@qd.func
-def func_is_finite(x):
-    """Warp's ``isfinite``: false for an infinity or a NaN."""
-    return qd.abs(x) <= qd.f32(3.4028234663852886e38)
 
 
 @qd.func
@@ -395,7 +283,7 @@ def func_gjk_closest_triangle(simplex_w, i0, i1, i2):
 
 @qd.func
 def func_gjk_determinant(a, b, c, d):
-    return func_dot(b - a, func_cross(c - a, d - a))
+    return func_det3(b - a, c - a, d - a)
 
 
 @qd.func
@@ -521,6 +409,8 @@ def func_gjk(half_a, half_b, q_b, p_b, extend, collide_epsilon, max_dist):
                 point_a, point_b = func_gjk_closest_points(
                     simplex_b, simplex_w, simplex_barycentric, simplex_usage_mask
                 )
+                near_dir = -v if dist_sq > qd.f32(0.0) else last_search_dir
+                out_normal = func_normalize(near_dir)
                 returned = True
             duplicate_epsilon = eps
         if returned:
@@ -592,6 +482,7 @@ def func_gjk(half_a, half_b, q_b, p_b, extend, collide_epsilon, max_dist):
 
         if not success:
             point_a, point_b = func_gjk_closest_points(simplex_b, simplex_w, simplex_barycentric, simplex_usage_mask)
+            out_normal = func_normalize(last_search_dir)
             returned = True
             break
         v = closest
@@ -605,10 +496,14 @@ def func_gjk(half_a, half_b, q_b, p_b, extend, collide_epsilon, max_dist):
             _support_b, support_w = func_minkowski_support(half_a, half_b, near_normal, q_b, p_b, extend, False)
             if func_dot(near_normal, support_w) >= qd.f32(0.0):
                 overlap = True
+        out_normal = func_normalize(-v)
         if not overlap:
-            out_normal = func_normalize(-v)
             out_separated = True
             out_distance = func_dot(point_b - point_a, out_normal)
+    if not out_separated and func_length_sq(out_normal) <= qd.f32(0.0):
+        out_normal = func_normalize(p_b)
+        if func_length_sq(out_normal) <= qd.f32(0.0):
+            out_normal = func_v3(0.0, 0.0, 1.0)
     return out_separated, point_a, point_b, out_normal, out_distance
 
 
@@ -908,7 +803,7 @@ def func_mpr_raycast(half_a, half_b, q_b, p_b, extend, normal):
                 qd.f32(1e-7) * tolerance,
                 qd.f32(0.0),
             )
-            if not separated or not func_is_finite(gap) or gap < qd.f32(0.0):
+            if not separated or not qd_isfinite(gap) or gap < qd.f32(0.0):
                 break
             pb = pb - translation * direction
             physical_delta = pa - pb
@@ -937,7 +832,7 @@ def func_mpr_raycast(half_a, half_b, q_b, p_b, extend, normal):
                 pa = center + qd.f32(0.5) * ray_depth * direction
                 pb = center - qd.f32(0.5) * ray_depth * direction
             if (
-                func_is_finite(depth)
+                qd_isfinite(depth)
                 and depth >= qd.f32(0.0)
                 and physical_length <= qd.abs(penetration - extend) + accuracy
                 and qd.abs(func_length_sq(separating_normal) - qd.f32(1.0)) <= qd.f32(1e-4)

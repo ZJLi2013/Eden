@@ -220,14 +220,17 @@ class NyxSplatEnvBase(EnvBase[EdenNyxSplatConfig]):
                 if isinstance(sensor_opts, NyxCameraOptions):
                     merged_lf = list(getattr(sensor_opts, "light_fields", ())) + self._nyx_light_fields
                     merged_em = list(getattr(sensor_opts, "env_maps", ())) + self._nyx_env_maps
+                    updates: dict = {}
                     if merged_lf:
-                        sensor_opts.light_fields = tuple(merged_lf)
+                        updates["light_fields"] = tuple(merged_lf)
                     if merged_em:
-                        sensor_opts.env_maps = tuple(merged_em)
+                        updates["env_maps"] = tuple(merged_em)
+                    if updates:
+                        sensor_opts = sensor_opts.model_copy(update=updates)
                     if sensor_opts.camera_profile is None:
-                        camera_options = camera_options.model_copy(
-                            update={"sensor_options": self._with_camera_profile(sensor_opts, camera_options)},
-                        )
+                        sensor_opts = self._with_camera_profile(sensor_opts, camera_options)
+                    if sensor_opts is not camera_options.sensor_options:
+                        camera_options = camera_options.model_copy(update={"sensor_options": sensor_opts})
             else:
                 opts = self._nyx_splat_options
                 # The profile owns the optics, so it carries the field of view the camera resolves.
@@ -282,11 +285,15 @@ class NyxSplatEnvBase(EnvBase[EdenNyxSplatConfig]):
         import math
         import os
         import tempfile
+        import threading
 
         b = max(0.0, min(1.0, float(brightness)))
+        # Per user (same reason as write_nyx_camera_profile): shared /tmp folders are not cross-user writable.
+        owner = f"_{os.getuid()}" if hasattr(os, "getuid") else ""
+        folder = os.path.join(tempfile.gettempdir(), f"eden_nyx_envmaps{owner}")
         # v2 = 16x8 LongLat (2:1 aspect): a 1x1 map is geometrically invalid
         # for LongLat sampling, and Nyx silently renders a dark default.
-        cache_path = os.path.join(tempfile.gettempdir(), f"nyx_constant_envmap_v2_16x8_{b:.4f}.hdr")
+        cache_path = os.path.join(folder, f"nyx_constant_envmap_v2_16x8_{b:.4f}.hdr")
         if os.path.exists(cache_path):
             return cache_path
 
@@ -303,8 +310,11 @@ class NyxSplatEnvBase(EnvBase[EdenNyxSplatConfig]):
         # Width < 8 is uncompressed RGBE; width >= 8 may use RLE but plain
         # uncompressed scanlines are also accepted by spec-compliant readers.
         body = pixel * (width * height)
-        with open(cache_path, "wb") as f:
+        os.makedirs(folder, exist_ok=True)
+        partial = f"{cache_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+        with open(partial, "wb") as f:
             f.write(header + body)
+        os.replace(partial, cache_path)  # atomic: a concurrent reader never sees half a file
         return cache_path
 
     @classmethod

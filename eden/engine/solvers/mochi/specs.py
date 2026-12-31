@@ -7,7 +7,7 @@ below to the MochiSolver of the scene, so a spec of either reaches it through ``
 """
 
 from collections.abc import Iterable
-from typing import Any, ClassVar, NoReturn, Self
+from typing import TYPE_CHECKING, Any, ClassVar, NoReturn, Self
 
 import genesis as gs
 from genesis.options.morphs import Morph
@@ -16,6 +16,9 @@ from genesis.options.surfaces import Surface
 from pydantic import Field, model_validator
 
 from eden.engine.solvers.mochi import materials as mochi_materials
+
+if TYPE_CHECKING:
+    from eden.engine.solvers.mochi.mochi_soft_entity import MochiSoftEntity  # noqa: F401
 
 
 def _refuse_morph_sequence(cls: type, data: Any) -> Any:
@@ -84,7 +87,8 @@ class MochiSoftSpec(gs.entities.Spec["MochiSoftEntity"]):
     ----------
     material : Elastic | Shell | Rod
         The material of the body (``eden.engine.solvers.mochi.materials``). A ``Rod`` takes a ``Rod`` morph
-        (``eden.engine.solvers.mochi.morphs``), the other two a ``Box``, ``Sphere``, ``Cylinder`` or ``Mesh``.
+        (``eden.engine.solvers.mochi.morphs``), the other two a ``Box``, ``Sphere``, ``Cylinder``, ``Capsule``,
+        ``Ellipsoid`` or ``Mesh``.
     """
 
     material: mochi_materials.Elastic | mochi_materials.Shell | mochi_materials.Rod

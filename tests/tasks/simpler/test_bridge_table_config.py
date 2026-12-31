@@ -1,6 +1,6 @@
 """The SIMPLER table tasks start from SIMPLER's own fixed layouts, never with the two objects overlapping.
 
-One ``simpler_put_spoon_on_table_cloth`` build (eight envs, MPR collision) serves the scene tests; the layout table
+One ``simpler_put_spoon_on_table_cloth`` build (eight envs) serves the scene tests; the layout table
 itself is checked as plain data.
 """
 
@@ -81,7 +81,6 @@ def test_every_table_task_places_both_objects_from_layouts(task):
 def spoon_env():
     config = TASK_REGISTRY.build("simpler_put_spoon_on_table_cloth")
     config.env_options.num_envs = 8
-    config.env_options.use_gjk_collision = False
     return build_env(config, reset=True)
 
 

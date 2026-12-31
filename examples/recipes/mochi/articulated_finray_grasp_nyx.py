@@ -172,8 +172,8 @@ AMBIENT = 0.25  # constant environment map: the soft fill, and the background th
 # back — a deformable renders as a dynamic mesh, which has no source file to take a material from at
 # all, so its surface has to state one either way. The Schunk body's own map is one near-uniform light
 # grey, so rather than restate that flatly it is given the anodised aluminium it is made of — a
-# metal surface the exporter knows by name, at a roughness that reads as brushed rather than mirror.
-GRIPPER_METAL = {"metal_type": "aluminium", "roughness": 0.22, "metallic": 0.45}
+# partial-metallic PBR surface at a roughness that reads as brushed rather than mirror.
+GRIPPER_METAL = {"color": (0.76, 0.78, 0.80), "roughness": 0.22, "metallic": 0.45}
 
 
 def orbit_pose(alpha: float, grasp: Grasp) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
@@ -318,7 +318,7 @@ def main():
                 dofs_name=GRIPPER_DOFS,
                 batch_fixed_verts=True,  # a fixed-base child welded onto a moving parent link
                 material=MochiRigidMaterialOptions(friction=1.5, viscous_friction=1.0),
-                surface=gs.surfaces.Metal(**GRIPPER_METAL),
+                surface=gs.surfaces.BSDF(**GRIPPER_METAL),
             ),
             **fingers,
             # The YCB mesh ships its own .obj/.mtl/.png, which Nyx loads for itself — no surface here.

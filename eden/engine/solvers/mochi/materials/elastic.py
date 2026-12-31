@@ -1,13 +1,13 @@
-from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Annotated, ClassVar, Literal
 
 from genesis.constants import STRUCTURE
 from genesis.typing import NonNegativeFloat, PositiveFloat, ValidFloat
-from pydantic import Field
+from pydantic import Field, StrictBool
 
 from eden.engine.solvers.mochi.materials.base import Base
 
 if TYPE_CHECKING:
-    pass
+    from eden.engine.solvers.mochi.mochi_soft_entity import MochiSoftEntity  # noqa: F401
 
 ElasticModel = Literal["stable_neohookean", "stvk", "linear"]
 SoftColliderType = Literal["auto", "sdf", "none"]
@@ -43,7 +43,7 @@ class Elastic(Base["MochiSoftEntity"]):
     collider_type : str, optional
         Whether other bodies' sample points collide against this body: "sdf" (and "auto") builds a signed distance
         field of the rest shape that is queried through the deformed tetrahedra (contact only registers for points
-        inside the body, the activation threshold is zero), "none" makes the body collide only through its own samples.
+        inside the body, with the threshold capped at zero). "none" uses only the body’s own samples.
         Default is "auto".
     """
 
@@ -57,12 +57,17 @@ class Elastic(Base["MochiSoftEntity"]):
     mass_damping: NonNegativeFloat = 0.0
     stiffness_damping: NonNegativeFloat = 0.0
     collider_type: SoftColliderType = "auto"
+    reorder_for_locality: StrictBool = False
+    """Reorder mesh nodes (Reverse Cuthill-McKee) and elements (lexicographic) at entity creation for better memory
+    locality in FEM assembly and PCG, preserving element orientation and visual-mesh mapping. Default is False."""
 
-    # Lame parameters, derived from E and nu.
-    mu: float = Field(default=0.0, init=False, repr=False)
-    lam: float = Field(default=0.0, init=False, repr=False)
+    # Derived rather than stored: genesis-world materials are frozen, as Genesis' FEM material derives its own
+    @property
+    def mu(self) -> float:
+        """The second Lame parameter, derived from the Young's modulus and the Poisson ratio."""
+        return self.E / (2.0 * (1.0 + self.nu))
 
-    def model_post_init(self, context: Any) -> None:
-        super().model_post_init(context)
-        self.mu = self.E / (2.0 * (1.0 + self.nu))
-        self.lam = self.E * self.nu / ((1.0 + self.nu) * (1.0 - 2.0 * self.nu))
+    @property
+    def lam(self) -> float:
+        """The first Lame parameter, derived from the Young's modulus and the Poisson ratio."""
+        return self.E * self.nu / ((1.0 + self.nu) * (1.0 - 2.0 * self.nu))

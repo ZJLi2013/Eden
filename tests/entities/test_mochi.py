@@ -60,8 +60,21 @@ def test_mochi_rigid_and_soft_entities_build_and_step():
     assert blob.get_vertex_positions().shape == (2, blob.n_vertices, 3)
     assert blob.get_vertex_velocities().shape == (2, blob.n_vertices, 3)
     assert blob.get_quat().shape == (2, 4) and float(blob.get_mass()) > 0.0
+    assert blob.get_pos(relative=False).shape == (2, 3)
+    assert blob.get_quat(relative=False).shape == (2, 4)
+    with pytest.raises(ValueError, match="relative=True"):
+        blob.get_pos(relative=True)
+    with pytest.raises(ValueError, match="relative=True"):
+        blob.get_quat(relative=True)
     assert rope.is_rod and rope.n_vertices == 8
     assert box.get_pos().shape == (2, 3)
+
+    # Mochi contact friction is shared across envs: scalar floats and 1-element tensors work; per-env tensors fail loud.
+    box.set_friction(0.4)
+    box.set_friction(torch.tensor(0.5))
+    box.set_friction(torch.tensor([0.6]))
+    with pytest.raises(ValueError, match="shared across all environments"):
+        box.set_friction(torch.tensor([0.4, 0.6]))
 
     # A pinned vertex set is a Dirichlet condition: those rows must not move while the body falls.
     top = np.flatnonzero(blob.init_positions[:, 2] > blob.init_positions[:, 2].max() - 1e-3)
@@ -103,6 +116,13 @@ def test_mochi_articulated_entity_reads_dof_info():
     assert franka.get_dofs_kp()[0, 0] > 0.0
     for getter in (franka.get_dofs_stiffness, franka.get_dofs_damping, franka.get_dofs_armature):
         assert getter().shape == (2, 9)
+    # Exercise MochiSolver._set_dofs_info -> Solver._sanitize_io_variables(is_batched=...) (Genesis 1.6+).
+    target_armature = torch.full((9,), 0.05)
+    franka.set_dofs_armature(target_armature)
+    torch.testing.assert_close(franka.get_dofs_armature()[0], target_armature, atol=1e-6, rtol=0)
+    target_kp = torch.full((9,), 123.0)
+    franka.set_dofs_kp(target_kp)
+    torch.testing.assert_close(franka.get_dofs_kp()[0], target_kp, atol=1e-5, rtol=0)
     assert franka.default_dofs_force_limits.shape == (1, 9)
     env.scene.step()
     assert franka.get_dofs_pos().shape == (2, 9)
@@ -433,3 +453,52 @@ def test_contact_skin_and_set_rest_positions_refuse_each_other(tmp_path):
 
     env.register_pre_build_hook(both_orders)
     env.build()
+
+
+@pytest.mark.requires_genesis
+@pytest.mark.slow
+def test_mochi_soft_set_com_offset_when_num_envs_equals_n_vertices():
+    """``set_com_offset`` translates rest vertices per env even when ``num_envs == n_vertices``."""
+    n = 4
+    env = EnvBase(
+        env_options=EnvOptions(
+            num_envs=n,
+            sim_dt=1.0 / 60.0,
+            mochi_options=MochiOptions(n_newton_iterations=2),
+        ),
+        scene_options=SceneOptions(
+            plane=PlaneOptions(material=MochiRigidMaterialOptions(**SOFT_CONTACT)),
+            rope=RodOptions(
+                points=np.stack([np.linspace(-0.2, 0.2, n), np.zeros(n), np.full(n, 0.3)], axis=-1),
+                radius=0.01,
+                material=MochiRodMaterialOptions(**SOFT_CONTACT),
+            ),
+        ),
+    )
+    try:
+        env.build()
+        rope = env.entities["rope"]
+        assert rope.n_vertices == env.num_envs == n
+        init = torch.as_tensor(rope.init_positions, device=rope.device, dtype=rope.get_vertex_positions().dtype)
+
+        offsets = torch.tensor(
+            [[0.1, 0.0, 0.0], [0.0, 0.2, 0.0], [0.0, 0.0, 0.3], [-0.1, 0.1, 0.2]],
+            device=rope.device,
+            dtype=init.dtype,
+        )
+        rope.set_com_offset(offsets)
+        torch.testing.assert_close(rope.get_vertex_positions(), init.unsqueeze(0) + offsets.unsqueeze(1))
+
+        # A (n_vertices, 3) array targeting fewer envs than n_vertices is rejected as per-vertex data.
+        with pytest.raises(ValueError, match="set_vertex_positions"):
+            rope.set_com_offset(offsets, envs_idx=[0, 1])
+
+        # Subset per-env offsets translate only the selected envs.
+        subset_offsets = torch.tensor([[0.5, 0.0, 0.0], [0.0, 0.5, 0.0]], device=rope.device, dtype=init.dtype)
+        rope.set_com_offset(subset_offsets, envs_idx=[1, 3])
+        expected = init.unsqueeze(0) + offsets.unsqueeze(1)
+        expected[1] = init + subset_offsets[0]
+        expected[3] = init + subset_offsets[1]
+        torch.testing.assert_close(rope.get_vertex_positions(), expected)
+    finally:
+        env.destroy()

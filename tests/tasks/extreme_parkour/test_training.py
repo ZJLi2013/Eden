@@ -13,8 +13,6 @@ import pytest
 import torch
 
 from eden.envs.wrappers.rsl_rl_env import RslRlVecEnvWrapper, make_rsl_rl_runner
-from eden.learning.wrappers.rsl_rl import MIN_RSL_RL_VERSION
-from eden.options.learning.rsl_rl.translate import detect_rsl_rl_version
 from eden.tasks import TASK_REGISTRY
 from eden.utils.assets import model_checkpoints
 from tests.support.envs import build_env
@@ -22,7 +20,6 @@ from tests.support.envs import build_env
 pytestmark = [
     pytest.mark.requires_genesis,
     pytest.mark.slow,
-    pytest.mark.skipif(detect_rsl_rl_version() < MIN_RSL_RL_VERSION, reason="the RMA stack needs rsl-rl-lib >= 5.5.1"),
 ]
 
 STEPS_PER_ITERATION = 5  # one depth-refresh window

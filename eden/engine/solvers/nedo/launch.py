@@ -37,7 +37,9 @@ holds the program the launch goes to), ``Program.launch_kernel(compiled, context
 ``return_type`` and ``has_print``. ``NedoOptions(bound_launches=False)`` turns bound launches off.
 """
 
+import weakref
 from collections.abc import Callable
+from contextlib import contextmanager
 from typing import Any
 
 import genesis as gs
@@ -94,6 +96,19 @@ class _CapturingProgram:
         return self._program.launch_kernel(compiled, context)
 
 
+@contextmanager
+def retain_contexts():
+    """Keep Quadrants launch arguments alive for binding or external CUDA graph capture."""
+    rt = impl.get_runtime()
+    original = rt.prog
+    proxy = _CapturingProgram(original)
+    rt._prog = proxy
+    try:
+        yield proxy
+    finally:
+        rt._prog = original
+
+
 class NedoBoundLaunch:
     """A quadrants kernel bound to one argument tuple; calling it launches the kernel on those arguments.
 
@@ -102,7 +117,7 @@ class NedoBoundLaunch:
         *args: Its arguments, kept until :meth:`rebind`.
     """
 
-    __slots__ = ("_args", "_contexts", "_kernel", "_runtime", "_tracker", "bound_calls")
+    __slots__ = ("_args", "_contexts", "_kernel", "_tracker")
 
     def __init__(self, kernel: Callable[..., None], *args: Any):
         primal = getattr(kernel, "_primal", None)
@@ -118,12 +133,9 @@ class NedoBoundLaunch:
             )
         self._kernel = kernel
         self._args = args
-        # The (compiled kernel, launch context, program) of each fast-math setting, kept from quadrants' own call
-        self._contexts: dict[bool, tuple[Any, Any, Any]] = {}
-        self._runtime = impl.get_runtime()
+        # The (compiled kernel, launch context, weakref to program) of each fast-math setting, kept from quadrants' call
+        self._contexts: dict[bool, tuple[Any, Any, weakref.ReferenceType[Any]]] = {}
         self._tracker = state_change._LAUNCH_TRACKER
-        #: The calls that took the bound path, for tests that must not pass on quadrants' own call
-        self.bound_calls = 0
 
     @property
     def args(self) -> tuple[Any, ...]:
@@ -133,14 +145,14 @@ class NedoBoundLaunch:
     def rebind(self, *args: Any) -> None:
         """Take new arguments; the next call goes through quadrants again."""
         self._args = args
-        self._contexts.clear()
+        self.invalidate()
 
     def invalidate(self) -> None:
         """Drop the kept launch contexts; the next call goes through quadrants again."""
         self._contexts.clear()
 
     def __call__(self) -> None:
-        runtime = self._runtime
+        runtime = impl.get_runtime()
         tape = runtime.target_tape
         # A tracker recording this launch, or another tape: quadrants' own call, which reports the launch to it
         if tape is not None and (tape is not self._tracker or not tape.is_suspended):
@@ -148,27 +160,22 @@ class NedoBoundLaunch:
             return
         fast_math = impl.current_cfg().fast_math
         kept = self._contexts.get(fast_math)
+        program = kept[2]() if kept is not None else None
         # A context belongs to the program that compiled it: a runtime initialized again has another one
-        if kept is None or kept[2] is not runtime._prog:
+        if kept is None or program is None or program is not runtime._prog:
             self._capture(fast_math)
             return
-        kept[2].launch_kernel(kept[0], kept[1])
-        self.bound_calls += 1
+        program.launch_kernel(kept[0], kept[1])
 
     def _capture(self, fast_math: bool) -> None:
         """Launch through quadrants with the program stood in for, and keep the context of the launch."""
-        runtime = self._runtime
-        program = runtime.prog
-        capturing = _CapturingProgram(program)
-        runtime._prog = capturing
-        try:
+        program = impl.get_runtime().prog
+        with retain_contexts() as capturing:
             self._kernel(*self._args)
-        finally:
-            runtime._prog = program
         if len(capturing.launched) != 1:
             gs.raise_exception(
                 f"NedoBoundLaunch expected one launch from a call of '{self._kernel._primal.func.__name__}' and saw "
                 f"{len(capturing.launched)} (quadrants {_quadrants_version()}).\n{_FIX}"
             )
         compiled, context = capturing.launched[0]
-        self._contexts[fast_math] = (compiled, context, program)
+        self._contexts[fast_math] = (compiled, context, weakref.ref(program))

@@ -675,7 +675,7 @@ class EdenSplatRLConfig(EdenRLConfig):
     The RL counterpart of :class:`EdenSplatConfig`: the same gsplat splat background plus the full
     reward/termination/command/curriculum/runner surface of :class:`EdenRLConfig`. The env↔env
     split mirrors ``EnvBase`` / ``RLEnvBase``; the single-vs-batched rendering choice is orthogonal
-    and lives on the camera (:class:`~eden.options.splat.SplatOptions.camera_mode`).
+    and lives on the camera (:attr:`~eden.options.splat.SplatOptions.camera_mode`).
 
     Parameters
     ----------
@@ -798,14 +798,10 @@ def serialize_obj_with_metadata(obj):
                 # (including fields not in __dict__ due to defaults, properties, etc)
                 try:
                     actual_value = getattr(obj, field_name)
-                    # If the actual value is an Options object, recursively serialize it
-                    if isinstance(actual_value, Options):
-                        result[field_name] = serialize_obj_with_metadata(actual_value)
-                    else:
-                        # Recurse over the live field value so container fields
-                        # (for example list[Union[...Options]]) keep subclass data
-                        # that may be erased by model_dump() schema narrowing.
-                        result[field_name] = serialize_obj_with_metadata(actual_value)
+                    # Recurse over the live field value so both nested Options and container
+                    # fields (for example list[Union[...Options]]) keep subclass data that
+                    # may be erased by model_dump() schema narrowing.
+                    result[field_name] = serialize_obj_with_metadata(actual_value)
                 except AttributeError:
                     # Field doesn't exist, keep the dumped value and recurse
                     result[field_name] = serialize_obj_with_metadata(result[field_name])
@@ -1063,11 +1059,13 @@ def _convert_value(value, target_annotation=None):
         return {_coerce_dict_key(k, kt): _convert_at(f"[{k!r}]", v, nested_annotation) for k, v in value.items()}
     # Handle lists (may contain nested dynamic configs; NamedTuple rows load via target_annotation)
     elif isinstance(value, (list, tuple)):
-        if target_annotation is not None and _is_namedtuple_class(target_annotation):
-            seq = value
-            fields = target_annotation._fields
-            if len(seq) == len(fields):
-                return target_annotation(*(_convert_at(f"[{i}]", v, None) for i, v in enumerate(seq)))
+        # A NamedTuple field, or an Optional/Union one with a NamedTuple arm (``TemperatureGrid.default_properties``)
+        arms = (
+            get_args(target_annotation) if get_origin(target_annotation) in (Union, UnionType) else (target_annotation,)
+        )
+        rows = [arm for arm in arms if _is_namedtuple_class(arm) and len(arm._fields) == len(value)]
+        if len(rows) == 1:
+            return rows[0](*(_convert_at(f"[{i}]", v, None) for i, v in enumerate(value)))
         nested_annotation = _item_annotation(target_annotation)
         return [_convert_at(f"[{i}]", item, nested_annotation) for i, item in enumerate(value)]
     # Coerce serialized enum values (dumped as their ``.value``) back to the enum instance. Load

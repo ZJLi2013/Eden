@@ -1,4 +1,4 @@
-"""The NeDO deformable optimizer on CUDA: the block reductions and the CUDA graphs that run only there.
+"""The NeDO deformable optimizer on GPU, including block reductions and graph kernels.
 
 On the CPU a block of the group reductions is one thread (``test_optimizer.py`` holds the CPU to the PR's sums bit for
 bit). On CUDA a block of ``threads`` threads combines its nodes with a tree in shared memory, and the input and commit
@@ -9,21 +9,19 @@ plain kernels bit for bit, reruns bit for bit, and one environment against the s
 
 import types
 
-import genesis as gs
 import numpy as np
 import pytest
 import quadrants as qd
 import torch
 from genesis.utils.data import DataKind, iter_data
 
-import eden as en
 from eden.engine.solvers.nedo.optimizer import (
     CHUNK_ROWS,
     NedoOptimizer,
     kernel_nedo_commit,
-    kernel_nedo_evaluate_inputs,
 )
 from tests.engine.solvers.nedo.recorded_scenes import weights_path
+from tests.engine.solvers.nedo.reference_optimizer import evaluate_inputs, kernel_nedo_evaluate_inputs
 from tests.engine.solvers.nedo.test_optimizer import (
     PR_PARITY,
     SCENES,
@@ -37,20 +35,7 @@ from tests.engine.solvers.nedo.test_optimizer import (
     worst_errors,
 )
 
-if not torch.cuda.is_available():
-    pytest.skip("the block reductions and CUDA graphs run on CUDA, and torch sees no device", allow_module_level=True)
-
-
-@pytest.fixture(scope="module", autouse=True)
-def genesis_on_cuda():
-    """Initialize Genesis on CUDA in single precision for this module, then leave it as the suite's session fixture
-    (``tests/conftest.py``) left it.
-    """
-    gs.destroy()
-    gs.init(backend=gs.gpu, precision="32", seed=0, logging_level="warning", theme="raw")
-    yield
-    gs.destroy()
-    en.init(debug=True)
+pytestmark = pytest.mark.usefixtures("genesis_on_gpu")
 
 
 @pytest.fixture(scope="module")
@@ -81,7 +66,9 @@ def test_block_reductions_are_the_float64_sums_up_to_rounding(chunk_rows):
     for prefix in detail_prefixes(run):
         load_iteration_state(opt, run, prefix)
         forces = run[prefix + "forces/total"].numpy()
-        opt.evaluate_inputs(info, vectors(forces[:, None]), vectors(run[prefix + "forces/particle_q"].numpy()[:, None]))
+        evaluate_inputs(
+            opt, info, vectors(forces[:, None]), vectors(run[prefix + "forces/particle_q"].numpy()[:, None])
+        )
         gradient = np.where(free[:, None], -forces, 0.0).astype(np.float32)
         for g in range(int(group.max()) + 1):
             rows = gradient[group == g].astype(np.float64)
@@ -134,7 +121,7 @@ def test_the_cuda_graphs_give_the_bits_of_the_same_loops_as_plain_kernels():
         for opt in (graphed, eager):
             opt.scratch.direction.from_numpy(run[prefix + "opt/network_direction"].numpy()[:, None])
             opt.scratch.new_log_scale.from_numpy(run[prefix + "opt/network_new_log_scale"].numpy()[:, None])
-        graphed.evaluate_inputs(info, forces, positions)
+        evaluate_inputs(graphed, info, forces, positions)
         eager_inputs(eager.sizes, True, eager.graph, eager.history, eager.scratch, info, forces, positions)
         for opt in (graphed, eager):
             opt.evaluate_update(info)

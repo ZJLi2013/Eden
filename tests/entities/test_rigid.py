@@ -704,9 +704,9 @@ def test_place_on_to_leaves_the_geom_boxes_of_the_scene_as_it_found_them(batched
     solver = batched_env.rigid_solver
     geoms, collider_info = solver.dyn_state.geoms, solver.collider.collider_info
     rest_boxes = (
-        solver.rigid_info.geoms_init_AABB,
-        collider_info.links_init_aabb_min,
-        collider_info.links_init_aabb_max,
+        solver.rigid_info.geoms_AABB0,
+        collider_info.links_aabb0_min,
+        collider_info.links_aabb0_max,
     )
     rest_before = [qd_to_torch(array, copy=True) for array in rest_boxes]
     before = qd_to_torch(geoms.aabb_min, copy=True), qd_to_torch(geoms.aabb_max, copy=True)
@@ -1675,8 +1675,7 @@ def test_a_collision_mask_reaches_the_solver_and_the_collider(mjcf_build):
     assert _solver_by_link(mjcf_env, masked, "conaffinity") == {"base": 0, "pad": 1}
     assert _solver_by_link(mjcf_env, masked, "friction") == {"base": 1.0, "pad": pytest.approx(_PAD_FRICTION)}
 
-    # Genesis exposes the candidate pairs it built from those bits only through this private table.
-    pair_idx = mjcf_env.rigid_solver.collider._collision_pair_idx
+    pair_idx = mjcf_env.rigid_solver.collider.geom_pair_idx
 
     def candidates(other_geom):
         return {g.link.name: bool(pair_idx[tuple(sorted((g.idx, other_geom.idx)))] >= 0) for g in masked.geoms}
@@ -2704,3 +2703,48 @@ def test_a_spring_reference_moves_a_set_stiffness_onto_the_servo_with_no_kp_set(
     assert gizmo.get_dofs_kp(dofs_idx_local=idx).reshape(-1).tolist() == [2.0, 2.0]
     assert gizmo.get_dofs_stiffness(dofs_idx_local=idx).reshape(-1).tolist() == [0.0, 0.0]
     assert gizmo.default_dofs_kp[:, 0].tolist() == [2.0] * gizmo.default_dofs_kp.shape[0]  # dofs_name order
+
+
+def test_capsule_ellipsoid_primitives_and_unified_friction_setters():
+    """``CapsuleOptions`` and ``EllipsoidOptions`` build as native Genesis geoms, and ``RigidEntity`` exposes
+    sliding, torsional and rolling friction setters accepting scalars or tensors (Genesis 1.5.1).
+    """
+    from eden.options import CapsuleOptions, EllipsoidOptions
+
+    env = build_env(
+        EdenConfig(
+            env_options=EnvOptions(
+                num_envs=1,
+                enable_torsional_friction=True,
+                enable_rolling_friction=True,
+            ),
+            scene_options=SceneOptions(
+                floor=PlaneOptions(),
+                capsule=CapsuleOptions(radius=0.05, height=0.2, default_root_pos=(0.0, 0.0, 0.5)),
+                ellipsoid=EllipsoidOptions(radii=(0.05, 0.1, 0.15), default_root_pos=(0.5, 0.0, 0.5)),
+            ),
+        )
+    )
+    try:
+        capsule = env.entities["capsule"]
+        ellipsoid = env.entities["ellipsoid"]
+        assert capsule._entity.geoms[0].type == gs.GEOM_TYPE.CAPSULE
+        assert ellipsoid._entity.geoms[0].type == gs.GEOM_TYPE.ELLIPSOID
+
+        capsule.set_friction(1.5)
+        capsule.set_friction_torsional(0.02)
+        capsule.set_friction_rolling(0.003)
+        geom = capsule._entity.geoms[0]
+        assert float(geom.get_friction()) == pytest.approx(1.5)
+        assert float(geom.get_friction_torsional()) == pytest.approx(0.02)
+        assert float(geom.get_friction_rolling()) == pytest.approx(0.003)
+
+        # Tensor values are accepted by Genesis 1.5.1's unified friction setters.
+        capsule.set_friction(torch.tensor(0.8))
+        capsule.set_friction_torsional(torch.tensor(0.04))
+        capsule.set_friction_rolling(torch.tensor(0.005))
+        assert float(geom.get_friction()) == pytest.approx(0.8)
+        assert float(geom.get_friction_torsional()) == pytest.approx(0.04)
+        assert float(geom.get_friction_rolling()) == pytest.approx(0.005)
+    finally:
+        env.destroy()

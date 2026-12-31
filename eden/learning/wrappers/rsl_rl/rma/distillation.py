@@ -1,4 +1,4 @@
-"""DAgger depth distillation of an RMA teacher into a depth-camera student (rsl-rl-lib >= 5.5.1).
+"""DAgger depth distillation of an RMA teacher into a depth-camera student (rsl-rl-lib >= 6.1).
 
 Port of the vision distillation loop from "Extreme Parkour with Legged Robots" (Cheng et al. 2023). The frozen
 teacher (:class:`~eden.learning.wrappers.rsl_rl.rma.model.RmaActorModel`, history-latent path, true scandots, ground
@@ -39,22 +39,23 @@ import time
 from collections.abc import Callable
 
 import torch
+from rsl_rl.runners import OnPolicyRunner
+from rsl_rl.utils import resolve_class, resolve_obs_groups
 from tensordict import TensorDict
 from torch import nn
 
-from eden.envs.wrappers.rsl_rl_env import EDEN_RUNNER_MIXINS
 from eden.envs.wrappers.rsl_rl_compat import (
-    log_env_step,
-    log_iteration,
+    MEAN_REWARD_KEY,
+    current_iteration,
+    next_start_iteration,
+    ppo_stats,
     raise_if_nonfinite,
     record_env_step_nonfinite,
 )
+from eden.envs.wrappers.rsl_rl_env import EDEN_RUNNER_MIXINS
 from eden.learning.wrappers.rsl_rl.rma.depth_encoder import RecurrentDepthEncoder
 from eden.learning.wrappers.rsl_rl.rma.model import RmaActorModel
 from eden.utils import distributed as eden_dist
-
-from rsl_rl.runners import OnPolicyRunner  # noqa: E402  (the model import above holds the rsl-rl-lib version guard)
-from rsl_rl.utils import resolve_class, resolve_obs_groups  # noqa: E402
 
 #: ``class_name`` string ``eden train`` resolves to :class:`RmaDepthDistillationRunner`.
 RMA_DEPTH_DISTILLATION_RUNNER_CLASS_NAME = "eden.learning.wrappers.rsl_rl.rma.distillation:RmaDepthDistillationRunner"
@@ -217,7 +218,7 @@ class _RmaDepthDistillationRunner(OnPolicyRunner):
     mixins that :class:`RmaDepthDistillationRunner` composes on top wrap them.
     """
 
-    alg: RmaDepthDistillation
+    alg: RmaDepthDistillation  # ty: ignore[incompatible-attribute-override]
 
     #: Read by ``eden train`` before it builds the env: this runner cannot start without a teacher.
     checkpoint_required = (
@@ -281,7 +282,7 @@ class _RmaDepthDistillationRunner(OnPolicyRunner):
         depth_latent: torch.Tensor | None = None
         yaw_pred: torch.Tensor | None = None
 
-        start_it = self.current_learning_iteration
+        start_it = next_start_iteration(self)
         total_it = start_it + num_learning_iterations
         for it in range(start_it, total_it):
             start = time.time()
@@ -311,7 +312,7 @@ class _RmaDepthDistillationRunner(OnPolicyRunner):
                 if check_for_nan:
                     record_env_step_nonfinite(nonfinite, obs, rewards, dones, extras)
                 obs, rewards, dones = obs.to(self.device), rewards.to(self.device), dones.to(self.device)
-                log_env_step(self.logger, rewards, dones, extras)
+                self.logger.process_env_step(dones, extras, {MEAN_REWARD_KEY: rewards})
             raise_if_nonfinite(nonfinite)  # before the update trains on the rollout, as rsl_rl's runner does
 
             stop = time.time()
@@ -326,22 +327,20 @@ class _RmaDepthDistillationRunner(OnPolicyRunner):
 
             learn_time = time.time() - start
             self.current_learning_iteration = it
-            log_iteration(
-                self.logger,
+            self.logger.log(
                 it=it,
                 start_it=start_it,
                 total_it=total_it,
                 collect_time=collect_time,
                 learn_time=learn_time,
                 loss_dict=loss_dict,
-                learning_rate=alg.optimizer.param_groups[0]["lr"],
-                policy_std=None,  # distillation is deterministic: no exploration noise to report
+                stats_dict=ppo_stats(alg.optimizer.param_groups[0]["lr"], None),
             )
             if self.logger.writer is not None and self._save_due(it, start_it):
                 self.save(os.path.join(self.logger.log_dir, f"model_{it}.pt"))
 
         if self.logger.writer is not None:
-            self.save(os.path.join(self.logger.log_dir, f"model_{self.current_learning_iteration}.pt"))
+            self.save(os.path.join(self.logger.log_dir, f"model_{current_iteration(self)}.pt"))
             self.logger.stop_logging_writer()
 
     def _save_due(self, it: int, start_it: int) -> bool:
@@ -363,7 +362,7 @@ class _RmaDepthDistillationRunner(OnPolicyRunner):
         if "actor_state_dict" not in loaded_dict:
             raise ValueError(
                 f"'{path}' has no 'actor_state_dict' (keys: {sorted(loaded_dict)}), so it is not an RMA teacher or "
-                "student checkpoint of the rsl-rl-lib 5 layout. An rsl_rl 3 checkpoint ('model_state_dict') does not "
+                "student checkpoint of the current split layout. An rsl_rl 3 checkpoint ('model_state_dict') does not "
                 "load here: retrain the teacher with `eden train --task extreme_parkour_teacher`."
             )
         if self.alg.load(loaded_dict, load_optimizer=load_optimizer):

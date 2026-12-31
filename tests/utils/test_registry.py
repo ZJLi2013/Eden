@@ -156,6 +156,28 @@ def test_a_variant_collision_names_the_arguments_that_built_the_key():
     assert "base_name" in str(exc_info.value)
 
 
+def test_variant_registry_merges_into_metadata_options():
+    from eden.options.entities import MetadataOptions
+    from eden.options.objects.objaverse import ObjaverseAlcohol
+
+    registry = VariantRegistry("ASSETS")
+
+    class _Item:
+        metadata = MetadataOptions(source="unit_test")
+
+    registry.register(_Item, base_name="cup", variant_list=[1, 3])
+    assert isinstance(_Item.metadata, MetadataOptions)
+    assert _Item.metadata.source == "unit_test"
+    assert _Item.metadata.base_name == "cup"
+    assert _Item.metadata.variant_list == [1, 3]
+    assert _Item.metadata.num_variants == 2
+    assert _Item.metadata.variants_name == ["cup_1", "cup_3"]
+
+    assert isinstance(ObjaverseAlcohol.metadata, MetadataOptions)
+    assert ObjaverseAlcohol.metadata.base_name == "alcohol"
+    assert ObjaverseAlcohol.metadata.num_variants == len(ObjaverseAlcohol.metadata.variant_list)
+
+
 def test_a_duplicate_function_term_is_named_not_repr_ed():
     registry, _ = _term_registry()
 

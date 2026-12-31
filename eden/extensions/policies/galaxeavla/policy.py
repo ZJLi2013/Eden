@@ -63,6 +63,7 @@ Manual follow-ups (cannot be derived from the server repo)
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from typing import ClassVar
 
 import numpy as np
@@ -71,18 +72,17 @@ from eden.extensions.policies.adapters import check_control_rate
 from eden.extensions.policies.base import POLICY_REGISTRY, PolicyBase
 from eden.extensions.policies.client import PolicySetupBase, SetupClientMixin
 from eden.extensions.policies.galaxeavla.setups import DROID_GRIPPER_THRESHOLD_DEFAULTS, SETUP_REGISTRY
-from eden.options.extensions.policies import RemotePolicyOptions
-from eden.utils.common import ConfigurableMixin
+from eden.options.extensions.policies import ChunkMode, RemotePolicyOptions, ShortChunk
 
 
 @POLICY_REGISTRY.register()
-class GalaxeaVlaPolicy(SetupClientMixin, PolicyBase, ConfigurableMixin[RemotePolicyOptions]):
+class GalaxeaVlaPolicy(SetupClientMixin[RemotePolicyOptions], PolicyBase[RemotePolicyOptions]):
     """GalaxeaVLA (G0.5) remote WebSocket inference client.
 
     All class attributes are configurable via ``GalaxeaVlaPolicy.configure(...)``.
     """
 
-    SETUP_REGISTRY: ClassVar[dict[str, type[PolicySetupBase]]] = SETUP_REGISTRY
+    SETUP_REGISTRY: ClassVar[Mapping[str, type[PolicySetupBase]]] = SETUP_REGISTRY
 
     # -- connection -------------------------------------------------------
     host: str = "localhost"
@@ -93,8 +93,8 @@ class GalaxeaVlaPolicy(SetupClientMixin, PolicyBase, ConfigurableMixin[RemotePol
     # scripts/serve_policy.py clears its chunk cache on a {"__reset__": True} message.
     reset_endpoint: str | None = "__reset__"
     # The server serves one action per request from its own chunk cache.
-    chunk_mode: str = "server"
-    short_chunk: str = "accept"
+    chunk_mode: ChunkMode = "server"
+    short_chunk: ShortChunk = "accept"
 
     # -- setup selection --------------------------------------------------
     policy_setup: str = "galaxea_r1lite"

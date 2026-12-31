@@ -240,9 +240,7 @@ class ViserViewer:
         for i, geom in enumerate(geoms):
             handle_name = f"/{prefix}/{name}_geom_{i}"
 
-            active_envs_idx = (
-                geom.active_envs_idx if hasattr(geom, "active_envs_idx") and geom.active_envs_idx is not None else None
-            )
+            active_envs_idx = geom.active_envs_idx
             num_instances = len(active_envs_idx) if active_envs_idx is not None else self.env.num_envs
 
             mesh = geom.trimesh.copy()

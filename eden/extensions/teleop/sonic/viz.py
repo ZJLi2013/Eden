@@ -55,7 +55,6 @@ class Vr3PtPoseVisualizer:
             import pyvista as pv
         except ImportError as exc:
             raise ImportError(f"--vis-vr3pt needs pyvista: {install_hint('sonic-viz')}") from exc
-        self._pv = pv
         self._waist_tracking = enable_waist_tracking
         self._smpl_vis = enable_smpl_vis
 
@@ -83,7 +82,6 @@ class Vr3PtPoseVisualizer:
 
         self._robot = _G1MeshView(self.plotter, robot_opacity) if with_g1_robot else None
 
-        self._smpl_points = None
         if enable_smpl_vis:
             self._smpl_spheres = []
             for i in range(24):

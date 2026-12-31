@@ -18,6 +18,7 @@ from genesis.utils.geom import inv_quat, inv_transform_by_quat
 from eden.managers import OBSERVATION_TERM_REGISTRY, ObservationTerm
 from eden.tasks.reorient.constants import TIP_LINKS
 from eden.utils.geom import quat_mul, quat_to_rot6d_cols, random_quat_uniform
+from eden.utils.misc import as_genesis_index
 from eden.utils.string import term_subject
 
 if TYPE_CHECKING:
@@ -389,10 +390,10 @@ class RandomizedParams(ObservationTerm):
         entity = self._env.entities[self.entity_name]
         self._env.entities[self.object_entity_name]
         dofs = entity.find_named_dofs()
-        self._dofs_idx = dofs.dofs_idx_local
+        self._dofs_idx = as_genesis_index(dofs.dofs_idx_local)
         # Configured baselines: ``default_dofs_*`` stay at the configured value, while the DR
-        # events write the sim-side values the getters in ``compute`` read. Sliced by column rather
-        # than read through ``get_default_dofs_*``: ``compute`` divides by them every step, and the
+        # events write the sim-side values the getters in ``_refresh`` read. Sliced by column rather
+        # than read through ``get_default_dofs_*``: ``_refresh`` divides by them on reset, and the
         # stored ``(1 or num_envs, n)`` keeps a shared row broadcast.
         self._armature0 = entity.default_dofs_armature[:, dofs.columns].clamp_min(1e-9)
         self._kp0 = entity.default_dofs_kp[:, dofs.columns].clamp_min(1e-9)
@@ -403,8 +404,11 @@ class RandomizedParams(ObservationTerm):
         # input. Every env is still identical here (``build`` runs before startup DR), so
         # the mean is the configured mass; the expression also handles the 0-dim shape.
         self._mass0 = float(self._env.entities[self.object_entity_name].get_mass().mean().item())
+        self._buf = torch.zeros(self.num_envs, 5, device=self.device)
+        self._refresh()
 
-    def compute(self) -> torch.Tensor:
+    def _refresh(self) -> None:
+        """Read model-level DR params (constant between resets) into ``self._buf`` in place."""
         entity = self.resolve_entity(self.entity_name)
         obj = self.resolve_entity(self.object_entity_name)
         armature = entity.get_dofs_armature(dofs_idx_local=self._dofs_idx) / self._armature0
@@ -414,16 +418,24 @@ class RandomizedParams(ObservationTerm):
         mass = obj.get_mass()
         mass = mass.reshape(-1) if mass.ndim > 0 else mass.reshape(1)
         mass_ratio = (mass / max(self._mass0, 1e-9)).expand(self.num_envs).unsqueeze(-1)
-        return torch.cat(
-            [
-                armature.mean(dim=-1, keepdim=True).expand(self.num_envs, 1),
-                damping.mean(dim=-1, keepdim=True).expand(self.num_envs, 1),
-                kp.mean(dim=-1, keepdim=True).expand(self.num_envs, 1),
-                kd.mean(dim=-1, keepdim=True).expand(self.num_envs, 1),
-                mass_ratio,
-            ],
-            dim=-1,
+        self._buf.copy_(
+            torch.cat(
+                [
+                    armature.mean(dim=-1, keepdim=True).expand(self.num_envs, 1),
+                    damping.mean(dim=-1, keepdim=True).expand(self.num_envs, 1),
+                    kp.mean(dim=-1, keepdim=True).expand(self.num_envs, 1),
+                    kd.mean(dim=-1, keepdim=True).expand(self.num_envs, 1),
+                    mass_ratio,
+                ],
+                dim=-1,
+            )
         )
+
+    def post_reset(self, envs_idx: slice | torch.Tensor | None = None) -> None:
+        self._refresh()
+
+    def compute(self) -> torch.Tensor:
+        return self._buf
 
 
 __all__ = [

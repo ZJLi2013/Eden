@@ -13,8 +13,8 @@ instead, or in :mod:`~eden.engine.solvers.mochi.hosting`:
 
 - ``MochiOptions`` (:mod:`.options`), the entity specs ``MochiRigidSpec`` and ``MochiSoftSpec`` (:mod:`.specs`), the
   ``Rod`` morph (:mod:`.morphs`), the solver and entity states
-  (:mod:`.states`), the solver's error codes (:mod:`.error_codes`), a trilinear SDF value-and-gradient helper
-  (:mod:`.sdf`) and the embedded render-mesh fields of a visual geom (:mod:`.vis_geom`);
+  (:mod:`.states`), the solver's error codes (:mod:`.error_codes`), and the embedded render-mesh fields of a visual
+  geom (:mod:`.vis_geom`);
 - a ``kernel_update_geoms`` that places the geoms of a root after an articulated body (:mod:`.kinematics`; the upstream
   kernel passes a root's rank where it takes the root's link);
 - in ``MochiSolver``: registering its error flags with the base solver and clearing them when an environment's state
@@ -49,6 +49,8 @@ _LAZY_NAMES = {
     "create_mochi_scene": "eden.engine.solvers.mochi.hosting",
     "find_mochi_solver": "eden.engine.solvers.mochi.hosting",
     "install_mochi_solver": "eden.engine.solvers.mochi.hosting",
+    "mesh_bandwidth": "eden.engine.solvers.mochi.mesh_utils",
+    "reorder_for_locality": "eden.engine.solvers.mochi.mesh_utils",
 }
 
 

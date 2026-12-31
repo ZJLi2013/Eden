@@ -9,33 +9,18 @@ import genesis as gs
 import numpy as np
 import pytest
 import quadrants as qd
-import torch
 from genesis.engine import state_change
 from genesis.engine.state_change import untracked_launches
 from genesis.utils.data import Config
 from quadrants.lang import impl
 
-import eden as en
 from eden.engine.solvers.nedo.collision.self_contact import without_fast_math
-from eden.engine.solvers.nedo.launch import NedoBoundLaunch, check_bound_launch_support
+from eden.engine.solvers.nedo.launch import NedoBoundLaunch, check_bound_launch_support, retain_contexts
 from tests.engine.solvers.nedo.recorded_scenes import build_scene, nedo_step_untracked, step_arrays
-
-if not torch.cuda.is_available():
-    pytest.skip("bound launches are timed and used on CUDA, and torch sees no CUDA device", allow_module_level=True)
 
 N = 1000
 
-
-@pytest.fixture(scope="module", autouse=True)
-def genesis_on_cuda():
-    """Initialize Genesis on CUDA in single precision for this module, then leave it as the suite's session fixture
-    (``tests/conftest.py``) left it.
-    """
-    gs.destroy()
-    gs.init(backend=gs.gpu, precision="32", seed=0, logging_level="warning", theme="raw")
-    yield
-    gs.destroy()
-    en.init(debug=True)
+pytestmark = pytest.mark.usefixtures("genesis_on_gpu")
 
 
 class _Sizes(Config):
@@ -75,15 +60,38 @@ def _same(a, b) -> None:
         np.testing.assert_array_equal(u.to_numpy(), v.to_numpy())
 
 
+def _bound_contexts(launches):
+    return {id(ctx): ctx for launch in launches for _, ctx, _ in launch._contexts.values()}
+
+
+def _replay_count(capture, contexts):
+    """Count only driver launches using contexts retained before the step."""
+    return sum(id(ctx) in contexts for _, ctx in capture.launched)
+
+
+def _check_replay(bound):
+    with retain_contexts() as capture, untracked_launches():
+        bound()
+        contexts = _bound_contexts([bound])
+        capture.launched.clear()
+        bound()
+        assert _replay_count(capture, contexts) == 1
+
+
 def test_calls_give_the_bits_of_quadrants_own_launch():
     sizes, plain, bound_arrays = _Sizes(n=N), _arrays(0), _arrays(0)
     bound = NedoBoundLaunch(_two_loops, sizes, *bound_arrays)
-    with untracked_launches():
-        for _ in range(20):
+    with retain_contexts() as capture, untracked_launches():
+        _two_loops(sizes, *plain)
+        bound()
+        _same(plain, bound_arrays)
+        contexts = _bound_contexts([bound])
+        capture.launched.clear()
+        for _ in range(19):
             _two_loops(sizes, *plain)
             bound()
             _same(plain, bound_arrays)
-    assert bound.bound_calls == 19
+    assert _replay_count(capture, contexts) == 19
 
 
 def test_a_rebind_to_a_new_array_launches_on_it():
@@ -142,6 +150,7 @@ class _Tape:
 
     def __init__(self):
         self.launches = 0
+        self.validation = False
 
     def insert(self, kernel, args):
         self.launches += 1
@@ -190,7 +199,8 @@ def _bound_launches(stepper) -> list[NedoBoundLaunch]:
     """The distinct bound launches the stepper made at build."""
     found = {}
     for value in vars(stepper).values():
-        for launch in value.values() if isinstance(value, dict) else (value,):
+        items = value.values() if isinstance(value, dict) else value if isinstance(value, tuple) else (value,)
+        for launch in items:
             if isinstance(launch, NedoBoundLaunch):
                 found[id(launch)] = launch
     return list(found.values())
@@ -198,8 +208,11 @@ def _bound_launches(stepper) -> list[NedoBoundLaunch]:
 
 def _launches_per_step(stepper) -> int:
     """The stepper's launches in one NeDO step but the step start, which stays quadrants' own call."""
-    self_contact = stepper.self_contact is not None
-    return int(self_contact) + 1 + 3 * stepper._iterations + 1
+    if stepper.self_contact is None:
+        pre_iter = 1
+    else:
+        pre_iter = 1 + (1 if stepper._init_passes == 1 else stepper._init_passes + 1)
+    return pre_iter + 3 * stepper._iterations + 1
 
 
 @pytest.mark.parametrize("scene_name", ["cloth_hang", "cloth_sphere", "tet_drop"])
@@ -210,10 +223,15 @@ def test_a_step_through_the_bound_launches_gives_the_bits_of_quadrants_own_calls
     written only into ``nedo_info.dt``. Every array a step writes has the same bits after every step, and from the
     second step on every launch but the step start takes the bound path.
     """
-    bound = build_scene(scene_name, network_backend="triton", precision="tf32", bound_launches=True)
-    plain = build_scene(scene_name, network_backend="triton", precision="tf32", bound_launches=False)
+    bound = build_scene(scene_name, network_backend="triton", precision="auto", bound_launches=True)
+    plain = build_scene(scene_name, network_backend="triton", precision="auto", bound_launches=False)
     launches = _bound_launches(bound.nedo_solver.stepper)
     assert launches and not _bound_launches(plain.nedo_solver.stepper)
+    with retain_contexts() as capture:
+        _compare_steps(bound, plain, launches, scene_name, capture)
+
+
+def _compare_steps(bound, plain, launches, scene_name, capture):
     per_step = _launches_per_step(bound.nedo_solver.stepper)
     n_particles = bound.nedo_solver.nedo_state.particles.pos.shape[0]
     dt = float(bound.nedo_solver.nedo_info.dt.to_numpy())
@@ -224,12 +242,33 @@ def test_a_step_through_the_bound_launches_gives_the_bits_of_quadrants_own_calls
         if step in (11, 17):
             for scene in (bound, plain):
                 scene.nedo_solver.nedo_info.dt.fill(float(np.float32((0.5 if step == 11 else 1.5) * dt)))
-        before = sum(launch.bound_calls for launch in launches)
+        contexts = _bound_contexts(launches)
+        capture.launched.clear()
         for scene in (bound, plain):
             nedo_step_untracked(scene)
         got, want = step_arrays(bound), step_arrays(plain)
         differ = [name for name in want if not np.array_equal(got[name], want[name], equal_nan=True)]
         assert not differ, f"step {step + 1} of {scene_name}: the bound launches differ in {differ}"
         if step > 0:
-            taken = sum(launch.bound_calls for launch in launches) - before
+            taken = _replay_count(capture, contexts)
             assert taken == per_step, f"step {step + 1}: {taken} of {per_step} launches took the bound path"
+
+
+def test_bound_launch_recovers_after_runtime_reinit():
+    """After ``gs.destroy()`` + ``gs.init()`` (which replaces Quadrants' global runtime), a ``NedoBoundLaunch``
+    re-captures against the new runtime instead of crashing on the destroyed runtime's ``_prog = None``.
+    """
+    sizes = _Sizes(n=N)
+    args1 = (sizes, *_arrays(0))
+    bound = NedoBoundLaunch(_two_loops, *args1)
+    _check_replay(bound)
+
+    gs.destroy()
+    gs.init(backend=gs.gpu, precision="32", seed=0, logging_level="warning", theme="raw")
+    args2 = (sizes, *_arrays(1))
+    ref = (sizes, *_arrays(1))
+    bound.rebind(*args2)
+    _check_replay(bound)
+    _two_loops(*ref)
+    _two_loops(*ref)
+    _same(args2[1:], ref[1:])

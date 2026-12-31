@@ -280,4 +280,6 @@ def test_closing_into_wuji_sims_fist_brings_no_pair_the_mjcf_keeps_into_contact(
     hand, prefix = env.entities[name], _HANDS[name][1]
     for alpha in np.linspace(0.0, 1.0, 11):
         set_dofs(hand, {f"{prefix}_{joint}": alpha * q for joint, q in WUJI_SIM_FIST.items()})
-        assert len(hand.detect_collision()) == 0, f"self-contact at {alpha:.1f} of the way to the fist"
+        pairs = hand.detect_collision(envs_idx=[0])[0]
+        n_contacts = int(((pairs[:, 0] >= 0) & (pairs[:, 1] >= 0)).sum().item())
+        assert n_contacts == 0, f"self-contact at {alpha:.1f} of the way to the fist"

@@ -264,6 +264,9 @@ class ManagerTermOptions(DynamicConfigurableOptions):
         if not function_era_params or not set(params) <= function_era_params:
             return
         extras = self.__pydantic_extra__
+        if extras is None:
+            extras = {}
+            object.__setattr__(self, "__pydantic_extra__", extras)
         clashing = sorted(key for key in params if key in extras or key in type(self).model_fields)
         if clashing:
             self._raise_invalid(
@@ -273,28 +276,28 @@ class ManagerTermOptions(DynamicConfigurableOptions):
         extras.update(params)
         self.__dict__["params"] = None
 
-    def __setattr__(self, key, value):
+    def __setattr__(self, name: str, value: Any) -> None:
         """Re-validate parameter names on post-construction assignment.
 
         ``model_post_init`` only guards ``__init__``; without this, ``options.wieght = 2.0``
         would park an unvalidated extra that surfaces only at term build. A rejected
         assignment is rolled back so the options object is left exactly as it was.
         """
-        if key.startswith("_"):
-            super().__setattr__(key, value)
+        if name.startswith("_"):
+            super().__setattr__(name, value)
             return
         # Declared fields and extras live in different dicts but share one restore rule.
-        container = self.__dict__ if key in type(self).model_fields else self.__pydantic_extra__
-        previous = container.get(key, _UNSET) if container is not None else _UNSET
-        super().__setattr__(key, value)
+        container = self.__dict__ if name in type(self).model_fields else self.__pydantic_extra__
+        previous = container.get(name, _UNSET) if container is not None else _UNSET
+        super().__setattr__(name, value)
         try:
             self._validate_param_names()
         except ValueError:
             if container is not None:
                 if previous is _UNSET:
-                    container.pop(key, None)
+                    container.pop(name, None)
                 else:
-                    container[key] = previous
+                    container[name] = previous
             raise
 
     def _validate_copy_update(self, update) -> None:
@@ -448,7 +451,7 @@ class ManagerOptions(DynamicConfigurableOptions, Generic[T_TermOptions]):
         lives in).
         """
         term_cls = self._term_options_class_
-        allowed = " or ".join(t.__name__ for t in (get_args(term_cls) or (term_cls,)))
+        allowed = " or ".join(getattr(t, "__name__", str(t)) for t in (get_args(term_cls) or (term_cls,)))
         message = f"Term '{key}' must be an instance of {allowed}, got {type(value).__name__}"
         # A declared field misspelled (``dataset_filname``) lands in the extras beside the terms and
         # is reported as a term of the wrong type — name the field it most likely meant.
@@ -484,13 +487,14 @@ class ManagerOptions(DynamicConfigurableOptions, Generic[T_TermOptions]):
             self._validate_entry_types()
         except Exception:
             extra = self.__pydantic_extra__
-            if previous is _UNSET:
-                extra.pop(name, None)
-                # pydantic records an extras write as a set field; a name left behind there is a
-                # field the options do not have.
-                self.__pydantic_fields_set__.discard(name)
-            else:
-                extra[name] = previous
+            if extra is not None:
+                if previous is _UNSET:
+                    extra.pop(name, None)
+                    # pydantic records an extras write as a set field; a name left behind there is a
+                    # field the options do not have.
+                    self.__pydantic_fields_set__.discard(name)
+                else:
+                    extra[name] = previous
             raise
 
     def _validate_entry_types(self) -> None:

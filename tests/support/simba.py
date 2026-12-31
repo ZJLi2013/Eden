@@ -45,7 +45,7 @@ def runner_dict() -> dict:
 
 def simba_models(obs: TensorDict, *, compile: bool = False, **actor_overrides):
     """The SimBa actor and critic over ``obs``, eager unless ``compile``."""
-    from tests.support.rsl_rl import resolve_class
+    from rsl_rl.utils import resolve_class
 
     runner = runner_dict()
     actor_cls, actor_kwargs = resolve_class({**runner["actor"], "compile": compile, **actor_overrides})

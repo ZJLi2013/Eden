@@ -25,27 +25,18 @@ from typing import Any
 
 import torch
 import torch.nn as nn
+from rsl_rl.models.mlp_model import MLPModel
+from rsl_rl.utils import resolve_nn_activation, unpad_trajectories
 from tensordict import TensorDict
 
-from eden.options.learning.rsl_rl.translate import detect_rsl_rl_major_version
 from eden.learning.wrappers.rsl_rl.simba.networks import GroupEncoder, SimBa
-
-if detect_rsl_rl_major_version() < 5:
-    raise ImportError(
-        "eden.learning.wrappers.rsl_rl.simba.model needs rsl-rl-lib >= 5 (the separate actor/critic `MLPModel` "
-        f"API); the installed major version is {detect_rsl_rl_major_version()}. Upgrade with "
-        "`uv pip install 'rsl-rl-lib>=5'` — translating the runner dict to v3/v4 cannot carry a custom model class."
-    )
-
-from rsl_rl.models.mlp_model import MLPModel  # noqa: E402  (after the version guard, on purpose)
-from rsl_rl.utils import resolve_nn_activation, unpad_trajectories  # noqa: E402
 
 #: ``class_name`` string rsl_rl resolves to :class:`SimBaModel`.
 SIMBA_MODEL_CLASS_NAME = "eden.learning.wrappers.rsl_rl.simba.model:SimBaModel"
 
 
 class SimBaModel(MLPModel):
-    """Per-group MLP encoders feeding a SimBaV2 backbone, as an rsl_rl >= 5 model.
+    """Per-group MLP encoders feeding a SimBaV2 backbone, as an rsl_rl model.
 
     Parameters
     ----------

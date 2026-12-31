@@ -73,15 +73,16 @@ class JointPositionOffsetEma(ImplicitPDController):
 
         raw_target = self._compute_pos_target(self._raw_action.clamp(-1.0, 1.0))
         raw_target = raw_target.clamp(self._target_lower, self._target_upper)
-        self._ema_target = self.ema_alpha * raw_target + (1.0 - self.ema_alpha) * self._ema_target
+        self._ema_target.mul_(1.0 - self.ema_alpha).add_(raw_target, alpha=self.ema_alpha)
 
         in_warmup = (self._env.episode_length_buf * self._env.dt < self.warmup_time_s).unsqueeze(-1)
-        self._processed_action = torch.where(in_warmup, self._default_target, self._ema_target)
         # Carry the held pose into the EMA state too, so the first post-warmup step blends
         # from the default pose rather than from a target the hand never tracked.
-        self._ema_target = self._processed_action
-        if self._modifier is not None:
-            self._processed_action = self._modifier.modify_processed_action(self._processed_action)
+        torch.where(in_warmup, self._default_target, self._ema_target, out=self._ema_target)
+        processed = (
+            self._modifier.modify_processed_action(self._ema_target) if self._modifier is not None else self._ema_target
+        )
+        self._processed_action.copy_(processed)
 
     def reset(self, envs_idx: (slice | torch.Tensor) | None = None) -> None:
         super().reset(envs_idx)

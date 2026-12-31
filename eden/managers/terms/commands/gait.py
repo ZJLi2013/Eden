@@ -60,13 +60,14 @@ class GaitPhaseCommand(CommandTerm):
     stand_velocity_threshold: float = 0.01
     stand_phase_value: float = float(np.pi)
     resampling_time_range: tuple[float, float] = (1.0e9, 1.0e9)
+    _resample_accepts_empty_mask = True
 
     def __init__(self, env: EnvBase, options: CommandTermOptions):
         super().__init__(env, options)
-        self._phase = torch.zeros(self.num_envs, self.num_feet, device=self.device)
-        # Initialize with offsets (left=0, right=phase_offset, ...)
-        for i in range(self.num_feet):
-            self._phase[:, i] = i * self.phase_offset
+        self._default_phase = (
+            torch.arange(self.num_feet, dtype=torch.float32, device=self.device).unsqueeze(0) * self.phase_offset
+        )
+        self._phase = self._default_phase.expand(self.num_envs, -1).clone()
         self._stand_shape_validated = False
 
     @property
@@ -75,9 +76,8 @@ class GaitPhaseCommand(CommandTerm):
         return self._phase
 
     def _resample_command(self, envs_idx: torch.Tensor) -> None:
-        # Reset phase on episode reset
-        for i in range(self.num_feet):
-            self._phase[envs_idx, i] = i * self.phase_offset
+        # Reset phase on episode reset (sync-free torch.where on bool mask).
+        torch.where(envs_idx.unsqueeze(-1), self._default_phase, self._phase, out=self._phase)
 
     def _apply_stand_override(self) -> None:
         """If a velocity command is configured, pin the phase for stand-mode envs."""

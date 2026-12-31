@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import eden as en
 from eden.entities.base import Entity
 
 
@@ -38,19 +37,6 @@ class ParticleEntity(Entity):
             f"ParticleEntity '{self.name}' does not support set_quat. "
             "Bake rotation into the morph (e.g. gs.morphs.Mesh(euler=...)) instead."
         )
-
-    def get_mass(self):
-        """Return the total particle mass from Genesis' ``get_mass``.
-
-        Falls back to 0, with a warning, when the Genesis entity's ``get_mass`` raises ``TypeError``.
-        """
-        try:
-            return self._entity.get_mass()
-        except TypeError:
-            en.logger.warning(
-                f"ParticleEntity '{self.name}': get_mass() not supported by Genesis particle entity. Returning 0."
-            )
-            return 0
 
     def get_particles_in_bbox(self, lower, upper):
         """Return a mask of particles whose rest position lies in an axis-aligned box.

@@ -536,8 +536,8 @@ get none of the mechanisms.
 
 - Run the same command with `--mujoco` first (and `--menagerie` where the robot has a mapping); see
   [Sim-to-sim validation with MuJoCo](#sim-to-sim-validation-with-mujoco).
-- On a robot new to the machine, run its state-check recipe under `examples/recipes/deployment/` and resolve
-  every mismatch it flags ([State-check recipes](deployment-hardware.md#state-check-recipes)).
+- Check the state mapping with a [read-only recipe](deployment-hardware.md#state-check-recipes).
+  If none exists, stop and consult the operator. The hand demos and teleoperation scripts move hardware.
 - Commission a new policy at `--deploy_kp_kd_scale 0.2` and raise it toward 1.0 over successive runs.
 - Someone stands next to the robot with the e-stop in reach, and the workspace is clear.
 
@@ -546,7 +546,7 @@ get none of the mechanisms.
 <!-- Adapted from google-deepmind/robotics-antigravity-plugin, plugins/robotics/rules/physical_robot_safety.md
 (Copyright 2026 Google LLC, Apache License 2.0); reworded for Eden. -->
 
-A script that drives a robot through its SDK directly, as the state-check and teleoperation recipes do, gets none
+A script that drives a robot through its SDK directly, as the hand demos and teleoperation recipes do, gets none
 of the mechanisms above. Give it these:
 
 - **Speed.** Use the robot's documented default and ceiling. For an unknown or uncalibrated robot, default to

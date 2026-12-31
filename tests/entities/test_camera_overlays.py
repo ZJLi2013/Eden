@@ -470,7 +470,10 @@ def test_marks_that_come_with_their_colours_are_shaded_as_one_colour_is():
         points, valid = env.cameras["square"].render_pointcloud(world_frame=True)
         inside = valid & (np.abs(points[..., 2]) < 2e-3) & (np.abs(points[..., :2]).max(axis=-1) < SQUARE - 0.03)
         assert inside.sum() > 20, "test premise: the camera sees the square"
-        assert np.array_equal(painted[inside], np.round(plain[inside] * INK_TINT).astype(np.uint8))
+        # Within one level: the tint the cells carry differs from INK_TINT in the last bits of a float32, which flips
+        # a tie (the floor reads 201, and 201 * 0.5 rounds to either side)
+        expected = np.round(plain[inside] * INK_TINT)
+        assert np.abs(painted[inside].astype(np.int16) - expected).max() <= 1
     finally:
         env.destroy()
 

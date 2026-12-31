@@ -92,7 +92,9 @@ def contact_pairs(env: EnvBase, entity_names: list[str]) -> set[tuple[int, int]]
     """Geom pairs in contact with any of ``entity_names`` in their current pose, without stepping."""
     pairs = set()
     for name in entity_names:
-        pairs |= {tuple(sorted(map(int, pair))) for pair in env.entities[name].detect_collision()}
+        coll = env.entities[name].detect_collision(envs_idx=[0])[0]
+        valid = (coll[:, 0] >= 0) & (coll[:, 1] >= 0)
+        pairs |= {tuple(sorted(map(int, pair))) for pair in coll[valid].tolist()}
     return pairs
 
 

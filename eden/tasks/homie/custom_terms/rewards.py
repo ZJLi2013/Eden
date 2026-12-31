@@ -14,6 +14,7 @@ indices. Link quantities use :func:`resolve_link_idx`.
 
 from __future__ import annotations
 
+import genesis as gs
 import torch
 
 from eden.managers.reward_manager import REWARD_TERM_REGISTRY, RewardTerm
@@ -575,8 +576,28 @@ class HomieFeetClearance(_FeetReward):
         return cost * (self._command.command[:, 3] >= self.height_gate).float()
 
 
+class _ContinuousFeetForceReward(_FeetReward):
+    """Use the simulator's exact force reduction for continuous rewards.
+
+    The captured scatter-add can accumulate contacts in a different order from Genesis.
+    Stage the simulator result before replay while keeping validation's eager read independent.
+    """
+
+    def build(self) -> None:
+        super().build()
+        self._forces = torch.empty(self.num_envs, self._feet_idx.numel(), 3, dtype=gs.tc_float, device=self.device)
+
+    def prepare_graded_graph(self) -> None:
+        self._forces.copy_(super()._feet_contact_force())
+
+    def _feet_contact_force(self) -> torch.Tensor:
+        if self._forces.is_cuda and torch.cuda.is_current_stream_capturing():
+            return self._forces
+        return super()._feet_contact_force()
+
+
 @REWARD_TERM_REGISTRY.register()
-class HomieFeetContactForces(_FeetReward):
+class HomieFeetContactForces(_ContinuousFeetForceReward):
     """Foot contact force past ``max_contact_force``, summed (OpenHomie ``feet_contact_forces``)."""
 
     max_contact_force: float = 400.0
@@ -587,7 +608,7 @@ class HomieFeetContactForces(_FeetReward):
 
 
 @REWARD_TERM_REGISTRY.register()
-class HomieContactMomentum(_FeetReward):
+class HomieContactMomentum(_ContinuousFeetForceReward):
     """``sum(clip(v_foot,z, max=0) · clip(F_z - 50, min=0))`` — soft landings (OpenHomie ``contact_momentum``)."""
 
     force_offset: float = 50.0

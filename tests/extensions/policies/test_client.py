@@ -498,3 +498,33 @@ def test_a_setups_raw_chunk_is_handed_over_once_and_never_paired_with_a_later_ch
         assert policy._setup.last_raw_action_chunk is None
         policy.step({})  # a two-row chunk: the stale one-row raw chunk would fail the shape check
     assert policy._scheduler.last_raw_row[0].tolist() == [2.0]
+
+
+def test_remote_policy_options_class_and_literal_validation():
+    """Defaulted TypeVars bind each base's options class and ``Literal`` fields validate on ``configure``."""
+    from pydantic import ValidationError
+
+    from eden.extensions.policies.galaxeavla.policy import GalaxeaVlaPolicy
+    from eden.extensions.policies.gr00t.policy import Gr00tPolicy
+    from eden.extensions.policies.octo.policy import OctoPolicy
+    from eden.options.extensions.policies import ClientOptions, PolicyOptions
+
+    assert ClientMixin._options_class_ is ClientOptions
+    assert PolicyBase._options_class_ is PolicyOptions
+
+    for policy_cls in (GalaxeaVlaPolicy, Gr00tPolicy, OctoPolicy):
+        assert policy_cls._options_class_ is RemotePolicyOptions
+        opts = policy_cls.configure()
+        assert isinstance(opts, RemotePolicyOptions)
+
+    assert GalaxeaVlaPolicy.configure().chunk_mode == "server"
+    assert GalaxeaVlaPolicy.configure().short_chunk == "accept"
+    assert Gr00tPolicy.configure().short_chunk == "accept"
+    assert OctoPolicy.configure().chunk_mode == "single"
+
+    with pytest.raises(ValidationError):
+        GalaxeaVlaPolicy.configure(chunk_mode="invalid")
+    with pytest.raises(ValidationError):
+        Gr00tPolicy.configure(short_chunk="invalid")
+    with pytest.raises(ValidationError):
+        OctoPolicy.configure(chunk_mode="invalid")

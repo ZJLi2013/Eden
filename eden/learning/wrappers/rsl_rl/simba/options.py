@@ -1,8 +1,7 @@
 """Actor / critic options for :class:`~eden.learning.wrappers.rsl_rl.simba.model.SimBaModel`.
 
-Declarative only — importing this module does not pull in rsl_rl's model API, so a task config that uses it still
-imports under any rsl_rl Eden supports. The model its ``class_name`` names needs rsl-rl-lib >= 5 and says so when
-imported without it. The defaults are Weave's G1-Inspire-HOI networks.
+Declarative only — importing this module does not pull in rsl_rl's model API, keeping config imports lightweight.
+The defaults are Weave's G1-Inspire-HOI networks.
 """
 
 from __future__ import annotations
@@ -13,7 +12,7 @@ from eden.options.learning.rsl_rl.rl import (
     RslRlModelWithDistributionOptions,
 )
 
-# A literal (not imported from the model module) so this module stays importable without rsl-rl-lib >= 5;
+# A literal (not imported from the model module) so config imports stay lightweight;
 # ``tests/learning/wrappers/rsl_rl/simba/test_model.py`` pins it against the implementation.
 _SIMBA_MODEL_CLASS_NAME = "eden.learning.wrappers.rsl_rl.simba.model:SimBaModel"
 

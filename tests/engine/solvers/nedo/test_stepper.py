@@ -13,14 +13,14 @@ import numpy as np
 import pytest
 import torch
 
-import eden as en
 from eden.engine.solvers.nedo import NedoCloth, NedoOptions, create_nedo_scene
 from eden.engine.solvers.nedo.checkpoint import DEFORMABLE_WEIGHTS, fetch_nedo_weights
-from eden.engine.solvers.nedo.solver import NedoFreeFallStepper
 from eden.engine.solvers.nedo.specs import NedoClothGrid
 from eden.engine.solvers.nedo.stepper import NedoLearnedStepper
+from tests.engine.solvers.nedo.free_fall import NedoFreeFallStepper
 from tests.engine.solvers.nedo.recorded_scenes import (
     GRAVITY,
+    PR_WEIGHTS,
     assert_drag_follows_targets,
     assert_folded_step_matches_module_by_module,
     build_scene,
@@ -29,6 +29,8 @@ from tests.engine.solvers.nedo.recorded_scenes import (
     max_distance,
     nedo_step,
     run_drag,
+    step_arrays,
+    use_module_by_module_step,
     weights_path,
 )
 
@@ -38,16 +40,7 @@ DT = 1.0 / 60.0
 PR_DEFORMABLE_SHA256 = "11fa281bfa2ab8ab1f95cc37f8f547c54a741297f90e9ccb58b104c077806005"
 
 
-@pytest.fixture(scope="module", autouse=True)
-def genesis_on_cpu():
-    """Initialize Genesis on the CPU in single precision for this module, then leave it as the suite's session fixture
-    (``tests/conftest.py``) left it.
-    """
-    gs.destroy()
-    gs.init(backend=gs.cpu, precision="32", seed=0, logging_level="warning", theme="raw")
-    yield
-    gs.destroy()
-    en.init(debug=True)
+pytestmark = pytest.mark.usefixtures("genesis_on_cpu")
 
 
 def _cloths_on_box(n_envs: int = 0, **options):
@@ -263,7 +256,7 @@ def test_a_checkpoint_path_that_holds_no_file_raises_at_build(tmp_path):
 @pytest.mark.parametrize(
     ("options", "match"),
     [
-        ({"network_backend": "triton"}, r"network_backend='triton'\) runs on CUDA and AMD GPUs only"),
+        ({"network_backend": "triton"}, r"network_backend='triton'\) requires CUDA or ROCm"),
         ({"network_backend": "quadrants", "precision": "tf32"}, r"precision='tf32'\) is a precision of the Triton"),
     ],
 )
@@ -338,3 +331,102 @@ def test_the_folded_step_has_the_bits_of_its_modules_launched_one_by_one(scene_n
     cloth_sphere), a batch (tet_drop).
     """
     assert_folded_step_matches_module_by_module(scene_name, 3, n_envs=n_envs, tmp_path=tmp_path)
+
+
+def test_multipass_p4_dat_tracks_fast_cloth_and_preserves_batch_independence():
+    """Issue #1432 regression: when env 0 moves faster than the single-pass P4 DAT cap (``max_displacement / dt``)
+    while env 1 stays below it, multi-pass P4 lets env 0 advance past the single-pass cap without artificial braking,
+    and each environment matches its own 1-env run bit for bit.
+    """
+    n_particles = 162
+    vel = torch.zeros((2, n_particles, 3), dtype=torch.float32)
+    vel[0, :, 2] = 3.0  # 25 mm/substep > 4.25 mm cap -> triggers multiple P4 refresh passes
+    vel[1, :, 2] = 0.1  # 0.83 mm/substep < 4.25 mm cap -> finishes in pass 0
+
+    def run(envs, module_by_module: bool = False, **options):
+        scene, solver = _cloths_on_box(n_envs=len(envs), **options)
+        if module_by_module:
+            use_module_by_module_step(scene)
+        try:
+            solver.set_particles_vel(vel[envs])
+            for _ in range(2):
+                nedo_step(scene)
+            return solver.get_particles_pos(), solver.get_particles_vel(), step_arrays(scene)
+        finally:
+            scene.destroy()
+
+    batch_pos, batch_vel, batch_arrays = run([0, 1])
+    ref_pos, ref_vel, ref_arrays = run([0, 1], module_by_module=True)
+    single_pass_pos, _, _ = run([0], dat_init_max_passes=1)
+    # Multi-pass P4 advances fast env 0 substantially further than the 1-pass cap allows
+    assert float(batch_pos[0, :, 2].mean() - single_pass_pos[0, :, 2].mean()) > 0.015
+    # Folded graph=True P4 refresh kernels match step_module_by_module bit for bit when refresh actually fires
+    differ = [name for name in ref_arrays if not np.array_equal(batch_arrays[name], ref_arrays[name], equal_nan=True)]
+    assert not differ, f"folded multi-pass P4 step differs from module-by-module in {differ}"
+    torch.testing.assert_close(batch_pos, ref_pos, rtol=0.0, atol=0.0)
+    torch.testing.assert_close(batch_vel, ref_vel, rtol=0.0, atol=0.0)
+    # Batch independence: env 0 (multi-pass) and env 1 (single-pass) each match their 1-env run bit for bit
+    for env in (0, 1):
+        alone_pos, alone_vel, _ = run([env])
+        torch.testing.assert_close(batch_pos[env], alone_pos[0], rtol=0.0, atol=0.0)
+        torch.testing.assert_close(batch_vel[env], alone_vel[0], rtol=0.0, atol=0.0)
+
+
+def test_commit_clamps_log_scale_to_dat_max_displacement_when_given():
+    """Guardrail matching original NeDO: ``optimizer.commit(..., max_log_scale=...)`` caps runaway ``new_log_scale``
+    at ``log(max_displacement)`` while leaving smaller values untouched.
+    """
+    scene, solver = _cloths_on_box(n_envs=2)
+    try:
+        stepper = solver.stepper
+        opt = stepper.optimizer
+        cap = float(np.float32(np.log(stepper.truncation.max_displacement)))
+        # Seed finite scratch arrays and set env 0 above cap, env 1 below cap
+        opt.scratch.gradient.fill(0.0)
+        opt.scratch.proposed.fill(0.0)
+        stepper.scratch.applied.fill(0.0)
+        nls = opt.scratch.new_log_scale.to_numpy()
+        nls[:, 0, :] = cap + 2.0
+        nls[:, 1, :] = cap - 2.0
+        opt.scratch.new_log_scale.from_numpy(nls)
+        opt.commit(solver.nedo_info.particles, stepper.scratch.applied, max_log_scale=cap)
+        committed = opt.history.log_scale.to_numpy()
+        np.testing.assert_array_equal(committed[:, :, 0], np.float32(cap))
+        np.testing.assert_array_equal(committed[:, :, 1], np.float32(cap - 2.0))
+    finally:
+        scene.destroy()
+
+
+@pytest.mark.parametrize("override", [None, "clear"])
+def test_pr_checkpoint_history_across_scene_reset(override):
+    if not PR_WEIGHTS.is_file():
+        pytest.skip("Set NEDO_PR8_ROOT to the Newton PR 8 checkout.")
+    kwargs = {} if override is None else {"history_at_step_start": override}
+    stepper = NedoLearnedStepper()
+    scene = _hang_scene(stepper, checkpoint=str(PR_WEIGHTS), iterations=4, **kwargs)
+    scene.build()
+    try:
+        opt = stepper.optimizer
+        expected = "carry" if opt.sizes.inputs == 22 else "clear"
+        assert opt.history_at_step_start == (override or expected)
+        scene.step()
+        state = scene.get_state()
+        older = opt.history.older.to_numpy().copy()
+        if opt.sizes.inputs == 22:
+            assert older.any()
+        scene.step()
+        expected_pos = scene.nedo_solver.get_particles_pos().clone()
+        scene.reset(state)
+        np.testing.assert_array_equal(opt.history.older.to_numpy(), older)
+        scene.step()
+        torch.testing.assert_close(scene.nedo_solver.get_particles_pos(), expected_pos, atol=0, rtol=0)
+    finally:
+        scene.destroy()
+
+
+def test_pr_self_contact_matches_separate_modules(tmp_path):
+    if not PR_WEIGHTS.is_file():
+        pytest.skip("Set NEDO_PR8_ROOT to the Newton PR 8 checkout.")
+    assert_folded_step_matches_module_by_module(
+        "two_layer", 2, tmp_path=tmp_path, checkpoint=str(PR_WEIGHTS), iterations=4
+    )

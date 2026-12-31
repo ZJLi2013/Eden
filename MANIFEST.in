@@ -1,0 +1,14 @@
+include .github/scripts/build_skills.py
+include .agents/term_catalog.md
+include .agents/skills/eden-*/SKILL.md
+include .agents/skills/mjlab-to-eden/SKILL.md
+include .agents/skills/wire-vla/*.md
+include .agents/skills/writing-eden-terms/SKILL.md
+include .agents/rules/hardware-safety.md
+include docs/guides/*.md
+include docs/reference/cli.md docs/tasks/index.md
+include examples/recipes/deployment/real_*_states.py
+include examples/recipes/deployment/real_xhand.py examples/recipes/deployment/real_wuji_hand2.py
+include examples/recipes/planning/grasp_sampling_graspgenx.py
+include examples/recipes/collision/robotiq_2f85_grasp.py
+include examples/recipes/sensors/sensors_lidar_go2.py examples/recipes/sensors/sensors_imu_contact_go1.py

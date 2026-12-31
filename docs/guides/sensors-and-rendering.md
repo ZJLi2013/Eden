@@ -39,7 +39,7 @@ cameras_options = CamerasOptions(
 | `cam_intrinsic` | `None` | A 3x3 intrinsic matrix. When set, it overrides `cam_fov` and `cam_resolution` (with a warning). |
 | `cam_extrinsic` | `None` | A 4x4 world-to-camera matrix. When set, it overrides `cam_pos`, `cam_lookat` and `cam_up`. |
 | `cam_near`, `cam_far` | `None` | Clipping planes in meters; `None` keeps the renderer's default. |
-| `model`, `cam_aperture` | `"pinhole"`, `2.0` | Camera model (`"pinhole"` or `"thinlens"`) and aperture. |
+| `model`, `lens`, `cam_aperture` | `"pinhole"`, `None`, `2.0` | Camera model (`"pinhole"`, `"fisheye"`, or deprecated `"thinlens"`), optional Genesis lens (`gs.options.ThinLens` or calibrated Kannala-Brandt `gs.options.FisheyeLens`), and aperture (for `"thinlens"`). Passing `lens=FisheyeLens(...)` selects `"fisheye"` and derives the field of view from the lens. |
 | `follow_entity_name` | `""` | Follow an entity, keeping the camera's orientation. `cam_pos` / `cam_lookat` are the camera's world pose while the entity stands at its default root pose, and the camera keeps that offset from the entity's position as it moves. |
 | `attach_entity_name`, `attach_link_name`, `attach_offset`, `attach_quat` | `""`, `""`, `None`, `None` | Mount the camera on a link. All four go together; the quaternion is wxyz. |
 | `debug` | `False` | A debug camera rasterizes even in a scene that uses the batch renderer. |
@@ -214,8 +214,8 @@ background composite with a non-zero `shadow_strength`.
 ### Surfaces
 
 What a body looks like is its `surface`, an `eden.options.surfaces` class: `DefaultSurfaceOptions`,
-`PlasticSurfaceOptions`, `MetalSurfaceOptions`, `BSDFSurfaceOptions`, `GlassSurfaceOptions` or
-`EmissionSurfaceOptions`. A Genesis `gs.surfaces.*` object is accepted too.
+`PlasticSurfaceOptions`, `MetalSurfaceOptions`, `BSDFSurfaceOptions`, `GlassSurfaceOptions`,
+`WaterSurfaceOptions` or `EmissionSurfaceOptions`. A Genesis `gs.surfaces.*` object is accepted too.
 
 ## Gaussian splats
 
@@ -415,8 +415,8 @@ After the build, `env.sensors["imu"].read()` returns the measured value (with no
 | `SensorOptions` field | Meaning |
 |---|---|
 | `sensor` | The Genesis sensor options (`gs.sensors.*`, or an Eden engine sensor). |
-| `attach_entity_name`, `attach_link_name` | The entity and link the sensor rides on. Empty for a static sensor. Eden resolves them into the sensor's `entity_idx` / `link_idx_local` at build. |
-| `track_link_names` | For sensors with a `track_link_idx` field: links to track, each `"entity"` (all its links) or `"entity/link"`. |
+| `attach_entity_name`, `attach_link_name` | The entity and link the sensor rides on. Empty for a static sensor. Eden resolves them at build into the anchor it hands `scene.add_sensor(anchor, options)`: the entity (its base link) or the named link. |
+| `track_link_names` | For sensors with a `track_link_idx` field: links to track, each `"entity"` (all its links) or `"entity/link"`. Eden writes them into `track_link_idx` as `gs.indices` selectors, which genesis-world prefers to raw link indices. |
 | `filter_link_names` | For contact sensors (`Contact`, `ContactForce`, and the taxels): counterpart links to ignore, same grammar. Refused on a sensor without `filter_link_idx`. |
 
 ### Sensor types
@@ -467,10 +467,6 @@ The skip turns itself off when any sensor sets Genesis' `delay` or `history_leng
 every simulation step. Set `update_sensors_every_substep=True` to update on every step unconditionally. Eden's audio
 sensors advance their per-step state outside this loop, so they keep time either way (see
 [Engine add-ons](engine-addons.md)).
-
-!!! warning "`scene.read_sensors()` raises in a scene with an Eden sensor"
-    Genesis' `scene.read_sensors()` / `entity.read_sensors()` label results through `gs.sensors.types`, which cannot
-    name a sensor defined outside Genesis. Read sensors through `env.sensors[name].read()` or `SensorRead` instead.
 
 ## The viewer and browser recordings
 

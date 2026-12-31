@@ -457,7 +457,7 @@ def _run_omniretarget(extra_args: list[str]) -> None:
         raise SystemExit(
             f"No human height for subject {sub_name!r} (from task '{task_name}'). Known subjects: {sorted(human_heights)}."
         )
-    smpl_scale = en.robots.G1Dofs29.metadata["robot_height"] / human_heights[sub_name]
+    smpl_scale = en.robots.G1Dofs29.metadata.robot_height / human_heights[sub_name]
     en.logger.info(f"Scale factor: {smpl_scale:.4f}")
 
     human_joints = preprocess_human_motion(human_joints, list(SMPLH_KEYPOINTS_NAME), toe_names, smpl_scale)

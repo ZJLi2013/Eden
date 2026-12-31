@@ -106,6 +106,7 @@ class NedoForceElements(Data, kind=DataKind.CONSTANT):
     edge_rest_length: qd.Tensor = field(qd.f32, shape=(FORCE_EDGES,))
     edge_material: qd.Tensor = field((qd.f32, 2), shape=(FORCE_EDGES,))
     tet_vertices: qd.Tensor = field((qd.i32, 4), shape=(FORCE_TETS,))
+    tet_volume: qd.Tensor = field(qd.f32, shape=(FORCE_TETS,))
     tet_pose: qd.Tensor = field((qd.f32, (3, 3)), shape=(FORCE_TETS,))
     tet_material: qd.Tensor = field((qd.f32, 3), shape=(FORCE_TETS,))
     spring_vertices: qd.Tensor = field((qd.i32, 2), shape=(FORCE_SPRINGS,))
@@ -152,6 +153,7 @@ class ForceSizes(Config):
     tet_arity: int = TET_ARITY
     spring_arity: int = SPRING_ARITY
     active_flag: int = PARTICLE_FLAG_ACTIVE
+    standalone_tets: bool = False
 
 
 class ForceTerms(Config):
@@ -473,6 +475,22 @@ def func_regularized_coulomb_scale(u_norm, eps_u):
 
 
 @qd.func
+def func_standalone_friction(mu, load, n, slip, eps):
+    """Negative gradient of standalone friction work, including the second tangent projection."""
+    tangent = slip - n.dot(slip) * n
+    distance = tangent.norm()
+    result = qd.Vector.zero(qd.f32, 3)
+    if distance > 0.0:
+        derivative = mu * load
+        if distance < eps:
+            ratio = distance / eps
+            derivative *= ratio * (2.0 - ratio)
+        gradient = derivative * (tangent / distance)
+        result = n.dot(gradient) * n - gradient
+    return result
+
+
+@qd.func
 def func_projected_isotropic_friction(mu, load, n, slip, eps_u):
     """Isotropic Coulomb friction force (``NW/rk:2426-2461``, the force without the Hessian): ``-mu N s(|u_t|) u_t``
     with ``u_t`` the slip ``slip`` projected onto the plane of the unit normal ``n`` and ``s`` the scale of
@@ -572,6 +590,20 @@ def func_edge_slots(
 
 
 @qd.func
+def _standalone_tet(x0, x1, x2, x3, pose, volume, mu, lam):
+    # Match the column expansion and force balance of NeDO's undamped solid.
+    deformation = qd.Matrix.cols([x1 - x0, x2 - x0, x3 - x0]) @ pose
+    cof = func_cofactor(deformation)
+    jac = deformation[0, 0] * cof[0, 0] + deformation[1, 0] * cof[1, 0] + deformation[2, 0] * cof[2, 0]
+    pressure = lam * (jac - 1.0 - mu / lam)
+    h = (volume * (mu * deformation + pressure * cof)) @ pose.transpose()
+    a = qd.Vector([h[0, 0], h[1, 0], h[2, 0]])
+    b = qd.Vector([h[0, 1], h[1, 1], h[2, 1]])
+    c = qd.Vector([h[0, 2], h[1, 2], h[2, 2]])
+    return a + b + c, -a, -b, -c
+
+
+@qd.func
 def func_tet_slots(
     sizes: qd.template(),
     terms: qd.template(),
@@ -588,21 +620,35 @@ def func_tet_slots(
     if qd.static(terms.tet):
         v = elements.tet_vertices[k]
         material = elements.tet_material[k]
-        f0, f1, f2, f3 = func_tet_forces(
-            pos[v[0], i_b],
-            pos[v[1], i_b],
-            pos[v[2], i_b],
-            pos[v[3], i_b],
-            pos_prev[v[0], i_b],
-            pos_prev[v[1], i_b],
-            pos_prev[v[2], i_b],
-            pos_prev[v[3], i_b],
-            elements.tet_pose[k],
-            material[0],
-            material[1],
-            material[2],
-            dt,
-        )
+        zero = qd.Vector.zero(qd.f32, 3)
+        f0, f1, f2, f3 = zero, zero, zero, zero
+        if qd.static(sizes.standalone_tets):
+            f0, f1, f2, f3 = _standalone_tet(
+                pos[v[0], i_b],
+                pos[v[1], i_b],
+                pos[v[2], i_b],
+                pos[v[3], i_b],
+                elements.tet_pose[k],
+                elements.tet_volume[k],
+                material[0],
+                material[1] + material[0],
+            )
+        else:
+            f0, f1, f2, f3 = func_tet_forces(
+                pos[v[0], i_b],
+                pos[v[1], i_b],
+                pos[v[2], i_b],
+                pos[v[3], i_b],
+                pos_prev[v[0], i_b],
+                pos_prev[v[1], i_b],
+                pos_prev[v[2], i_b],
+                pos_prev[v[3], i_b],
+                elements.tet_pose[k],
+                material[0],
+                material[1],
+                material[2],
+                dt,
+            )
         buffers.slot[base, i_b] = f0
         buffers.slot[base + 1, i_b] = f1
         buffers.slot[base + 2, i_b] = f2
@@ -656,6 +702,8 @@ def func_nedo_forces(
     particles_info: NedoParticlesInfo,
     elements: NedoForceElements,
     buffers: NedoForceBuffers,
+    gravity: qd.template() = None,
+    separate_gravity: qd.template() = False,
 ):
     """One force pass over every environment; see the module docstring. Writes ``buffers.slot`` and ``buffers.force``.
 
@@ -691,6 +739,8 @@ def func_nedo_forces(
         if qd.static(terms.inertia):  # noqa: SIM102 - a compile-time branch around a run-time one
             if not kinematic:
                 force = mass * (inertia_target[i_p, i_b] - pos[i_p, i_b]) / (dt * dt)
+                if qd.static(separate_gravity):
+                    force += mass * qd.cast(gravity[i_b], qd.f32)
         for j in range(elements.incidence_offsets[i_p], elements.incidence_offsets[i_p + 1]):
             force = force + buffers.slot[elements.incidence_slots[j], i_b]
         if qd.static(terms.body_contact):
@@ -734,14 +784,29 @@ class NedoForcePass:
         self_contact: Allocate ``buffers.self_contact``, which the self-contact module fills before each pass.
     """
 
-    def __init__(self, model: NedoModel, n_envs: int, *, body_contact: bool = False, self_contact: bool = False):
+    def __init__(
+        self,
+        model: NedoModel,
+        n_envs: int,
+        *,
+        body_contact: bool = False,
+        self_contact: bool = False,
+        standalone: bool = False,
+    ):
         if n_envs < 1:
             raise ValueError(f"NedoForcePass needs n_envs >= 1, got {n_envs}.")
         self.model = model
         self.has_body_contact = body_contact
         self.has_self_contact = self_contact
         self.default_terms = ForceTerms(body_contact=body_contact, self_contact=self_contact)
+        material = model.tet_materials[model.tet_force]
         self.sizes = ForceSizes(
+            standalone_tets=bool(
+                standalone
+                and len(material)
+                and not material[:, 2].any()
+                and np.all(material[:, 0] + material[:, 1] > 1e-6)
+            ),
             particles=model.particle_count,
             envs=n_envs,
             tris=len(model.tri_force),
@@ -790,7 +855,15 @@ class NedoForcePass:
         put(elements.edge_material, model.edge_bending_properties[edge])
         tet = model.tet_force
         put(elements.tet_vertices, model.tet_indices[tet])
-        put(elements.tet_pose, model.tet_poses[tet])
+        if self.sizes.standalone_tets:
+            # Subtract FP32 rest coordinates before promoting for the determinant
+            # and inverse. Recovering volume from a rounded inverse loses precision.
+            corners = model.particle_q[model.tet_indices[tet]]
+            dm = (corners[:, 1:] - corners[:, :1]).transpose(0, 2, 1).astype(np.float64)
+            put(elements.tet_volume, np.linalg.det(dm).astype(np.float32) / np.float32(6))
+            put(elements.tet_pose, np.linalg.inv(dm).astype(np.float32))
+        else:
+            put(elements.tet_pose, model.tet_poses[tet])
         put(elements.tet_material, model.tet_materials[tet])
         spring = model.spring_force
         put(elements.spring_vertices, model.spring_indices[spring])
@@ -835,14 +908,19 @@ class NedoForcePass:
                 f"body_contact={terms.body_contact or self.has_body_contact}, "
                 f"self_contact={terms.self_contact or self.has_self_contact})."
             )
-        kernel_nedo_forces(
-            self.sizes,
-            terms,
-            float(np.float32(dt)),
-            pos,
-            pos_prev,
-            inertia_target,
-            particles_info,
-            self.elements,
-            self.buffers,
-        )
+        # Evaluate the diagnostic force pass in the documented reduction order.
+        # Otherwise a fast-math compiler can reassociate the contact additions.
+        from eden.engine.solvers.nedo.collision.self_contact import without_fast_math
+
+        with without_fast_math():
+            kernel_nedo_forces(
+                self.sizes,
+                terms,
+                float(np.float32(dt)),
+                pos,
+                pos_prev,
+                inertia_target,
+                particles_info,
+                self.elements,
+                self.buffers,
+            )

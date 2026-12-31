@@ -30,7 +30,7 @@ is late for real). See :class:`~eden.extensions.deployment.utils.realtime_physic
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -389,7 +389,7 @@ class MujocoDeployment(DeploymentBase):
         return PDCommand.hold(self.default_dof_pos, self.default_dof_kp, self.default_dof_kd)
 
     @contextmanager
-    def _sim_exclusive(self) -> Iterator[None]:
+    def _sim_exclusive(self) -> Generator[None, None, None]:
         """Touch the simulator outside a command: excludes the asynchronous physics thread, if any.
 
         Lockstep physics steps only inside :meth:`send_payload`, on this thread, so there is

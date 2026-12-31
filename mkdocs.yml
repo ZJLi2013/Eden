@@ -167,6 +167,14 @@ nav:
           - Robots: guides/robots.md
           - Scenes, Objects and Terrains: guides/scenes-and-terrains.md
           - Physics and Solvers: guides/physics.md
+          - Standalone NeDO Inference: guides/nedo.md
+          - Recorded Garment Graph: guides/nedo-garment-graph.md
+          - Mochi Shells in Air: guides/aero-sheet.md
+          - Strong Shell and Air Coupling: guides/aero-strong.md
+          - Paper Flight and Landing Benchmarks: guides/aero-benchmarks.md
+          - Open Air Boundaries and Flow Sources: guides/aero-open-flow.md
+          - Rigid Bodies in Air: guides/aero-rigid.md
+          - Shells and Robots in Air: guides/aero-mixed.md
           - Sensors and Rendering: guides/sensors-and-rendering.md
           - Engine Add-ons: guides/engine-addons.md
       - Motion and Data:

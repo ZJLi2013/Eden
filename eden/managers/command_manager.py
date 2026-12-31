@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 from abc import abstractmethod
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 import torch
 
 from eden.managers.base import ConfigurableTermBase, FlatManagerBase
 from eden.options.managers.commands import CommandManagerOptions, CommandTermOptions
-from eden.utils.misc import mean_over_envs, sanitize_envs_idx
+from eden.utils.misc import is_env_mask, mean_over_envs, sanitize_envs_idx
 from eden.utils.registry import TermRegistry
 
 if TYPE_CHECKING:
@@ -30,6 +30,9 @@ class CommandTerm(ConfigurableTermBase[CommandTermOptions]):
 
     resampling_time_range: tuple[float, float] = None
     debug_vis: bool = False
+    #: Whether ``_resample_command`` safely handles an all-False bool mask without a host empty-selection
+    #: check. When True, ``_resample`` skips the ``idx.sum().item()`` GPU->CPU sync on bool masks.
+    _resample_accepts_empty_mask: ClassVar[bool] = False
 
     def __init__(self, env: EnvBase, options: CommandTermOptions):
         super().__init__(env=env, options=options)
@@ -77,20 +80,19 @@ class CommandTerm(ConfigurableTermBase[CommandTermOptions]):
         self._update_command()
 
     def _resample(self, envs_idx: slice | torch.Tensor) -> None:
-        # NOTE: this runs at least once per command term per control step — `compute()` always
-        # resamples, and the auto-reset path comes back here whenever an env terminates — and both
-        # hand it a bool mask. On one it costs ONE GPU→CPU sync: the count behind the
-        # empty-selection early-out (`sanitize_envs_idx` -> `idx.sum().item()`), which is what lets
-        # every `_resample_command` assume a non-empty selection. The rest is sync-free on purpose:
-        # a bool mask used as an index is sized on the host, a sync per gather or write, where
-        # `torch.where` and `add_(mask)` stay on the device.
-        envs_idx, n_envs = sanitize_envs_idx(envs_idx, self.num_envs, return_n_envs=True)
-        if n_envs == 0:
-            return
-        # One shape for `_resample_command` whatever reached here, and a fresh tensor, so an
-        # implementation can never write into the caller's `reset_buf`.
-        envs_mask = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
-        envs_mask[envs_idx] = True
+        # When the term's ``_resample_command`` safely handles an all-False bool mask (pure
+        # ``torch.where`` / masked fills, no host-gated side effects), skip the ``idx.sum().item()``
+        # GPU->CPU sync that the empty-selection early-out otherwise pays every control step.
+        if self._resample_accepts_empty_mask and is_env_mask(envs_idx):
+            envs_mask = envs_idx.clone()
+        else:
+            envs_idx, n_envs = sanitize_envs_idx(envs_idx, self.num_envs, return_n_envs=True)
+            if n_envs == 0:
+                return
+            # One shape for `_resample_command` whatever reached here, and a fresh tensor, so an
+            # implementation can never write into the caller's `reset_buf`.
+            envs_mask = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+            envs_mask[envs_idx] = True
 
         new_time_left = torch.empty_like(self.time_left).uniform_(*self.resampling_time_range)
         self.time_left.copy_(torch.where(envs_mask, new_time_left, self.time_left))
@@ -223,6 +225,8 @@ COMMAND_TERM_REGISTRY = TermRegistry("COMMAND_TERM", CommandTerm, populated_by=(
 
 
 class CommandManager(FlatManagerBase[CommandManagerOptions]):
+    """Manages active command terms, their resampling schedules, and per-step command updates."""
+
     _registry = COMMAND_TERM_REGISTRY
 
     def __init__(self, env: EnvBase, options: CommandManagerOptions):

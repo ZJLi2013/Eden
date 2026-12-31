@@ -8,7 +8,7 @@ themselves are on the [learning options page](options/learning.md).
 
 ## Policy export
 
-`eden export` writes `policy.onnx`, `policy.pt` (TorchScript) and `policy_spec.json` for a runtime outside Eden.
+`eden export` writes `policy.onnx` and `policy_spec.json` for a runtime outside Eden.
 See the [policy export guide](../guides/policy-export.md).
 
 ::: eden.learning.export

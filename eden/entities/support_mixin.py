@@ -1,10 +1,10 @@
-"""Support-surface extraction mixin for placement queries (Taichi/Quadrants kernels).
+"""Support-surface extraction mixin for placement queries (Quadrants kernels).
 
 :class:`SupportSurfaceMixin` extracts horizontal support polygons from an entity's
 collision meshes and answers placement queries (see ``RigidEntity.place_on_to`` and
 the samplers in :mod:`eden.managers.terms.events.placement`).
 
-Gotcha: this module uses ``@qd.kernel`` (Quadrants/Taichi), so
+Gotcha: this module uses ``@qd.kernel`` (Quadrants), so
 ``from __future__ import annotations`` **cannot** be used here — it would turn the
 kernel's type annotations into strings and break kernel compilation.
 """
@@ -23,7 +23,6 @@ from genesis.utils.geom import trans_quat_to_T
 from genesis.engine.entities.base_entity import Entity
 from genesis.engine.solvers.rigid.collider import func_broad_phase
 from genesis.engine.solvers.rigid.collider.data import ColliderInfo, ColliderState
-from genesis.engine.solvers.rigid.constraint.data import ConstraintState
 from genesis.engine.solvers.rigid.data import DynInfo, DynState, RigidInfo
 from eden.utils.geom import transform_by_R
 from eden.utils.mesh import (
@@ -46,7 +45,6 @@ PLACEMENT_MARGIN = 0.01
 def _kernel_broad_phase(
     dyn_state: DynState,
     collider_state: ColliderState,
-    constraint_state: ConstraintState,
     dyn_info: DynInfo,
     rigid_info: RigidInfo,
     collider_info: ColliderInfo,
@@ -59,20 +57,21 @@ def _kernel_broad_phase(
     ``func_broad_phase`` is a ``@qd.func`` since https://github.com/Genesis-Embodied-AI/Genesis/pull/3433, so it can
     only be called from inside a kernel, and Genesis' own kernel around it (``kernel_detection``) runs the narrow phase
     too. The broad phase pairs the links whose boxes overlap, which it computes from their boxes in the link frame
-    (``links_init_aabb_*``), then the geoms of those links whose world boxes (``dyn_state.geoms.aabb_*``) and, for two
-    convex geoms, rest-pose boxes moved with them (``geoms_init_AABB``) overlap. ``RigidEntity.place_on_to`` inflates
+    (``links_aabb0_*``), then the geoms of those links whose world boxes (``dyn_state.geoms.aabb_*``) and, for two
+    convex geoms, rest-pose boxes moved with them (``geoms_AABB0``) overlap. ``RigidEntity.place_on_to`` inflates
     all three by ``PLACEMENT_MARGIN`` and puts them back afterwards. The argument list mirrors the ``func_broad_phase``
     call in Genesis' ``func_detection``.
     """
     func_broad_phase(
+        None,
         dyn_state,
         collider_state,
-        constraint_state,
         dyn_info,
         rigid_info,
         collider_info,
         rigid_config,
         collider_config,
+        False,
         errno,
     )
 

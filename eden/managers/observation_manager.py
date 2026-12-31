@@ -126,7 +126,7 @@ class _ObservationTermFields(ConfigurableMixin):
         Not the configured ``scale`` option: a vector is resolved to a device tensor, and anything that
         multiplies out to identity — the scalar ``1.0`` *or* an all-ones vector — resolves to ``None``,
         meaning the manager skips the multiply entirely. ``None`` before the term is built into a group.
-        Mirrors :attr:`~eden.managers.terms.actions.joint_actions.JointAction.effective_scale`.
+        Mirrors :attr:`~eden.managers.terms.actions.joint_actions._JointPDControllerBase.effective_scale`.
         """
         return self._resolved_scale
 
@@ -241,13 +241,14 @@ def _format_settings(settings: dict[str, int | bool]) -> str:
 
 
 class ObservationManager(ManagerBase[ObservationManagerOptions]):
+    """Manages named observation groups, per-term modifiers/noise/clipping/scaling, and history buffers."""
+
     _registry = OBSERVATION_TERM_REGISTRY
 
     def __init__(self, env: EnvBase, options: ObservationManagerOptions):
         super().__init__(env=env, options=options)
 
         self._group_obs_dim: dict[str, tuple[int, ...] | list[tuple[int, ...]]] = dict()
-        self._obs_buffer: dict[str, torch.Tensor | dict[str, torch.Tensor]] | None = None
 
         for group_name, group_term_dims in self._group_obs_term_dim.items():
             if self._group_obs_options[group_name].concatenate_terms:
@@ -468,10 +469,12 @@ class ObservationManager(ManagerBase[ObservationManagerOptions]):
         resolved = _resolve_term_scale(
             term_name, group_name, scale, self._group_obs_term_raw_dim[group_name][index], self._env.device
         )
-        term._resolved_scale = resolved
-        # Assignment on an options model is not validated (``validate_assignment`` is off), so normalize to
-        # the declared ``float | list[float]`` rather than letting a tuple survive into the options.
+        # Write the options copy first: if ``term._options`` is locked, this raises before ``_resolved_scale`` is
+        # updated so the running manager and options can never diverge. Assignment on an options model is not
+        # validated (``validate_assignment`` is off), so normalize to ``float | list[float]`` rather than letting a
+        # tuple survive into the options.
         term._options.scale = float(scale) if isinstance(scale, (int, float)) else [float(v) for v in scale]
+        term._resolved_scale = resolved
 
     def _assert_history_not_started(self, group_name: str, term_name: str) -> None:
         """Refuse a post-compute retune that would splice two scales into one history window.
@@ -569,11 +572,14 @@ class ObservationManager(ManagerBase[ObservationManagerOptions]):
         # overwritten) to avoid pinning tensors.
         self._raw_cache.clear()
         obs_buffer: dict[str, torch.Tensor | dict[str, torch.Tensor]] = dict()
-        # One pass for `compute_once` (ManagerBase): terms share an intermediate within it, across groups too.
-        with self.compute_pass():
-            for group_name in self._group_obs_term_names:
-                obs_buffer[group_name] = self.compute_group(group_name, update_history)
-        self._obs_buffer = obs_buffer
+        try:
+            with self.compute_pass():
+                for group_name in self._group_obs_term_names:
+                    obs_buffer[group_name] = self.compute_group(group_name, update_history)
+        finally:
+            # Raw frames may alias live actions and commands. Leaving those aliases reachable after
+            # warmup makes the graded graph watch temporary cache entries as persistent inputs.
+            self._raw_cache.clear()
         return obs_buffer
 
     def compute_group(self, group_name: str, update_history: bool = False) -> torch.Tensor | dict[str, torch.Tensor]:

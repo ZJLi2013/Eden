@@ -1,7 +1,6 @@
 """The SIMPLER demonstrators on the real WidowX scenes: a robot with its own fingers, driven at 5 Hz.
 
-One cube-stacking build and one ``simpler_put_eggplant_in_basket`` build (two envs each, MPR collision — see
-``docs/guides/scripted-demos.md`` on GJK) serve the tests.
+One cube-stacking build and one ``simpler_put_eggplant_in_basket`` build (two envs each) serve the tests.
 """
 
 from __future__ import annotations
@@ -28,7 +27,6 @@ TASK = "simpler_stack_green_cube_on_yellow_cube"
 def env():
     config = TASK_REGISTRY.build(TASK)
     config.env_options.num_envs = 2
-    config.env_options.use_gjk_collision = False
     return build_env(config, reset=True)
 
 
@@ -118,7 +116,6 @@ def test_a_held_cube_is_not_judged_dropped_while_the_lagging_hand_lifts_it(contr
 def sink_env():
     config = TASK_REGISTRY.build("simpler_put_eggplant_in_basket")
     config.env_options.num_envs = 2
-    config.env_options.use_gjk_collision = False
     return build_env(config, reset=True)
 
 

@@ -1,27 +1,22 @@
-"""Miscellaneous helpers (env-index sanitization, entity resolution, hashing, snake_case, key loading, paths)."""
+"""Miscellaneous helpers (env-index sanitization, entity resolution, hashing, snake_case, paths)."""
 
 import datetime
 import functools
-import glob
 import hashlib
 import os
 import re
 import reprlib
 import socket
 import subprocess
-import sys
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from importlib import metadata
+from importlib import metadata, util as importlib_util
 from typing import Any
 
 import numpy as np
 import torch
 
-# Top-level self-import, safe because `en.*` attributes are only read at call time -- same
-# pattern as eden.utils.configs. `import eden` does not import this module at all.
-import eden as en
 from eden.utils.distribution import direct_url_record, editable_checkout, get_eden_version
 
 
@@ -260,7 +255,7 @@ def _shared_ids(mask: torch.Tensor) -> torch.Tensor | None:
 
 
 @contextmanager
-def sharing_env_indices(envs_idx) -> Iterator[None]:
+def sharing_env_indices(envs_idx) -> Generator[None, None, None]:
     """Take a bool ``envs_idx`` mask's ids once, for every :func:`env_indices` call on it inside.
 
     The auto-reset hands the same ``reset_buf`` to the scene reset, every RESET event and every
@@ -443,19 +438,6 @@ def invert_segmentation_idx_dict(segmentation_idx_dict: dict) -> dict[int, list[
         entity_idx = scene_elem[0] if isinstance(scene_elem, (list, tuple)) else scene_elem
         entity_seg_ids.setdefault(entity_idx, []).append(seg_idx)
     return entity_seg_ids
-
-
-def verify_file_hash(path: str, expected_hash: str) -> bool:
-    """Verify file integrity using SHA256."""
-    if not os.path.exists(path):
-        return False
-
-    sha256_hash = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(4096), b""):
-            sha256_hash.update(chunk)
-
-    return sha256_hash.hexdigest() == expected_hash
 
 
 def string_to_sha256_hex(text: str) -> str:
@@ -661,14 +643,6 @@ def sanitize_run_name(run_name: str) -> str:
     return _RUN_NAME_UNSAFE.sub("-", run_name.strip()).strip("-")[:64]
 
 
-def create_symlink(src, dst):
-    if not os.path.exists(src):
-        raise FileNotFoundError(f"[*] {src} not found")
-    if os.path.islink(dst):
-        os.remove(dst)
-    os.symlink(src, dst)
-
-
 def get_eden_working_tree_dirty() -> bool | None:
     """Return whether the eden source tree has uncommitted changes, for run provenance.
 
@@ -708,57 +682,6 @@ def _working_tree_dirty(root: str) -> bool | None:
     except Exception:
         return None
     return bool(status.strip())
-
-
-def set_api_keys_from_files():
-    """Load API keys from ``eden/generators/keys/`` into environment variables.
-
-    Reads all ``*.key`` files from the ``eden/generators/keys/`` directory,
-    extracts the API key from each file, and sets them as environment variables.
-
-    The environment variable name is the filename without its extension, upper-cased:
-    a file named 'my_api.key' sets an environment variable named 'MY_API'.
-    """
-    keys_directory = os.path.join(os.path.dirname(os.path.dirname(__file__)), "generators", "keys")
-    key_files_pattern = os.path.join(keys_directory, "*.key")
-
-    if not os.path.isdir(keys_directory):
-        # No keys directory is the normal state for most installs.
-        en.logger.debug(f"No API keys directory at {keys_directory}; nothing to load.")
-        return
-
-    key_files = glob.glob(key_files_pattern)
-
-    if not key_files:
-        en.logger.debug(f"No API key files found in {keys_directory}")
-        return
-
-    for key_file_path in key_files:
-        try:
-            # Derive the API name from the filename
-            # e.g., /path/to/eden/generators/keys/some_api_name.key -> some_api_name
-            base_name = os.path.basename(key_file_path)
-            api_name_parts = base_name.split(".")[:-1]  # Remove .key extension
-            api_name = "_".join(api_name_parts)
-
-            if not api_name:
-                en.logger.warning(f"Could not derive API name from file: {key_file_path}")
-                continue
-
-            # The environment variable name (e.g., SOME_API_NAME)
-            env_var_name = f"{api_name.upper()}"
-
-            with open(key_file_path, "r") as f:
-                api_key = f.read().strip()
-
-            if api_key:
-                os.environ[env_var_name] = api_key
-                en.logger.info(f"Set environment variable: {env_var_name}")
-            else:
-                en.logger.warning(f"API key file is empty: {key_file_path}")
-
-        except Exception as e:
-            en.logger.error(f"Error processing file {key_file_path}: {e}")
 
 
 def list_host_ips():
@@ -850,37 +773,22 @@ def get_cache_dir(*parts: str) -> str:
     return os.path.join(root, "eden", *parts)
 
 
-def get_gs_assets_dir():
-    # Resolve the actual Genesis package root (e.g. .../site-packages/genesis)
-    # instead of matching arbitrary nested paths that merely contain "genesis".
-    try:
-        genesis_module = __import__("genesis")
-        genesis_dir = os.path.dirname(os.path.abspath(genesis_module.__file__))
-        assets_dir = os.path.join(genesis_dir, "assets")
-        if os.path.isdir(assets_dir):
-            return assets_dir
-    except Exception:
-        pass
-
-    # Fallback: recover package root from sys.path entries that may include
-    # nested paths like ".../genesis/ext/.../bin".
-    for path in sys.path:
-        normalized_path = os.path.abspath(path)
-        marker = f"{os.sep}genesis{os.sep}"
-        if marker in normalized_path:
-            genesis_root = normalized_path.split(marker, 1)[0] + marker.rstrip(os.sep)
-        elif os.path.basename(normalized_path) == "genesis":
-            genesis_root = normalized_path
-        else:
-            continue
-
-        assets_dir = os.path.join(genesis_root, "assets")
-        if os.path.isdir(assets_dir):
-            return assets_dir
+def get_gs_assets_dir() -> str:
+    """Return the path to the installed ``genesis`` package's ``assets`` directory without importing Genesis."""
+    spec = importlib_util.find_spec("genesis")
+    if spec is not None:
+        roots: list[str] = []
+        if spec.origin is not None:
+            roots.append(os.path.dirname(os.path.abspath(spec.origin)))
+        if spec.submodule_search_locations:
+            roots.extend(os.path.abspath(loc) for loc in spec.submodule_search_locations)
+        for root in roots:
+            assets_dir = os.path.join(root, "assets")
+            if os.path.isdir(assets_dir):
+                return assets_dir
 
     raise FileNotFoundError(
-        "Could not locate the Genesis 'assets' directory. "
-        "Tried resolving it via the 'genesis' package location and entries in sys.path."
+        "Could not locate the Genesis 'assets' directory from the installed 'genesis' package spec."
     )
 
 

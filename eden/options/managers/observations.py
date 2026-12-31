@@ -4,6 +4,7 @@ import difflib
 from collections.abc import Collection
 from typing import Any, ClassVar, Literal, TYPE_CHECKING
 
+from pydantic import Field
 from genesis.typing import Vec2FType
 from eden.options._metadata import OPTION_METADATA_KEYS
 from eden.options.options import DynamicConfigurableOptions
@@ -137,7 +138,7 @@ class ObservationGroupOptions(DynamicConfigurableOptions):
 
     if TYPE_CHECKING:
         # NOTE: these will be set automatically in the observation manager
-        terms: dict[str, ObservationTermOptions]
+        terms: dict[str, ObservationTermOptions] = Field(default_factory=dict)
 
     def _adopt_terms(self, only: Collection[str] | None = None) -> None:
         """Take ownership of the term options handed to this group.

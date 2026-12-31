@@ -1,5 +1,6 @@
-from typing import TYPE_CHECKING, Annotated, ClassVar, Literal
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal
 
+import genesis as gs
 import numpy as np
 from genesis.constants import STRUCTURE
 from genesis.typing import NonNegativeFloat, PositiveFloat, ValidFloat
@@ -8,7 +9,7 @@ from pydantic import Field, StrictBool
 from eden.engine.solvers.mochi.materials.base import Base
 
 if TYPE_CHECKING:
-    pass
+    from eden.engine.solvers.mochi.mochi_soft_entity import MochiSoftEntity  # noqa: F401
 
 RodColliderType = Literal["auto", "point_cloud", "none"]
 
@@ -74,9 +75,21 @@ class Rod(Base["MochiSoftEntity"]):
     linear_rotational_inertia: NonNegativeFloat | None = None
     mass_damping: NonNegativeFloat = 0.0
     stiffness_damping: NonNegativeFloat = 0.0
+    axial_collapse_barrier_scale: NonNegativeFloat = 1e-3
+    """Dimensionless scale of the axial collapse barrier `k * max(lambda^-2 - 1, 0)^3` with stiffness
+    `k = axial_collapse_barrier_scale * axial_stiffness`, guarding against segment collapse under compression.
+    Set to 0 to disable. Default is 1e-3."""
     collider_type: RodColliderType = "auto"
     self_contact: StrictBool = False
     self_contact_exclusion_ratio: Annotated[ValidFloat, Field(gt=1.0)] = 1.5
+
+    def model_post_init(self, context: Any) -> None:
+        super().model_post_init(context)
+        if self.boundary_subsampling_density < 1.0:
+            gs.raise_exception(
+                "`boundary_subsampling_density` < 1.0 is not supported on Mochi Rod materials: rods place contact "
+                "samples along their centerline segments rather than a triangular surface mesh."
+            )
 
     def resolve(self, radius):
         """Stiffnesses and inertia per unit length of a circular cross-section of the given radius; overrides win."""

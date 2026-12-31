@@ -2,7 +2,8 @@
 
 Run as ``python -m tests.support.step_syncs TASK [--wrap] [--num-envs N]`` from the repo root; prints
 one line, ``RESULT {"task": ..., "wrap": ..., "counts": [...], "sites": {...}}``: the syncs of each of
-5 steps after 5 of warm-up, four envs timing out in every one so the reset path runs, and the call
+5 steady-state steps after warm-up (at least 5 steps, and past CUDA-graph capture + validation when
+``env_options.cuda_graph_options`` is enabled), four envs timing out in every one so the reset path runs, and the call
 sites they came from (the innermost Eden or Genesis frame of each). A process of its own because the
 test suite initialises Genesis on ``gs.cpu``, where nothing syncs, and Genesis cannot be
 re-initialised in-process.
@@ -78,8 +79,11 @@ def main(task: str, *, wrap: bool = False, num_envs: int = 16) -> None:
 
     warnings.showwarning = record
     warnings.simplefilter("always")
+    cg = env.env_options.cuda_graph_options
+    # Steady-state syncs: finish first-call caches and, when CUDA graphs are enabled, eager warmup + capture + validation.
+    warmup = max(5, cg.warmup_steps + cg.validation_steps + 1) if cg is not None else 5
     with torch.inference_mode():
-        for _ in range(5):  # first-call reads (cached index ranges, lengths) are not per-step costs
+        for _ in range(warmup):
             step()
         sites.clear()
         counts = [step() for _ in range(5)]

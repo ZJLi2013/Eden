@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Generator, Sequence
 
     from eden.extensions.scripted_demos.routines import Routine
     from eden.extensions.scripted_demos.tools import Footprint, Motion, Outcome, Tools
@@ -323,7 +323,7 @@ def _placed(item: Footprint, goal: Goal, centre: np.ndarray, top: float, target:
 
 
 def _aim(
-    goal: Goal, target: Footprint | None, item: Footprint, centre: np.ndarray, others: list[Footprint] = ()
+    goal: Goal, target: Footprint | None, item: Footprint, centre: np.ndarray, others: Sequence[Footprint] = ()
 ) -> np.ndarray:
     """Where in a container goal the object's centre goes: ``centre`` for any other goal.
 

@@ -31,33 +31,34 @@ def test_nyx_extra_is_platform_gated():
 
 
 def test_nyx_extra_floors_the_bridge_plugin_at_the_first_release_admitting_the_pinned_genesis():
-    """Every plugin before 0.1.12 declares `genesis-world < 1.5.0` and reads render state that 1.5.0 moved.
+    """Every plugin before 0.2.1 declares `genesis-world < 1.7.0`.
 
     uv resolves ONE universal lockfile, so one of those makes `uv sync` fail for every user rather than only for the
-    ones who asked for the extra. 0.1.12 declares `genesis-world ~= 1.5.0`, and `examples/recipes/mochi/_nyx.py`
+    ones who asked for the extra. 0.2.1 declares `genesis-world ~= 1.7.0`, and `examples/recipes/mochi/_nyx.py`
     patches its internals by name.
     """
     plugin = _nyx_requirements()["gs-nyx-plugin"].specifier
-    assert not plugin.contains("0.1.10")
-    assert plugin.contains("0.1.12")
+    assert not plugin.contains("0.1.13")
+    assert not plugin.contains("0.2.0")
+    assert plugin.contains("0.2.1")
 
 
 def test_nyx_extra_floors_the_renderer_at_the_one_the_plugin_pins():
-    """gs-nyx-plugin 0.1.12 pins `gs-nyx==0.1.12`; every earlier renderer pairs only with a plugin capped below 1.5.
+    """gs-nyx-plugin 0.2.1 pins `gs-nyx==0.2.1`; every earlier renderer pairs only with a plugin capped below 1.7.
 
     0.1.4 and 0.1.5 also reflect more environment light than a surface receives, so an unfloored extra would resolve
     to a renderer that washes out every scene with an environment map should the plugin ever loosen its pin.
     """
     nyx = _nyx_requirements()["gs-nyx"].specifier
-    for old in ("0.1.4", "0.1.5", "0.1.9", "0.1.11"):
+    for old in ("0.1.4", "0.1.5", "0.1.12", "0.2.0"):
         assert not nyx.contains(old), old
-    assert nyx.contains("0.1.12")
+    assert nyx.contains("0.2.1")
 
 
 def test_nyx_extra_is_capped_below_the_next_minor():
     """A new minor of a private-API-coupled bridge is opt-in, not an automatic upgrade."""
     for name, req in _nyx_requirements().items():
-        assert not req.specifier.contains("0.2.0"), name
+        assert not req.specifier.contains("0.3.0"), name
 
 
 # `tool.uv.required-environments` spelled out as environments a marker can be evaluated
@@ -194,10 +195,27 @@ def test_the_release_refuses_what_the_checkout_installs_and_the_wheel_would_not(
         "foo ([tool.uv] dev-dependencies)",
         "genesis-world (group 'dev')",
     ]
-    # Today's pin: genesis-world comes from PyPI and nothing overrides it
-    assert module.swapped_requirements(_load_pyproject()) == (
-        ["genesis-world ([tool.uv.sources])"] if _genesis_source() else []
+    # Today's pin: only intentional genesis-world source/override entries (if any) are allowed.
+    real_pyproject = _load_pyproject()
+    expected = []
+    if _genesis_source():
+        expected.append("genesis-world ([tool.uv.sources])")
+    pinned_genesis = next(
+        Requirement(req)
+        for req in real_pyproject["project"]["dependencies"]
+        if Requirement(req).name.lower().replace("_", "-") == "genesis-world"
     )
+    genesis_overrides = [
+        Requirement(req)
+        for req in real_pyproject.get("tool", {}).get("uv", {}).get("override-dependencies", ())
+        if Requirement(req).name.lower().replace("_", "-") == "genesis-world"
+    ]
+    if genesis_overrides:
+        assert len(genesis_overrides) == 1
+        assert genesis_overrides[0].url is None
+        assert genesis_overrides[0].specifier == pinned_genesis.specifier
+        expected.append("genesis-world ([tool.uv] override-dependencies)")
+    assert module.swapped_requirements(real_pyproject) == sorted(expected)
 
 
 def _genesis_source() -> str | None:

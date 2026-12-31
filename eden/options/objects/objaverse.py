@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import ClassVar
 
-from eden.options.entities import EntityOptions
+from eden.options.entities import EntityOptions, MetadataOptions
 from eden.utils.registry import VariantRegistry
 
 OBJAVERSE_OBJECTS_REGISTRY = VariantRegistry("OBJAVERSE_OBJECTS")
@@ -30,7 +30,7 @@ class ObjaverseObjectOptions(EntityOptions):
     _base_name: ClassVar[str] = ""
     _default_variant: ClassVar[int] = 0
 
-    metadata: ClassVar[dict] = {}
+    metadata: ClassVar[MetadataOptions] = MetadataOptions()
 
     def __init__(self, variant: int | None = None, **kwargs):
         if variant is None:

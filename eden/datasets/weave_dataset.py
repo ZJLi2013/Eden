@@ -64,8 +64,6 @@ WEAVE_OBJECTS: tuple[str, ...] = (
     "woodchair",
 )
 
-WEAVE_FRAMERATE = 50.0
-
 _BODY_JOINTS: tuple[str, ...] = (
     "left_hip_pitch",
     "right_hip_pitch",

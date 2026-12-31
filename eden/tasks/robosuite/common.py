@@ -27,6 +27,7 @@ from eden.managers.modifiers.observations.noise import UniformNoise
 from eden.managers.terms.actions.binary_actions import BinaryJointController
 from eden.managers.terms.actions.task_space_actions import DifferentialIKController
 from eden.options.camera import CameraOptions, CamerasOptions
+from eden.options.envs import CudaGraphOptions
 from eden.options.entities import BaseEntityOptions, BoxOptions, PlaneOptions
 from eden.options.learning.rsl_rl import (
     RslRlActorOptions,
@@ -168,6 +169,7 @@ def robosuite_env_options(
         max_collision_pairs=40,
         multiplier_collision_broad_phase=12,
         enable_multi_contact=True,
+        cuda_graph_options=CudaGraphOptions(require_cuda=False),
     )
     options.update(overrides)
     return EnvOptions(**options)

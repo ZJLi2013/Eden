@@ -186,13 +186,20 @@ class ConfigurableMixin(Generic[T]):
             retired.update(base.__dict__.get("_retired_params") or {})
         cls._retired_params = MappingProxyType(retired)
         if "_options_class_" not in cls.__dict__:
-            for base in getattr(cls, "__orig_bases__", ()):
+            for base in cls.__dict__.get("__orig_bases__", ()):
                 origin = getattr(base, "__origin__", None)
                 if origin is not None and issubclass(origin, ConfigurableMixin):
                     args = get_args(base)
-                    if args and not isinstance(args[0], TypeVar):
-                        cls._options_class_ = args[0]
-                        break
+                    if not args:
+                        continue
+                    arg = args[0]
+                    if isinstance(arg, TypeVar):
+                        default = getattr(arg, "__default__", None)
+                        if not isinstance(default, type):
+                            continue
+                        arg = default
+                    cls._options_class_ = arg
+                    break
 
     def __init__(self, options: T) -> None:
         self._uid = gs.UID()
@@ -478,7 +485,7 @@ class ConfigurableFuncWrapperMixin(ConfigurableMixin[T]):
         } - cls._manager_injected_params
 
     @classmethod
-    def _build_config_dict(cls, func: FunctionType = None, **kwargs) -> dict:
+    def _build_config_dict(cls, func: FunctionType | None = None, **kwargs) -> dict:
         if "name" in kwargs:
             raise ValueError("The 'name' parameter is reserved and cannot be used.")
         # Guarded rather than left to ``func.__name__``: a term *name* where the function belongs

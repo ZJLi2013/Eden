@@ -2,7 +2,8 @@
 
 :class:`EntityOptions` describes an entity to add to the scene (file/morph, default root
 pose, material). ``PrimitiveOptions`` is an abstract base — use its concrete subclasses
-(``BoxOptions`` / ``SphereOptions`` / ``CylinderOptions`` / ``PlaneOptions``) for rigid
+(``BoxOptions`` / ``SphereOptions`` / ``CylinderOptions`` / ``CapsuleOptions`` /
+``EllipsoidOptions`` / ``PlaneOptions``) for rigid
 primitives. For deformables, position/orientation are baked in via ``default_root_pos``
 and ``default_root_quat`` (the runtime ``ParticleEntity.set_pos`` / ``set_quat`` raise).
 :class:`GroupedEntityOptions` supports heterogeneous batching of entities that share a
@@ -15,13 +16,22 @@ import copy
 import functools
 from collections.abc import Mapping
 from types import MappingProxyType
-from typing import ClassVar, Literal, TypeAlias
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal, TypeAlias
 
 import genesis as gs
 import numpy as np
 from genesis.options.morphs import Morph
-from genesis.typing import FArrayType, PositiveVec2FType, UnitVec3FType, UnitVec4FType, Vec2FType, Vec3FType
-from pydantic import Field, field_validator
+from genesis.typing import (
+    FArrayType,
+    PositiveFloat,
+    PositiveVec2FType,
+    PositiveVec3FType,
+    UnitVec3FType,
+    UnitVec4FType,
+    Vec2FType,
+    Vec3FType,
+)
+from pydantic import AfterValidator, BeforeValidator, Field, field_validator
 
 from eden.engine.solvers.mochi.morphs import Rod
 from eden.options.actuators import ActuatorSpecOptions
@@ -154,12 +164,9 @@ RIGID_CONSTRAINT_FIELD_NAMES = (
     "default_geoms_friction_rolling",
 )
 
-# Rigid-entity fields the MochiSolver has no counterpart for. It never reads a DOF force range or
-# friction loss and has no constraint solver, so accepting these would silently do nothing.
-MOCHI_RIGID_UNSUPPORTED_FIELD_NAMES = (
-    "default_dofs_frictionloss",
-    "default_dofs_force_limits",
-) + RIGID_CONSTRAINT_FIELD_NAMES
+# Rigid-entity fields the MochiSolver has no counterpart for. It never reads a DOF force range and
+# has no constraint solver, so accepting these would silently do nothing.
+MOCHI_RIGID_UNSUPPORTED_FIELD_NAMES = ("default_dofs_force_limits",) + RIGID_CONSTRAINT_FIELD_NAMES
 
 # What a ``GroupedEntityOptions`` variant may hold besides its morph. A variant "holds" a value when it
 # differs from the field's ``BaseEntityOptions`` default, whether passed in or its catalog class's default: not
@@ -214,10 +221,78 @@ def _has_own_value(options: BaseEntityOptions, name: str) -> bool:
     return getattr(options, name) != _unconfigured(name)
 
 
+# MuJoCo / Genesis default impedance parameters (dmin, dmax, width, mid, power) used when a
+# caller passes the 2-tuple ``(timeconst, dampratio)`` shorthand for ``sol_params``.
+DEFAULT_SOLIMP: tuple[float, float, float, float, float] = (0.9, 0.95, 0.001, 0.5, 2.0)
+
+_SOL_PARAMS_ERROR = (
+    "sol_params must be a 2-tuple (timeconst, dampratio) or a 7-tuple "
+    "(timeconst, dampratio, dmin, dmax, width, mid, power)"
+)
+
+
+def _extract_sol_params_items(value: Any) -> tuple[Any, ...] | None:
+    """Return elements from a tuple, list, or 1-D array/tensor; raise on N-D arrays/tensors."""
+    if isinstance(value, (tuple, list)):
+        return tuple(value)
+    # Duck-type array/tensor (np.ndarray, torch.Tensor) without importing torch eagerly at options import time.
+    ndim = getattr(value, "ndim", None)
+    if isinstance(ndim, int) and hasattr(value, "tolist"):
+        if ndim != 1:
+            raise ValueError(f"{_SOL_PARAMS_ERROR}, got {ndim}-D {type(value).__name__}: {value!r}.")
+        return tuple(value.tolist())
+    return None
+
+
+def _expand_sol_params_before(value: object) -> object:
+    """Expand a 2-element sequence ``(timeconst, dampratio)`` to 7 elements using :data:`DEFAULT_SOLIMP`."""
+    items = _extract_sol_params_items(value)
+    if items is None:
+        return value
+    if len(items) == 2:
+        return (*items, *DEFAULT_SOLIMP)
+    if len(items) == 7:
+        return items
+    raise ValueError(f"{_SOL_PARAMS_ERROR}, got {len(items)} values: {value!r}.")
+
+
+def _expand_sol_params_after(
+    value: tuple[float, float] | tuple[float, float, float, float, float, float, float],
+) -> tuple[float, float, float, float, float, float, float]:
+    """Ensure any 2-tuple coerced by Pydantic from another iterable still expands to a 7-tuple."""
+    if len(value) == 2:
+        return (value[0], value[1], *DEFAULT_SOLIMP)
+    return value
+
+
+def normalize_sol_params(value: object) -> tuple[float, float, float, float, float, float, float]:
+    """Normalize a 2-tuple ``(timeconst, dampratio)`` or 7-tuple of solver params to a 7-tuple of floats.
+
+    Accepts a 2- or 7-element ``tuple``, ``list``, or 1-D array/tensor (``np.ndarray`` / ``torch.Tensor``);
+    2-element inputs are expanded with :data:`DEFAULT_SOLIMP`. Raises :class:`ValueError` on any other
+    shape, length, or type.
+    """
+    items = _extract_sol_params_items(value)
+    if items is None:
+        raise ValueError(f"{_SOL_PARAMS_ERROR}, got {type(value).__name__}: {value!r}.")
+    if len(items) == 2:
+        timeconst, dampratio = items
+        return (float(timeconst), float(dampratio), *DEFAULT_SOLIMP)
+    if len(items) == 7:
+        tc, dr, dmin, dmax, width, mid, power = items
+        return (float(tc), float(dr), float(dmin), float(dmax), float(width), float(mid), float(power))
+    raise ValueError(f"{_SOL_PARAMS_ERROR}, got {len(items)} values: {value!r}.")
+
+
 # Constraint solver parameters (timeconst, dampratio, dmin, dmax, width, mid, power);
-# see the MuJoCo "Solver parameters" docs. The fixed-length tuple makes Pydantic reject
-# a wrong element count at construction time.
-SolParamsType = tuple[float, float, float, float, float, float, float]
+# see the MuJoCo "Solver parameters" docs. Accepts either the full 7-tuple or the 2-tuple
+# ``(timeconst, dampratio)`` shorthand (expanded with MuJoCo/Genesis's default solimp),
+# and rejects any other length at construction time.
+SolParamsType: TypeAlias = Annotated[
+    tuple[float, float] | tuple[float, float, float, float, float, float, float],
+    BeforeValidator(_expand_sol_params_before),
+    AfterValidator(_expand_sol_params_after),
+]
 
 
 def _validate_no_dofs_for_non_rigid_material(opts) -> None:
@@ -433,8 +508,6 @@ class BaseEntityOptions(ConfigurableOptions):
         objects onto auxiliary cart / gantry tops.
     dofs_name : list[str]
         Controllable DOF names.
-    dofs_spec : ClassVar[dict[str, type[ActuatorSpecOptions]]]
-        Class-level default actuator specification map for DOFs.
     default_dofs_pos : dict[str, float]
         Default DOF positions.
     default_dofs_vel : dict[str, float]
@@ -468,15 +541,19 @@ class BaseEntityOptions(ConfigurableOptions):
         Default DOF force limits.
     default_equalities_sol_params : SolParamsType | None
         Constraint solver parameters ``(timeconst, dampratio, dmin, dmax, width, mid,
-        power)`` applied to **all** of the entity's equality constraints (loop closures,
-        joint couplings) at build. Note genesis clamps ``timeconst`` to ``2*substep_dt``,
-        so a stiff value needs a matching ``sim_dt``/``sim_substeps``.
+        power)`` — or the 2-tuple shorthand ``(timeconst, dampratio)``, which fills
+        MuJoCo/Genesis's default impedance ``(0.9, 0.95, 0.001, 0.5, 2.0)`` — applied to
+        **all** of the entity's equality constraints (loop closures, joint couplings) at
+        build. Note genesis clamps ``timeconst`` to ``2*substep_dt``, so a stiff value
+        needs a matching ``sim_dt``/``sim_substeps``.
     default_geoms_sol_params : dict[str, SolParamsType]
-        Constraint solver parameters for the collision geoms of links matching each
-        key (exact name, glob, or regex — same semantics as ``collision_link_patterns``).
-        Note genesis mixes a contact pair's parameters as the *mean* of its two geoms'
-        values (MuJoCo geom ``priority`` is not honored), so the partner geom should be
-        stiffened too for the pair to reach the requested stiffness.
+        Constraint solver parameters (full 7-tuple or 2-tuple ``(timeconst, dampratio)``
+        shorthand) for the collision geoms of links matching each key (exact name, glob
+        such as ``"*"``, or regex such as ``".*"`` — same semantics as
+        ``collision_link_patterns``). Note genesis mixes a contact pair's parameters as
+        the *mean* of its two geoms' values (MuJoCo geom ``priority`` is not honored), so
+        the partner geom should be stiffened too for the pair to reach the requested
+        stiffness.
     default_geoms_friction : dict[str, float]
         Friction for the collision geoms of links matching each key (same pattern semantics
         as ``default_geoms_sol_params``), applied at build — e.g. a dexterous hand's
@@ -661,8 +738,6 @@ class EntityOptions(BaseEntityOptions):
         is attached to another entity.
     dofs_name: list[str]
         The names of the DOFs to be treated as controllable DOFs.
-    dofs_spec : ClassVar[dict[str, type[ActuatorSpecOptions]]]
-        Class-level default actuator specification map for entity DOFs.
     default_dofs_pos: dict[str, float]
         The default positions of the DOFs of the entity.
     default_dofs_vel: dict[str, float]
@@ -842,10 +917,6 @@ class PrimitiveOptions(BaseEntityOptions):
         Default root orientation as quaternion in (w, x, y, z).
     fixed: bool
         Whether the entity is fixed.
-    is_articulated : bool
-        Whether the entity has articulation.
-    is_actuated : bool
-        Whether the entity is actuated.
     material : MaterialLike | None
         Material used for the entity.
     surface : SurfaceOptions | Surface | None
@@ -882,7 +953,7 @@ class PrimitiveOptions(BaseEntityOptions):
         # ValueError (not TypeError): pydantic only wraps ValueError into a ValidationError.
         raise ValueError(f"morph override must be a genesis Morph or a kwargs dict, got {type(value).__name__}")
 
-    def _collect_morph_kwargs(self, **kwargs) -> dict[str, object]:
+    def _collect_morph_kwargs(self, **kwargs) -> dict[str, Any]:
         """Collect kwargs forwarded to Genesis morph constructors."""
         kwargs.update(
             pos=self.default_root_pos,
@@ -908,7 +979,7 @@ class PrimitiveOptions(BaseEntityOptions):
         if type(self) is PrimitiveOptions:
             raise ValueError(
                 "PrimitiveOptions is an abstract base. Use one of: "
-                "PlaneOptions, BoxOptions, SphereOptions, CylinderOptions."
+                "PlaneOptions, BoxOptions, SphereOptions, CylinderOptions, CapsuleOptions, EllipsoidOptions."
             )
         # Unify: either ``fixed`` or ``is_fixed_base`` opts the entity in.
         # ``is_fixed_base`` is the canonical Eden field; ``fixed`` is the
@@ -929,6 +1000,8 @@ class PrimitiveOptions(BaseEntityOptions):
 
 
 class PlaneOptions(PrimitiveOptions):
+    """Infinite ground plane primitive (``gs.morphs.Plane``)."""
+
     fixed: bool = True
     normal: UnitVec3FType = (0.0, 0.0, 1.0)
     plane_size: PositiveVec2FType = (1e3, 1e3)
@@ -945,6 +1018,8 @@ class PlaneOptions(PrimitiveOptions):
 
 
 class BoxOptions(PrimitiveOptions):
+    """Axis-aligned box primitive (``gs.morphs.Box``)."""
+
     size: Vec3FType = (0.1, 0.1, 0.1)
 
     def get_morph(self) -> gs.morphs.Primitive:
@@ -956,6 +1031,8 @@ class BoxOptions(PrimitiveOptions):
 
 
 class SphereOptions(PrimitiveOptions):
+    """Sphere primitive (``gs.morphs.Sphere``)."""
+
     radius: float = 0.1
 
     def get_morph(self) -> gs.morphs.Primitive:
@@ -967,6 +1044,8 @@ class SphereOptions(PrimitiveOptions):
 
 
 class CylinderOptions(PrimitiveOptions):
+    """Cylinder primitive along its local z-axis (``gs.morphs.Cylinder``)."""
+
     radius: float = 0.1
     height: float = 0.1
 
@@ -975,6 +1054,40 @@ class CylinderOptions(PrimitiveOptions):
             **self._collect_morph_kwargs(
                 radius=self.radius,
                 height=self.height,
+            ),
+        )
+
+
+class CapsuleOptions(PrimitiveOptions):
+    """Cylinder along its local z-axis capped by two hemispheres (``gs.morphs.Capsule``).
+
+    ``height`` spans the centers of the two hemispheres, so the total length is ``height + 2 * radius``.
+    """
+
+    #: Radius of the capsule in meters.
+    radius: PositiveFloat = 0.1
+    #: Distance between the centers of the two hemispheres in meters.
+    height: PositiveFloat = 0.1
+
+    def get_morph(self) -> gs.morphs.Primitive:
+        return gs.morphs.Capsule(
+            **self._collect_morph_kwargs(
+                radius=self.radius,
+                height=self.height,
+            ),
+        )
+
+
+class EllipsoidOptions(PrimitiveOptions):
+    """Ellipsoid aligned with the entity's local axes (``gs.morphs.Ellipsoid``)."""
+
+    #: Semi-axes of the ellipsoid along x, y and z in meters.
+    radii: PositiveVec3FType = (0.1, 0.1, 0.1)
+
+    def get_morph(self) -> gs.morphs.Primitive:
+        return gs.morphs.Ellipsoid(
+            **self._collect_morph_kwargs(
+                radii=self.radii,
             ),
         )
 
@@ -1021,7 +1134,7 @@ class RodOptions(PrimitiveOptions):
         # ``eden.engine.solvers.mochi.morphs.Rod`` inherits only ``Morph`` (no ``fixed`` / ``contype`` /
         # ``conaffinity`` / ``batch_fixed_verts``), and genesis options forbid extras, so the generic
         # ``_collect_morph_kwargs`` would be rejected — assemble the accepted subset by hand.
-        kwargs: dict[str, object] = {
+        kwargs: dict[str, Any] = {
             "points": np.asarray(self.points, dtype=float),
             "radius": self.radius,
             "n_cross_section_segments": self.n_cross_section_segments,
@@ -1154,9 +1267,9 @@ class TerrainOptions(BaseEntityOptions):
         """
         if self.uv_scale is None:
             return None
-        if isinstance(self.uv_scale, (tuple, list)):
-            return float(self.uv_scale[0]), float(self.uv_scale[1])
-        return float(self.uv_scale), float(self.uv_scale)
+        if isinstance(self.uv_scale, (int, float, np.floating, np.integer)):
+            return float(self.uv_scale), float(self.uv_scale)
+        return float(self.uv_scale[0]), float(self.uv_scale[1])
 
 
 class GroupedEntityOptions(BaseEntityOptions):
@@ -1196,8 +1309,6 @@ class GroupedEntityOptions(BaseEntityOptions):
         Whether grouped entities should be treated as fixed base.
     dofs_name : list[str]
         Controllable DOF names shared by the group.
-    dofs_spec : ClassVar[dict[str, type[ActuatorSpecOptions]]]
-        Class-level default actuator specification map for grouped DOFs.
     default_dofs_pos : dict[str, float]
         Default grouped DOF positions.
     default_dofs_vel : dict[str, float]
@@ -1369,8 +1480,8 @@ class GroupedEntityOptions(BaseEntityOptions):
             origin = (
                 "the group's own"
                 if source is self
-                else f"taken from grouped_entities[{self.grouped_entities.index(source)}], the first variant that sets "
-                f"one, as the group sets none"
+                else f"taken from grouped_entities[{next(i for i, v in enumerate(self.grouped_entities) if v is source)}], "
+                f"the first variant that sets one, as the group sets none"
             )
             for i, variant in enumerate(self.grouped_entities):
                 mine = getattr(variant, name)
@@ -1756,7 +1867,7 @@ class CompositeEntityOptions(ConfigurableOptions):
             )
         return roots[0]
 
-    def expand(self) -> tuple[dict[str, "BaseEntityOptions"], dict[str, tuple[str, str]]]:
+    def expand(self) -> tuple[dict[str, "BaseEntityOptions"], dict[str, AttachmentSpec]]:
         """Return ``(named_entities, attachments)`` for the scene build loop.
 
         The sub-entity Options are deep-copied so one composite instance can be placed in
@@ -1787,6 +1898,11 @@ class SceneOptions(DynamicConfigurableOptions):
     """
 
     attachments_dict: dict[str, AttachmentSpec] = {}
+
+    if TYPE_CHECKING:
+        # Unpacking ``dict[str, EntityOptions]`` (``SceneOptions(**scene_kwargs)``) cannot match a
+        # named ``attachments_dict`` kwarg in Python typing, so accept both in ``**entities``.
+        def __init__(self, **entities: BaseEntityOptions | EntityOptionsLike | dict[str, AttachmentSpec]) -> None: ...
 
     def model_post_init(self, context):
         super().model_post_init(context)

@@ -1,4 +1,4 @@
-"""HIMPPO — OpenHomie's ``HIMPPO`` (``HomieRL/rsl_rl/rsl_rl/algorithms/him_ppo.py``) for rsl-rl-lib 3–6.
+"""HIMPPO — OpenHomie's ``HIMPPO`` (``HomieRL/rsl_rl/rsl_rl/algorithms/him_ppo.py``) for ``rsl-rl-lib >= 6.1``.
 
 Standard PPO plus three things from HIMLoco / OpenHomie:
 
@@ -11,13 +11,9 @@ Standard PPO plus three things from HIMLoco / OpenHomie:
 
 Task-agnostic: the mirror is the task's rsl-rl ``data_augmentation_func`` and the observation layout
 it needs is documented on :class:`~eden.learning.wrappers.rsl_rl.him.options.HIMPPOAlgorithmOptions`.
-Runs on rsl-rl-lib 3 to 6. The 4 to 6 ``OnPolicyRunner`` builds it from
-``runner_options.algorithm.class_name`` through :meth:`HIMPPO.construct_algorithm`; the 3 runner builds the
-actor-critic and the algorithm itself, which :meth:`HIMPPOAlgorithmOptions.adapt_runner_dict
-<eden.learning.wrappers.rsl_rl.him.options.HIMPPOAlgorithmOptions.adapt_runner_dict>` routes to
-:meth:`HIMActorCritic.from_rsl_rl_v3` and :meth:`HIMPPO.from_rsl_rl_v3`. Either way it is driven through
-the same ``act`` / ``process_env_step`` / ``compute_returns`` / ``update`` calls as rsl-rl's PPO.
-Single-process only: there is no gradient all-reduce.
+``OnPolicyRunner`` builds it from ``runner_options.algorithm.class_name`` through
+:meth:`HIMPPO.construct_algorithm`, and drives it through the same ``act`` / ``process_env_step`` /
+``compute_returns`` / ``update`` calls as rsl-rl's PPO. Single-process only: there is no gradient all-reduce.
 """
 
 from __future__ import annotations
@@ -30,7 +26,7 @@ import torch.optim as optim
 from rsl_rl.utils import resolve_callable, resolve_obs_groups
 from tensordict import TensorDict
 
-from eden.envs.wrappers.rsl_rl_compat import UpdateResult, env_step_result, ppo_stats, update_result
+from eden.envs.wrappers.rsl_rl_compat import MEAN_REWARD_KEY, ppo_stats
 from eden.learning.wrappers.rsl_rl.him.actor_critic import (
     _NO_OBS_NORMALIZATION,
     HIMActorCritic,
@@ -69,12 +65,7 @@ _ALG_KEYS = (
 
 
 class HIMOptimizer:
-    """The PPO optimizer, carrying the estimator's own optimizer in its state.
-
-    HIMPPO steps the two separately, but rsl-rl-lib 3's runner checkpoints ``alg.optimizer.state_dict()``
-    and nothing else; folding the estimator's state in here is what lets a v3 resume restore both. Every
-    other use (``param_groups``, ``zero_grad``, ``step``) is the PPO optimizer's.
-    """
+    """The PPO optimizer paired with the estimator's own optimizer."""
 
     def __init__(self, ppo: optim.Optimizer, estimator: optim.Optimizer) -> None:
         self.ppo = ppo
@@ -155,8 +146,6 @@ class HIMPPO:
         self.max_grad_norm = max_grad_norm
         self.use_clipped_value_loss = use_clipped_value_loss
 
-        # Read by rsl-rl-lib's runners: RND is logged when an algorithm has it, and v3 reaches the
-        # model as ``alg.policy`` (v4/v5 through ``get_policy()``).
         self.rnd = None
         self.intrinsic_rewards = None
         self.policy = actor_critic
@@ -165,7 +154,7 @@ class HIMPPO:
 
     @classmethod
     def construct_algorithm(cls, obs, env, cfg: dict, device: str) -> HIMPPO:
-        """rsl-rl-lib 4 to 6's construction hook: build the actor-critic, the storage and the algorithm.
+        """``OnPolicyRunner`` construction hook: build the actor-critic, the storage and the algorithm.
 
         The mirror is run once on these observations' widths, so a layout it does not cover fails here,
         before a rollout.
@@ -193,20 +182,6 @@ class HIMPPO:
             target_skip_dim=cfg["algorithm"]["target_skip_dim"],
         )
         return cls._build(actor_critic, cfg["algorithm"], device, env, env.num_envs, cfg["num_steps_per_env"])
-
-    @classmethod
-    def from_rsl_rl_v3(
-        cls, actor_critic: HIMActorCritic, storage, device: str, multi_gpu_cfg=None, **alg_cfg
-    ) -> HIMPPO:
-        """rsl-rl-lib 3's construction call, ``alg_class(actor_critic, storage, device=, **alg_cfg, multi_gpu_cfg=)``.
-
-        Reached through the ``algorithm.class_name`` that ``HIMPPOAlgorithmOptions.adapt_runner_dict`` writes;
-        the runner has already built ``actor_critic`` (``HIMActorCritic.from_rsl_rl_v3``). Its stock rollout
-        storage is only read for its size. v3 hands the algorithm no env, so the mirror gets ``env=None``.
-        """
-        if multi_gpu_cfg:
-            raise NotImplementedError(_NOT_DISTRIBUTED)
-        return cls._build(actor_critic, alg_cfg, device, None, storage.num_envs, storage.num_transitions_per_env)
 
     @classmethod
     def _build(cls, actor_critic: HIMActorCritic, alg_cfg: dict, device: str, env, num_envs: int, num_steps: int):
@@ -261,7 +236,7 @@ class HIMPPO:
         return self.actor_critic
 
     def save(self) -> dict:
-        """rsl-rl-lib 4 to 6's checkpoint contents (v3's runner saves ``policy`` and ``optimizer`` itself)."""
+        """Checkpoint contents for ``OnPolicyRunner.save``."""
         return {
             "actor_critic_state_dict": self.actor_critic.state_dict(),
             "estimator_optimizer_state_dict": self.optimizer.estimator.state_dict(),
@@ -329,14 +304,14 @@ class HIMPPO:
     def act(self, obs) -> torch.Tensor:
         return self._act(obs[self.actor_obs_group], obs[self.critic_obs_group])
 
-    def process_env_step(self, obs, rewards, dones, extras) -> dict[str, torch.Tensor] | None:
+    def process_env_step(self, obs, rewards, dones, extras) -> dict[str, torch.Tensor]:
         """Record the step; ``obs`` is the observation *after* it, post-reset for the envs that ended.
 
         The estimator's target is the true next critic observation, so the ended envs take their
         pre-reset one from ``extras["final_observations"]`` — OpenHomie's
         ``next_critic_obs[termination_ids] = termination_privileged_obs``.
 
-        Returns the step's rewards for the logger on rsl-rl-lib >= 6.0 (``None`` before), as rsl_rl's PPO does.
+        Returns the step's rewards for the logger, as rsl_rl's PPO does.
         """
         final = extras.get("final_observations")
         if final is None:
@@ -345,7 +320,7 @@ class HIMPPO:
             dones.bool().unsqueeze(-1), final[self.critic_obs_group].to(self.device), obs[self.critic_obs_group]
         )
         self._process_env_step(rewards, dones, extras, next_critic_obs)
-        return env_step_result(rewards)
+        return {MEAN_REWARD_KEY: rewards}
 
     def compute_returns(self, obs) -> None:
         last_values = self.actor_critic.evaluate(obs[self.critic_obs_group]).detach()
@@ -372,7 +347,7 @@ class HIMPPO:
         self.transition_sym.clear()
         self.actor_critic.reset(dones)
 
-    def update(self) -> UpdateResult:
+    def update(self) -> tuple[dict[str, float], dict[str, float]]:
         mean_value_loss = 0.0
         mean_surrogate_loss = 0.0
         mean_estimation_loss = 0.0
@@ -493,4 +468,4 @@ class HIMPPO:
             "actor_sym_loss": mean_actor_sym_loss / num_updates,
             "critic_sym_loss": mean_critic_sym_loss / num_updates,
         }
-        return update_result(loss_dict, ppo_stats(self.learning_rate, self.actor_critic.output_std))
+        return loss_dict, ppo_stats(self.learning_rate, self.actor_critic.output_std)

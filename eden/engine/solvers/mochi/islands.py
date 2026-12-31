@@ -22,6 +22,7 @@ from eden.engine.solvers.mochi.data import (
     MochiState,
 )
 from eden.engine.solvers.mochi.equalities import MochiEqualitiesInfo
+from eden.engine.solvers.mochi.skinned import MochiSkinnedInfo, MochiSkinnedState
 from eden.engine.solvers.mochi.sleep import func_wake_islands
 
 
@@ -66,6 +67,8 @@ def func_build_islands(
     soft_state: MochiSoftState,
     island_state: MochiIslandState,
     eq_info: MochiEqualitiesInfo,
+    skinned_info: MochiSkinnedInfo,
+    skinned_state: MochiSkinnedState,
     dense_max_dofs: int,
     n_rigid_entities: int,
     rigid_config: qd.template(),
@@ -73,6 +76,8 @@ def func_build_islands(
     has_dense: qd.template(),
     has_equalities: qd.template(),
     use_sleeping: qd.template(),
+    has_nested_soft: qd.template(),
+    has_skinned: qd.template(),
 ):
     """Group the bodies of every running environment into islands from this step's contact candidates: the
     (link, collider) and (deformable entity, collider) pairs of the broadphase, and the deformable bodies whose
@@ -161,6 +166,18 @@ def func_build_islands(
                         contact_state.links_step_aabb_max[i_l, i_b],
                     ):
                         func_union(n_rigid_entities + i_e, island_state.links_node[i_l], i_b, island_state)
+        if qd.static(has_nested_soft):
+            n_soft_entities = soft_state.entities_step_aabb_min.shape[0]
+            for i_e in range(n_soft_entities):
+                if skinned_info.soft_is_nested[i_e]:
+                    func_union(n_rigid_entities + i_e, skinned_info.soft_parent_entity[i_e], i_b, island_state)
+        if qd.static(has_skinned):
+            max_skin_pairs = skinned_state.skin_pair_skin_a.shape[0]
+            for i_p in range(qd.min(skinned_state.n_skin_pairs[i_b], max_skin_pairs)):
+                i_sk = skinned_state.skin_pair_skin_a[i_p, i_b]
+                i_lb = skinned_state.skin_pair_link_b[i_p, i_b]
+                if mochi_info.links.is_dynamic[i_lb]:
+                    func_union(skinned_info.skins_parent_entity[i_sk], island_state.links_node[i_lb], i_b, island_state)
 
         # Compact island indices in order of the smallest node of each component.
         n_islands = 0
@@ -213,6 +230,8 @@ def kernel_build_islands(
     soft_state: MochiSoftState,
     island_state: MochiIslandState,
     eq_info: MochiEqualitiesInfo,
+    skinned_info: MochiSkinnedInfo,
+    skinned_state: MochiSkinnedState,
     dense_max_dofs: int,
     n_rigid_entities: int,
     rigid_config: qd.template(),
@@ -220,6 +239,8 @@ def kernel_build_islands(
     has_dense: qd.template(),
     has_equalities: qd.template(),
     use_sleeping: qd.template(),
+    has_nested_soft: qd.template(),
+    has_skinned: qd.template(),
 ):
     func_build_islands(
         0,
@@ -234,6 +255,8 @@ def kernel_build_islands(
         soft_state,
         island_state,
         eq_info,
+        skinned_info,
+        skinned_state,
         dense_max_dofs,
         n_rigid_entities,
         rigid_config,
@@ -241,6 +264,8 @@ def kernel_build_islands(
         has_dense,
         has_equalities,
         use_sleeping,
+        has_nested_soft,
+        has_skinned,
     )
 
 

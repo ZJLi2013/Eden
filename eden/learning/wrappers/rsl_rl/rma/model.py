@@ -1,4 +1,4 @@
-"""The RMA actor as an rsl-rl-lib >= 5.5.1 model: estimator + scan / privileged / history encoders + backbone.
+"""The RMA actor as an rsl-rl-lib >= 6.1 model: estimator + scan / privileged / history encoders + backbone.
 
 rsl_rl 5 builds the actor and the critic as two independent models, each reading its own observation set. The RMA
 critic is a plain MLP over the full flat observation (rsl_rl's own ``MLPModel``); the actor is :class:`RmaActorModel`,
@@ -25,22 +25,12 @@ import copy
 
 import torch
 import torch.nn as nn
+from rsl_rl.models.mlp_model import MLPModel
+from rsl_rl.utils import resolve_class, resolve_nn_activation
 from tensordict import TensorDict
 
-from eden.learning.wrappers.rsl_rl import MIN_RSL_RL_VERSION
 from eden.learning.wrappers.rsl_rl.rma.dims import RmaObsDims
 from eden.learning.wrappers.rsl_rl.rma.networks import Estimator, RmaActor
-from eden.options.learning.rsl_rl.translate import require_rsl_rl_version
-
-require_rsl_rl_version(
-    MIN_RSL_RL_VERSION,
-    __name__,
-    "the separate actor/critic model API and rsl_rl.utils.resolve_class; translating the runner dict to an older "
-    "rsl_rl cannot carry a custom model class",
-)
-
-from rsl_rl.models.mlp_model import MLPModel  # noqa: E402  (after the version guard, on purpose)
-from rsl_rl.utils import resolve_class, resolve_nn_activation  # noqa: E402
 
 #: ``class_name`` string rsl_rl resolves to :class:`RmaActorModel`.
 RMA_ACTOR_MODEL_CLASS_NAME = "eden.learning.wrappers.rsl_rl.rma.model:RmaActorModel"
@@ -180,15 +170,8 @@ class RmaActorModel(MLPModel):
     def get_latent(self, obs, masks=None, hidden_state=None) -> torch.Tensor:
         return self.get_flat_obs(obs)
 
-    def as_jit(self) -> nn.Module:
-        """A TorchScript-compatible deployment policy over the flat observation."""
-        return _ExportedRmaActor(self)
-
-    def as_onnx(self, verbose: bool = False) -> nn.Module:
-        """An ONNX-exportable deployment policy over the flat observation.
-
-        ``verbose`` is unused and optional: rsl-rl-lib 5.5.2 calls ``as_onnx()``, earlier 5.x ``as_onnx(verbose=...)``.
-        """
+    def as_onnx(self) -> nn.Module:
+        """An ONNX-exportable deployment policy over the flat observation."""
         return _ExportedRmaActor(self)
 
 
@@ -212,7 +195,6 @@ class _ExportedRmaActor(nn.Module):
         x = torch.cat([x[:, : self.pe_start], estimate, x[:, self.pe_end :]], dim=-1)
         return self.net(x, True)
 
-    @torch.jit.export
     def reset(self) -> None:
         pass
 

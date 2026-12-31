@@ -2,19 +2,27 @@
 
 from __future__ import annotations
 
+import multiprocessing as mp
 import os
+from concurrent.futures import ProcessPoolExecutor
 
 from eden.extensions.retargeting.flashdexretarget import clips as C
 
 
-def test_a_worker_runs_one_blas_thread_and_the_callers_environment_is_left_as_it_was(monkeypatch):
-    # The server the workers fork from keeps the thread counts it started with: the caller's, else 1.
-    expected = {v: os.environ.get(v, "1") for v in C.THREAD_VARS}
-    for v in C.THREAD_VARS:
-        monkeypatch.delenv(v, raising=False)
+def _worker_thread_counts():
+    for name in C.THREAD_VARS:
+        os.environ.pop(name, None)
     with C.worker_pool(1) as ex:
-        assert {v: ex.submit(os.getenv, v).result() for v in C.THREAD_VARS} == expected
-    assert not any(v in os.environ for v in C.THREAD_VARS)
+        counts = {name: ex.submit(os.getenv, name).result() for name in C.THREAD_VARS}
+    return counts, {name: os.environ[name] for name in C.THREAD_VARS if name in os.environ}
+
+
+def test_a_worker_runs_one_blas_thread_and_the_callers_environment_is_left_as_it_was():
+    # A forkserver keeps its startup environment. Spawn a fresh caller so earlier tests cannot supply its server.
+    with ProcessPoolExecutor(1, mp_context=mp.get_context("spawn")) as caller:
+        counts, remaining = caller.submit(_worker_thread_counts).result()
+    assert counts == dict.fromkeys(C.THREAD_VARS, "1")
+    assert remaining == {}
 
 
 def test_a_thread_count_the_caller_set_is_kept(monkeypatch):

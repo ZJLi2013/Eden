@@ -188,13 +188,16 @@ class PicoXrClient:
     """
 
     def __init__(self, tracker_roles: dict[str, str] | None = None) -> None:
-        """Parameters
+        """Initialize the XRoboToolkit XR client.
+
+        Parameters
         ----------
-            tracker_roles: optional ``{serial_number: role}`` map that labels motion
-                trackers by body placement (e.g. ``{"PA123...": "waist"}``). The
-                service reports trackers only by serial, so this is how a tracker
-                becomes ``left_foot`` / ``waist`` / ... in :meth:`trackers`. Unmapped
-                trackers fall back to their serial.
+        tracker_roles : dict[str, str] | None, optional
+            Optional ``{serial_number: role}`` map that labels motion
+            trackers by body placement (e.g. ``{"PA123...": "waist"}``). The
+            service reports trackers only by serial, so this is how a tracker
+            becomes ``left_foot`` / ``waist`` / ... in :meth:`trackers`. Unmapped
+            trackers fall back to their serial.
         """
         self._sdk = load_sdk()
         self._sdk.init()

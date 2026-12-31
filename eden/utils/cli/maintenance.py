@@ -88,11 +88,28 @@ def print_task_list(tags: tuple[str, ...] = ()):
             print(f"  {i:>3}. {name:<{name_w}}  {source:<{source_w}}  {task_tags:<{plain_tags_w}}  {mods}")
 
 
+def _task_records(tags: tuple[str, ...] = ()) -> list[dict[str, object]]:
+    """Structured task records sourced from ``TASK_REGISTRY`` without importing any task module."""
+    from eden.tasks import TASK_REGISTRY
+
+    names = TASK_REGISTRY.list_tasks(tags=tags)
+    return [
+        {
+            "name": name,
+            "source": TASK_REGISTRY.task_source(name),
+            "tags": list(TASK_REGISTRY.task_tags(name)),
+            "modifiers": list(TASK_REGISTRY.modifier_names(name)),
+        }
+        for name in names
+    ]
+
+
 def _configure_list(parser) -> None:
     import argparse
     import textwrap
 
     from eden.tasks.registry import TASK_TAGS
+    from eden.utils.cli.result import add_result_json_arg
 
     parser.add_argument(
         "--tag",
@@ -103,6 +120,12 @@ def _configure_list(parser) -> None:
         help="Show only the tasks that carry this tag. Repeat it to require several "
         "(e.g. '--tag manipulation --tag dexterous'). The tags are listed below.",
     )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit the matching tasks as a JSON list instead of a formatted table.",
+    )
+    add_result_json_arg(parser)
     parser.description = (
         "List every registered task with its source, tags and task mods, without importing any task module."
     )
@@ -115,7 +138,31 @@ def _configure_list(parser) -> None:
 
 
 def _run_list(args) -> None:
-    print_task_list(tuple(args.tag))
+    import json
+
+    tags = tuple(args.tag)
+    if args.result_json is not None:
+        from eden.utils.cli.result import CommandResult, emit_and_exit
+
+        records = _task_records(tags)
+        msg = (
+            f"Found {len(records)} task(s)."
+            if records
+            else (f"No task carries every tag of {list(dict.fromkeys(tags))}." if tags else "No tasks registered.")
+        )
+        result = CommandResult(
+            command="list",
+            status="ok",
+            reason_code="ok" if records else "no_matches",
+            message=msg,
+            data={"tags": list(dict.fromkeys(tags)), "count": len(records), "tasks": records},
+        )
+        emit_and_exit(result, args.result_json)
+        return
+    if args.json:
+        print(json.dumps(_task_records(tags), indent=2))
+        return
+    print_task_list(tags)
 
 
 def _run_clean(args) -> None:

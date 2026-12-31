@@ -67,7 +67,7 @@ from genesis.utils.geom import axis_angle_to_quat, transform_quat_by_quat
 
 from eden import observations, rewards
 from eden.managers.terms.actions import FreeBasePoseController, ImplicitPDController
-from eden.options import ObservationGroupOptions
+from eden.options import CudaGraphOptions, ObservationGroupOptions
 from eden.options.entities import PlaneOptions, SceneOptions
 from eden.options.learning.rsl_rl import (
     RslRlActorOptions,
@@ -459,6 +459,7 @@ class PianoConfig(EdenRLConfig):
         # A few dozen contacts at most (ten fingertips on keys, neighbouring fingers on each other), and the contact
         # buffers are what fills the GPU: 128 pairs cost 2 GiB more than this per 1024 environments.
         max_collision_pairs=48,
+        cuda_graph_options=CudaGraphOptions(require_cuda=False),
     )
 
     scene_options: SceneOptions = _piano_scene()

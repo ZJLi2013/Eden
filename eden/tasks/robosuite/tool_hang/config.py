@@ -152,7 +152,9 @@ def _tool_on_frame_terms() -> list[MetricTermOptions]:
 @TASK_REGISTRY.register(modifiers=(RobosuiteRobotMod,), tags=("manipulation", "benchmarks"))
 class RobosuiteToolHangConfig(RobosuiteTaskConfig):
     # Three multi-geom objects on one table: the wrench's 16 ring boxes alone can hold 40 contact pairs.
-    env_options: EnvOptions = robosuite_env_options(max_collision_pairs=100)
+    # Pin GJK until Genesis fixes MPR's tight-clearance box-vs-box snag in the 12 mm socket (3/8 scripted
+    # insertions jam ~107 mm above the slab under MPR; both GJK and MPR + box_box_detection=True get 8/8).
+    env_options: EnvOptions = robosuite_env_options(max_collision_pairs=100, use_gjk_collision=True)
 
     scene_options: SceneOptions = _tool_hang_scene()
 

@@ -1,4 +1,4 @@
-"""The NeDO step on CUDA with the Triton network: one step of each recorded scene against the PR's CUDA runs, the
+"""The NeDO step on CUDA and ROCm with the Triton network: one step of each recorded scene against the PR's CUDA runs, the
 criteria of the PR's examples and solver tests over their whole runs, repeatability and batches.
 
 A whole step on CUDA cannot be held to the PR's CPU recording: from the third iteration on, the network inputs of two
@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 import torch
 
-import eden as en
+from eden.engine.solvers.nedo.network.target import triton_precision
 from tests.engine.solvers.nedo.recorded_scenes import (
     FRAME_DT,
     HANG_HEIGHT,
@@ -41,23 +41,12 @@ from tests.engine.solvers.nedo.recorded_scenes import (
 )
 
 if not torch.cuda.is_available():
-    pytest.skip("the Triton network runs on CUDA, and torch sees no CUDA device", allow_module_level=True)
-pytest.importorskip("eden.engine.solvers.nedo.network_triton", reason="needs the triton package")
+    pytest.skip("requires a CUDA or ROCm GPU", allow_module_level=True)
+pytest.importorskip("eden.engine.solvers.nedo.network.triton", reason="needs the triton package")
 
-#: The precision the PR runs on CUDA by default, and the one the step is held to.
-PRECISION = "tf32"
+PRECISION = "auto"
 
-
-@pytest.fixture(scope="module", autouse=True)
-def genesis_on_cuda():
-    """Initialize Genesis on CUDA in single precision for this module, then leave it as the suite's session fixture
-    (``tests/conftest.py``) left it.
-    """
-    gs.destroy()
-    gs.init(backend=gs.gpu, precision="32", seed=0, logging_level="warning", theme="raw")
-    yield
-    gs.destroy()
-    en.init(debug=True)
+pytestmark = pytest.mark.usefixtures("genesis_on_gpu")
 
 
 def _step_tolerance(scene: str) -> tuple[float, float]:
@@ -93,7 +82,7 @@ def test_one_step_of_each_recorded_scene_is_within_3x_the_pr_spread_of_its_cuda_
 
     scene = build_scene(scene_name, tmp_path=tmp_path, network_backend="triton", precision=PRECISION)
     solver = scene.nedo_solver
-    assert (solver.stepper.network_backend, solver.stepper.precision) == ("triton", PRECISION)
+    assert (solver.stepper.network_backend, solver.stepper.precision) == ("triton", triton_precision("auto", gs.device))
     if scene_name == "cloth_moving_box":
         step_with_recorded_box(scene, runs[0], 1)
     else:
@@ -311,10 +300,14 @@ def test_a_step_duration_written_between_steps_reaches_every_folded_kernel(scene
 #: the Triton network in TF32, by case: (scene, options, kernels, copies). nsys counted the same before the stepper's
 #: floats became 0-d arrays (S2.10 A). The gather storage of the self-contact force has one loop fewer than the
 #: per-slot one (``"auto"`` at one env), and the force runs 10 times a step: in the restart and in 9 of the 10 commits.
+#: Each extra P4 DAT refresh pass beyond 1 adds 13 loops (9 masked self-contact detection, 1 prepare, 2 planar
+#: truncation, 1 apply) and 1 bound-launch argument copy, plus 1 split copy between pass 0 and P6, so
+#: ``dat_init_max_passes=8`` adds 91 loops and 8 copies over ``dat_init_max_passes=1``.
 STEP_WORK = {
     "cloth_hang": ("cloth_hang", {}, 168, 33),
-    "cloth_sphere": ("cloth_sphere", {}, 231, 36),
-    "cloth_sphere_gather": ("cloth_sphere", {"self_contact_force_storage": "gather"}, 221, 36),
+    "cloth_sphere": ("cloth_sphere", {}, 322, 44),
+    "cloth_sphere_single_pass": ("cloth_sphere", {"dat_init_max_passes": 1}, 231, 36),
+    "cloth_sphere_gather": ("cloth_sphere", {"self_contact_force_storage": "gather"}, 312, 44),
     "tet_drop": ("tet_drop", {}, 181, 35),
 }
 

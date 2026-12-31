@@ -49,6 +49,12 @@ def _run_needs_args(spec: ExampleSpec) -> bool:
 
 def skip_reason(spec: ExampleSpec, *, has_gpu: bool) -> str | None:
     """Why this example can't be auto-smoke-run here, or None if it can."""
+    script_path = REPO_ROOT / spec.path
+    if not script_path.is_file():
+        return (
+            f"example file not present locally ({spec.path}); "
+            "clone Eden or run 'git sparse-checkout add examples' to fetch it"
+        )
     if spec.hardware == "real-robot":
         return "needs real robot hardware"
     if any(c.startswith("teleop.") for c in spec.capabilities):
@@ -60,7 +66,7 @@ def skip_reason(spec: ExampleSpec, *, has_gpu: bool) -> str | None:
             return f"optional dependency '{dep}' not installed{hint}"
     if spec.hardware in ("gpu", "gpu-fp64") and not has_gpu:
         return "needs a CUDA GPU"
-    if "is_smoke" not in (REPO_ROOT / spec.path).read_text():
+    if "is_smoke" not in script_path.read_text():
         return "not smoke-instrumented (no en.is_smoke() step cap)"
     if _run_needs_args(spec):
         return "canonical run requires arguments"

@@ -10,6 +10,8 @@ Almost everything here is a field of [`EnvOptions`](../api/options/envs.md), whi
 (mass, armature, friction, contact softness, gains) live on the entity options instead: see
 [Entities](entities.md).
 
+To run the standalone cloth and solid examples on Quadrants, see [Standalone NeDO inference](nedo.md).
+
 ## Time stepping
 
 Three fields decide how simulated time advances:
@@ -227,7 +229,7 @@ The noslip pass is a cheap fix for objects creeping in a grasp; the LIBERO, Simp
 
 | Field | Default | Meaning |
 |---|---|---|
-| `use_gjk_collision` | `True` | Use GJK for convex collision; `False` uses MPR+GJK. |
+| `use_gjk_collision` | `None` | Use GJK for convex collision instead of MPR. `None` delegates to Genesis: MPR when `requires_grad=False`, GJK when `requires_grad=True`. |
 | `max_collision_pairs` | `50` | Contact capacity per environment. |
 | `multiplier_collision_broad_phase` | `8` | Broad-phase capacity multiplier. |
 | `enable_multi_contact` | `True` | Generate several contact points per pair. |
@@ -247,16 +249,16 @@ next control step raises with a message naming the option to raise (see [Solver 
 
 | Field | Default | Meaning |
 |---|---|---|
-| `friction_cone` | `"pyramidal"` | `"pyramidal"` (robust, easy to solve) or `"elliptic"` (the exact isotropic cone). |
+| `friction_cone` | `None` | `"pyramidal"` (robust, easy to solve) or `"elliptic"` (the exact isotropic cone). `None` resolves to `"elliptic"` under `contact_resolution="signorini"`, `"pyramidal"` otherwise. |
 | `contact_resolution` | `None` | `"signorini"` or `"convex"`. `None` resolves to `"signorini"` with the elliptic cone and the Newton solver, `"convex"` otherwise. |
 | `impratio` | `None` | Ratio of frictional to normal constraint impedance (MuJoCo's `impratio`). `None` lets Genesis pick: 100 with the elliptic cone, 1 otherwise. |
 | `enable_torsional_friction` | `False` | Add one constraint axis per contact that resists spin about the normal. |
 | `enable_rolling_friction` | `False` | Add two axes that resist rolling. Requires `enable_torsional_friction`. |
 
 `"signorini"` bounds friction by the normal force the contact has developed, so fast sliding never inflates the
-normal force: a body launched horizontally decelerates at mu times g instead of lifting off. It needs
-`friction_cone="elliptic"` and `solver="newton"`, and costs extra solver iterations. The elliptic cone is not
-supported with the noslip pass (`noslip_iterations > 0`) or with `requires_grad`.
+normal force: a body launched horizontally decelerates at mu times g instead of lifting off. It needs the elliptic
+cone, which `friction_cone=None` then picks, and `solver="newton"`, and costs extra solver iterations. The elliptic
+cone is not supported with the noslip pass (`noslip_iterations > 0`) or with `requires_grad`.
 
 Friction coefficients themselves are per geom, on the entity and its material; the entities guide covers them. In
 short:
@@ -357,10 +359,11 @@ set. `env.mochi_solver` returns it, and raises if no entity of the scene takes a
 - **Rasterizer or Nyx only.** The solver refuses a scene whose renderer is the ray tracer or the batch renderer. Use
   the rasterizer, or render through a Nyx camera (`examples/recipes/mochi/_nyx.py` is the bridge). See
   [Sensors and rendering](sensors-and-rendering.md).
-- **Options refused at validation.** A `MochiRigidMaterialOptions` entity rejects `default_dofs_frictionloss`,
-  `default_dofs_force_limits` and the constraint-solver (sol params) fields, since the solver clamps no drive force,
-  models no joint friction loss and has no constraint solver. Support-surface fields, `visualize_contact=True`,
-  `GroupedEntityOptions` and `TerrainOptions` are refused with a Mochi material too.
+- **Options refused at validation.** A `MochiRigidMaterialOptions` entity rejects `default_dofs_force_limits` and the
+  constraint-solver (sol params) fields, since the solver clamps no drive force and has no constraint solver.
+  (`default_dofs_frictionloss` is supported on revolute, prismatic, and spherical joints via elasto-plastic dry joint
+  friction; nonzero friction on free joints or non-isotropic spherical friction is rejected.) Support-surface fields,
+  `visualize_contact=True`, `GroupedEntityOptions` and `TerrainOptions` are refused with a Mochi material too.
 - **Per-env DOF properties** are `MochiOptions.batch_dofs_info` (default `False`), not `EnvOptions.batch_dofs_info`,
   which configures the rigid solver only.
 
@@ -375,24 +378,91 @@ set. `env.mochi_solver` returns it, and raises if no entity of the scene takes a
 
 All four share the contact fields of `MochiMaterialOptions`: `friction` (default `0.5`, combined per pair as the
 geometric mean), `penalty_coefficient` (`1e9` Pa/m), `penalty_smoothing_half_distance` (`5e-3` m),
-`penalty_threshold` (`1e-3` m), `friction_falloff_vel`, `viscous_friction`, `normal_viscous_damping` (the
-restitution knob), `max_alignment_normals`, `has_gravity` and `contact_layer`. Contact between two layers is
-switched at runtime with `env.mochi_solver.enable_layer_contact(layer_a, layer_b, is_enabled)`, and the contact
-parameters of a built entity with its `set_contact_params(...)`.
+`penalty_threshold` (`1e-3` m; negative values delay activation to penetration), `friction_falloff_vel`,
+`prefer_elasto_plastic_friction` (default `False`; enables stateful per-contact stick-slip anchor friction against
+rigid/articulated colliders to eliminate static creep), `presliding_displacement` (`1e-4` m; elastic presliding
+radius when elasto-plastic contact friction is active), `viscous_friction`, `normal_viscous_damping` (the restitution
+knob), `max_alignment_normals`, `alignment_smoothing_fraction` (default `0.1`, smoothstep transition width around
+`max_alignment_normals`), `boundary_subsampling_density` (default `1.0`; fraction in `(0, 1]` of boundary faces kept
+as active contact samples, unsupported on rods), `boundary_subsampling_strategy`, `has_gravity` and `contact_layer`.
+Both sampling strategies preserve total area. `"uniform"` gives each face the same chance of selection and rescales
+the retained areas together. `"area_proportional"` samples by area and divides each selected area by its inclusion
+probability. Large faces selected with certainty keep their original area.
+`MochiRigidMaterialOptions` enables non-adjacent articulated self-contact by
+default (`self_contact=True`, excluding adjacent, fixed-joint/shapeless-bridged, equality-joined and MJCF-excluded link
+pairs); `MochiElasticMaterialOptions` and `MochiShellMaterialOptions` add `reorder_for_locality` (default `False`;
+reorders mesh nodes by Reverse Cuthill-McKee and sorts elements lexicographically at entity creation for better memory
+locality while preserving orientation, winding, and visual-mesh mapping); `MochiShellMaterialOptions` adds
+`membrane_collapse_barrier_scale` (`1e-3`) and `membrane_strain_stiffening_scale` (`0.0`); `MochiRodMaterialOptions`
+adds `axial_collapse_barrier_scale` (`1e-3`).
+Contact between two layers or two rigid links is switched at runtime with
+`env.mochi_solver.enable_layer_contact(layer_a, layer_b, is_enabled)` /
+`env.mochi_solver.enable_link_contact(link_a, link_b, is_enabled)` (or `entity.set_link_contact_enabled(...)`), and
+the contact parameters of a built entity with its `set_contact_params(...)`.
+
+For self-contact, fixed joints and welds form a single body. The solver skips shapeless bodies when determining
+adjacency. Pass links from the same solver or their global indices to `enable_link_contact`.
+Disabling either the layer pair or the entity pair suspends link overrides. Re-enabling both restores them.
+A tetrahedral solid collider only detects samples inside its volume. Positive thresholds stop at the surface,
+and negative thresholds delay activation by the specified depth in the rest shape.
+
+An articulated `MochiRigidEntity` also supports **articulated LBS skins**, **nested soft actors**, and **blended outer
+skins** (configured from a pre-build hook before `env.build()`, see [Entities](entities.md#mochi-entities)):
+an LBS surface attached via `attach_skinned_mesh` deforms with the skeleton and projects contact forces and
+Gauss-Newton Hessians into joint DOFs; a tetrahedral `MochiSoftEntity` attached via `attach_nested` /
+`attach_nested_soft_actor` is solved directly in the skeleton's skinned coordinate frame with Dirichlet attachment
+nodes and exact 2×2 coupled Hessians (selecting `"auto"`, `"posed"`, or `"unposed"` stress and `"posed"` or
+`"unposed"` inertia); and passing `blend_soft_entities` / `blend_soft_verts` / `blend_weights` to
+`attach_skinned_mesh` wraps nested soft pads in a continuous outer skin (`x = T(q)(x_0 + alpha u)`) whose contact
+forces and stiffness propagate into both soft-pad DOFs and articulated joint DOFs.
 
 ### Solver options
 
-`MochiOptions` carries the Newton loop (`n_newton_iterations`, default 4; `newton_abs_tol`, `newton_rel_tol`), the
-line search, the linear solver (`linear_solver`: `"auto"`, `"ldlt"` or `"pcg"`), the time integrator
-(`integrator`: `"backward_euler"` or `"bdf2"`), friction regularization, contact quadrature
-(`boundary_element_type`), soft joint limits (`joint_limit_stiffness`, default `1e4`), body sleeping
-(`use_sleeping`), divergence handling (`explosion_control`, default `True`) and the step kernel (`step_kernel`). The
+`MochiOptions` carries the Newton loop (`n_newton_iterations`, default 4; `newton_abs_tol`, `newton_rel_tol` — set `0` to
+disable the relative check), the line search (`linesearch_type`: `"residual_norm"`, `"armijo"`, `"wolfe_weak"`,
+`"wolfe_strong"`, or `"none"`; `linesearch_wolfe1`, `linesearch_wolfe2`, `n_linesearch_iterations`), the linear solver
+(`linear_solver`: `"auto"`, `"ldlt"` or `"pcg"`; `pcg_stopping_norm`: `"preconditioned_residual"` or
+`"residual_per_actor_weighted"`), the time integrator
+(`integrator`: `"backward_euler"` or `"bdf2"`), friction regularization (`max_friction_anchors_per_sample`, default 4,
+for elasto-plastic contact anchors; `joint_friction_presliding_displacement`, default `1e-4` m/rad, for elasto-plastic
+dry joint friction via `default_dofs_frictionloss` / `set_dofs_frictionloss`), contact quadrature
+(`boundary_element_type`), soft joint limits (`joint_limit_stiffness`, default `1e4`), steady-state island sleeping
+(`use_sleeping`, default `False`; `sleep_min_steps`, default 20; `sleep_min_time`, default `0.2` s; `sleep_max_speed`,
+default `2e-5` m/s; `sleep_max_displacement`, default `1e-6` m; `sleep_rounding_noise_steps`, default `8.0` — checks
+both per-step speed and net window displacement with a separate rounding tolerance for each world axis.
+Rigid links use full collision bounds even when contact samples are subsampled. Slow creep stays awake while settled
+rigid stacks, articulated robots with shapeless mass links, deformables, and rods sleep and clear multistep history),
+divergence handling (`explosion_control`, default `True`) and the step kernel (`step_kernel`). The
 [API reference](../api/options/envs.md) documents every field. With `explosion_control`, a substep whose residual
 blows up is flagged: the env is put back to its previous pose with zero velocity and the error reaches Eden's
 solver-error handling below.
 
-The scripts in `examples/recipes/mochi/` cover each body type, articulated grasps, cloth and rods; the
-[Mochi tasks](../tasks/mochi.md) are trainable examples.
+With `pcg_stopping_norm="residual_per_actor_weighted"`, the absolute PCG test bounds each actor's weighted
+residual by `pcg_abs_tol` before normalization. The solver divides the tolerance by the largest actor scale
+when testing the normalized norm. The relative stopping criterion can end the solve independently.
+
+#### SuperDex defaults and opt-in features
+
+Eden's Mochi solver tracks Project SuperDex v1.2.0 while preserving backward-compatible defaults for existing
+RL tasks and reference trajectories:
+
+| Feature | Default in Eden | Opt-in / override |
+|---|---|---|
+| Smooth normal-alignment cutoff (`alignment_smoothing_fraction`) | `0.1` (on) | `0.0` for abrupt cutoff |
+| Shell & rod collapse barriers (`membrane_collapse_barrier_scale`, `axial_collapse_barrier_scale`) | `1e-3` (on) | `0.0` to disable |
+| Articulated non-adjacent self-contact (`MochiRigidMaterialOptions.self_contact`) | `True` (on) | `False`, or per-pair `set_link_contact_enabled` |
+| SPD rotational inertia/damping Hessians & armature-aware Newton convergence | always on | — |
+| Strong / weak Wolfe line search with dissipation work (`linesearch_type`) | `"residual_norm"` | `"wolfe_strong"` (pair with `n_linesearch_iterations=8`) |
+| Per-actor weighted PCG stopping (`pcg_stopping_norm`) | `"preconditioned_residual"` | `"residual_per_actor_weighted"` |
+| Elasto-plastic Coulomb contact friction (`prefer_elasto_plastic_friction`) | `False` | `True` on both contacting bodies (rigid/articulated colliders) |
+| Elasto-plastic dry joint friction (`default_dofs_frictionloss`) | `0.0` | nonzero per-DOF `frictionloss` on revolute/prismatic/spherical joints |
+| Steady-state island sleeping (`use_sleeping`) | `False` | `True` (with `sleep_min_steps=20`, `sleep_min_time=0.2` s) |
+| Area-reweighted contact subsampling (`boundary_subsampling_density`) | `1.0` (all faces) | `< 1.0` with `"uniform"` or `"area_proportional"` |
+| RCM mesh locality reordering (`reorder_for_locality`) | `False` | `True` on `MochiElasticMaterialOptions` / `MochiShellMaterialOptions` |
+| Articulated LBS skins, nested soft actors & blended outer skins | opt-in pre-build hooks | `attach_skinned_mesh`, `attach_nested_soft_actor` / `attach_nested` |
+
+The scripts in `examples/recipes/mochi/` cover each body type, articulated grasps, cloth, rods, and soft-glove
+hands; the [Mochi tasks](../tasks/mochi.md) are trainable examples.
 
 ## Solver errors and recovery
 

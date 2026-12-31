@@ -3,7 +3,7 @@ networks, a distributional critic and a large GPU replay buffer.
 
 Declarative only — importing this module pulls in neither ``rsl_rl_flashsac`` nor rsl_rl, so a task config that uses
 it imports anywhere. Training needs the ``flashsac`` extra
-(``uv sync --inexact --extra flashsac --group flashsac-git``; rsl-rl-lib >= 5.4).
+(``uv sync --inexact --extra flashsac --group flashsac-git``).
 The class names are the ones ``rsl_rl_flashsac`` resolves (its own modules first, then rsl_rl's).
 """
 
@@ -178,7 +178,7 @@ class RslRlFlashSacRunnerOptions(RslRlBaseRunnerOptions):
 
     class_name: Literal["OffPolicyRunner"] = "OffPolicyRunner"
     num_steps_per_env: int = 1
-    max_iterations: int | None = 50_000
+    max_iterations: int | None = 50_000  # ty: ignore[incompatible-attribute-override]
     num_env_steps: int | None = None
     save_interval: int = 10_000
     log_interval: int = 20

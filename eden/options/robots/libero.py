@@ -6,7 +6,7 @@ from typing import ClassVar
 
 from pydantic import Field
 
-from eden.options.entities import BaseEntityOptions, CompositeEntityOptions
+from eden.options.entities import AttachmentSpec, BaseEntityOptions, CompositeEntityOptions
 from eden.options.materials import RigidMaterialOptions
 from eden.options.objects.robosuite import RethinkMount
 from eden.options.robots.franka_emika_panda import FrankaEmikaPanda
@@ -87,7 +87,7 @@ class LiberoMountedPanda(CompositeEntityOptions):
     def entity_parts(self) -> list[tuple[str, BaseEntityOptions]]:
         return [(LIBERO_MOUNT_ENTITY_NAME, self.mount), (LIBERO_ROBOT_ENTITY_NAME, self.robot)]
 
-    def attachments(self) -> dict[str, tuple[str, str]]:
+    def attachments(self) -> dict[str, AttachmentSpec]:
         return {
             LIBERO_ROBOT_ENTITY_NAME: (
                 LIBERO_MOUNT_ENTITY_NAME,
