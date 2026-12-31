@@ -1254,16 +1254,24 @@ class _TritonNetwork:
         self._graph = NedoTorchGraph(self.forward, outputs=(self._direction, self._new_log_scale))
 
     def paired_graph(self, other):
-        """Capture independent optimizer networks on two streams, joined before the next Quadrants launch."""
-        stream = torch.cuda.Stream(device=self._direction.device)
-
-        def forward():
-            main = torch.cuda.current_stream(stream.device)
-            stream.wait_stream(main)
-            with torch.cuda.stream(stream):
+        """Capture independent optimizer networks on two streams, joined before the next Quadrants launch. On ROCm
+        both go on one stream.
+        """
+        if torch.version.hip is not None:
+            # A replayed HIP graph with two streams can start before the Quadrants kernels that write its inputs end
+            def forward():
                 other.forward()
-            self.forward()
-            main.wait_stream(stream)
+                self.forward()
+        else:
+            stream = torch.cuda.Stream(device=self._direction.device)
+
+            def forward():
+                main = torch.cuda.current_stream(stream.device)
+                stream.wait_stream(main)
+                with torch.cuda.stream(stream):
+                    other.forward()
+                self.forward()
+                main.wait_stream(stream)
 
         return NedoTorchGraph(
             forward, outputs=(self._direction, self._new_log_scale, other._direction, other._new_log_scale)
