@@ -1,5 +1,6 @@
 """GPU regressions for the shared-memory Quadrants paths."""
 
+import genesis as gs
 import numpy as np
 import pytest
 import quadrants as qd
@@ -16,6 +17,9 @@ def _normalize(sizes: qd.template(), x: qd.Tensor, y: qd.Tensor, gain: qd.Tensor
 
 
 def test_tiled_normalization_preserves_fp32_order():
+    if gs.backend != gs.cuda:
+        pytest.skip("NedoNetwork enables tiled normalization only on CUDA.")
+
     rng = np.random.default_rng(82)
     shape = (4099, 3, 96)
     x, gain, bias = [_array(qd.f32, s, rng.normal(size=s).astype(np.float32)) for s in (shape, (96,), (96,))]
